@@ -21,9 +21,9 @@ from app.models.academic import Class
 from app.models.class_post import ClassPost
 from app.repositories.class_post import class_post_repo
 from app.repositories.class_post_comment import class_post_comment_repo
-from app.schemas.class_post_comment import CommentCreate, CommentUpdate, CommentResponse
+from app.schemas.class_post.class_post_comment import CommentCreate, CommentUpdate, CommentResponse
 from app.schemas.base_schema import ApiResponse, PaginationResponse
-from app.services import class_post_comment_service
+from app.services.class_post import class_post_comment_service
 from app.core.route import ResponseWrapperRoute
 from app.core.exceptions import APIException
 

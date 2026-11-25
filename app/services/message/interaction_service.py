@@ -8,11 +8,11 @@ from app.core.exceptions import APIException
 from app.models.message import Message, ChatRoom, ChatRoomMember, MessageRecipient, MessageType, MemberRole
 from app.models.audit_log import AuditAction
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
-from app.schemas.message import MessageResponse
-from app.schemas.message import MessageResponse
-from app.schemas.user import UserMiniResponse
-from app.services.audit_log_service import audit_service
-from app.services.websocket import websocket_manager
+from app.schemas.message.message import MessageResponse
+from app.schemas.message.message import MessageResponse
+from app.schemas.system.user import UserMiniResponse
+from app.services.system.audit_log_service import audit_service
+from app.services.infra.websocket import websocket_manager
 from app.repositories.message import recipient_repository
 from datetime import datetime, timezone
 

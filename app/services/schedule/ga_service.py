@@ -20,7 +20,7 @@ from app.models.ga_schedule import GARun, GARunStatus, GAScheduleProposal, Teach
 from app.models.session_attendance import ClassSession
 from app.models.user import User
 
-from app.schemas.ga_schedule import (
+from app.schemas.schedule.ga_schedule import (
     GAApplyResponse,
     GAConflictInfo,
     GARunDetailResponse,
@@ -44,8 +44,8 @@ from app.services.schedule.genetic_algorithm import (
     _build_lookups,
 )
 
-from app.services.notification_service import notification_service
-from app.schemas.notification import NotificationCreate
+from app.services.system.notification_service import notification_service
+from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
 
 from app.core.database import SessionLocal

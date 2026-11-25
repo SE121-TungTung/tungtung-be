@@ -4,8 +4,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from app.core.database import get_db
 from app.dependencies import get_current_active_user, get_current_admin_user, get_current_user, CommonQueryParams, require_any_role, require_role
-from app.schemas.user import UserResponse, UserCreate, UserUpdate, UserPasswordUpdate, UserListResponse, BulkImportRequest, UserUpdateForm, ClassWithMembersResponse, TargetBandRequest
-from app.services.user_service import user_service
+from app.schemas.system.user import UserResponse, UserCreate, UserUpdate, UserPasswordUpdate, UserListResponse, BulkImportRequest, UserUpdateForm, ClassWithMembersResponse, TargetBandRequest
+from app.services.system.user_service import user_service
 from app.models.user import User, UserRole, UserStatus
 from app.models.academic import ClassEnrollment, Class
 import json
@@ -110,7 +110,7 @@ async def update_target_band(
     Student cập nhật target band score hoặc CEFR level.
     Lưu vào users.preferences JSONB và ghi nhận Audit Log (old_values / new_values).
     """
-    from app.services.audit_log_service import audit_service
+    from app.services.system.audit_log_service import audit_service
     from app.models.audit_log import AuditAction
 
     old_prefs = dict(current_user.preferences or {})

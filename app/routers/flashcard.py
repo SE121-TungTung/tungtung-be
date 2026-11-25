@@ -29,7 +29,7 @@ from app.dependencies import (
 from app.models.user import UserRole
 from app.models.flashcard import TopicTag, DeckLevel
 from app.schemas.base_schema import ApiResponse, PaginationResponse, PaginationMetadata
-from app.schemas.flashcard import (
+from app.schemas.flashcard.flashcard import (
     FlashcardDeckCreate, FlashcardDeckUpdate, FlashcardDeckResponse,
     FlashcardCreate, FlashcardUpdate, FlashcardResponse, FlashcardWithReviewResponse,
     ReviewSubmitRequest, ReviewResponse,
@@ -38,7 +38,7 @@ from app.schemas.flashcard import (
     AIGenerateRequest, AIGenerateResponse, AICardSuggestion,
     BulkCardCreateRequest, BulkCardCreateResponse, DeckHideRequest,
 )
-from app.services.flashcard_service import (
+from app.services.flashcard.flashcard_service import (
     flashcard_deck_service,
     flashcard_card_service,
     flashcard_review_service,

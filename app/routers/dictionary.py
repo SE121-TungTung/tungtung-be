@@ -4,8 +4,8 @@ from sqlalchemy.orm import Session
 from app.core.route import ResponseWrapperRoute
 from app.core.database import get_db
 from app.schemas.base_schema import ApiResponse
-from app.schemas.dictionary import IpaBatchRequest, IpaBatchResponse, IpaItem
-from app.services.dictionary_service import dictionary_service
+from app.schemas.vocabulary.dictionary import IpaBatchRequest, IpaBatchResponse, IpaItem
+from app.services.vocabulary.dictionary_service import dictionary_service
 from app.dependencies import require_non_guest
 
 router = APIRouter(

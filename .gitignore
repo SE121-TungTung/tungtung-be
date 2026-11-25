@@ -1,15 +1,16 @@
 .env
-venv
+venv/
+.venv/
 __pycache__/
 *.pyc
-.dockerignore
-Dockerfile
-media/
-clear_enrollment_data.py
-clear_student_recs.py
-seed_finance_data.py
 *.log
 .pytest_cache/
 .cache/
-scratch_*.json
 
+# Keep static font assets in media/fonts/, ignore runtime-generated files
+media/*
+!media/fonts/
+!media/fonts/**
+
+# Generated audit, OpenAPI, and benchmark artifacts
+artifacts/

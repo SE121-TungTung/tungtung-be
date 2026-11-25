@@ -18,13 +18,13 @@ from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse
 from app.core.exceptions import APIException
 
-from app.schemas.token import (
+from app.schemas.system.token import (
     Token, LoginRequest, LoginResponse, 
     PasswordResetRequest, PasswordResetConfirm, 
     PasswordResetResponse, RefreshTokenRequest,
     DualHookRequest
 )
-from app.services.user_service import user_service
+from app.services.system.user_service import user_service
 from app.models.user import UserStatus
 from app.repositories.user import user_repository
 

@@ -13,11 +13,11 @@ from app.models.test import ContentPassage
 from app.core.exceptions import APIException
 import math
 
-from app.services.audit_log_service import audit_service
+from app.services.system.audit_log_service import audit_service
 from app.models.audit_log import AuditAction
 
 from fastapi import UploadFile
-from app.services.cloudinary import upload_and_save_metadata
+from app.services.infra.cloudinary import upload_and_save_metadata
 
 from app.models.test import (
     Test,
@@ -35,7 +35,7 @@ from app.models.test import (
 from app.schemas.test.test_create import TestUpdate
 from datetime import datetime, timezone
 
-from app.services.cloudinary import upload_and_save_metadata
+from app.services.infra.cloudinary import upload_and_save_metadata
 from app.models.file_upload import UploadType, AccessLevel
 
 class TestService:

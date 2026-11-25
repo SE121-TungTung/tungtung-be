@@ -5,9 +5,9 @@ from uuid import UUID
 
 from app.core.database import get_db
 from app.dependencies import get_current_user, CommonQueryParams
-from app.schemas.notification import NotificationResponse, BroadcastNotificationCreate
+from app.schemas.system.notification import NotificationResponse, BroadcastNotificationCreate
 from app.repositories.notification import notification_repo
-from app.services.notification_service import notification_service
+from app.services.system.notification_service import notification_service
 from app.models.user import User
 
 # Step 1: Import core components
@@ -98,8 +98,8 @@ def broadcast_notification(
     current_user: User = Depends(get_current_user)
 ):
     """Gửi thông báo diện rộng tới toàn bộ hệ thống hoặc nhóm người dùng cụ thể."""
-    from app.schemas.notification import BroadcastNotificationCreate
-    from app.services.notification_service import run_broadcast_task
+    from app.schemas.system.notification import BroadcastNotificationCreate
+    from app.services.system.notification_service import run_broadcast_task
 
     # Only Admin or CenterAdmin can broadcast
     if current_user.role not in ["admin", "center_admin"]:
@@ -137,4 +137,4 @@ def broadcast_notification(
         channels=payload.channels
     )
     
-    return ApiResponse(data={"success": True, "target_count": len(user_ids), "message": "Notification broadcast queued successfully"})
+    return ApiResponse(data={"success": True, "target_count": len(user_ids), "message": "Notification broadcast queued successfully"})

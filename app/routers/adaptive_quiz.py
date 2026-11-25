@@ -28,7 +28,7 @@ from app.dependencies import (
     require_role,
 )
 from app.models.user import User, UserRole
-from app.schemas.adaptive_quiz import (
+from app.schemas.adaptive_quiz.adaptive_quiz import (
     AdaptiveSessionResponse,
     CalibrationStatsResponse,
     FinishSessionResponse,
@@ -43,8 +43,8 @@ from app.schemas.adaptive_quiz import (
     UpdateQuestionIRTRequest,
 )
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
-from app.services.adaptive_quiz_service import AdaptiveQuizService
-from app.services.irt_calibration_service import IRTCalibrationService
+from app.services.adaptive_quiz.adaptive_quiz_service import AdaptiveQuizService
+from app.services.adaptive_quiz.irt_calibration_service import IRTCalibrationService
 
 
 # RBAC Role Helpers

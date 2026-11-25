@@ -41,12 +41,12 @@ from app.schemas.test.speaking import (
     BatchSubmitSpeakingResponse
 )
 from app.services.test.speaking_service import speaking_service
-from app.services.cloudinary import upload_and_save_metadata
+from app.services.infra.cloudinary import upload_and_save_metadata
 
-from app.schemas.dictation import DictationResponse
+from app.schemas.test.dictation import DictationResponse
 from app.services.test.dictation_service import dictation_service
 
-from app.schemas.speaking_random import SpeakingPart1Response
+from app.schemas.test.speaking_random import SpeakingPart1Response
 from app.services.test.speaking_random_service import speaking_random_service
 
 router = APIRouter(tags=["Tests"], prefix="/tests", route_class=ResponseWrapperRoute)

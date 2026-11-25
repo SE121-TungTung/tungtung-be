@@ -19,13 +19,13 @@ from app.core.route import ResponseWrapperRoute
 from app.core.database import get_db
 from app.core.exceptions import APIException
 from app.schemas.base_schema import ApiResponse, PaginationResponse, PaginationMetadata
-from app.schemas.vocabulary import (
+from app.schemas.vocabulary.vocabulary import (
     VocabularySaveRequest,
     VocabularyUpdateRequest,
     VocabularyResponse,
 )
 from app.dependencies import require_non_guest
-from app.services.vocabulary_service import vocabulary_service
+from app.services.vocabulary.vocabulary_service import vocabulary_service
 
 router = APIRouter(
     tags=["Vocabulary"],

@@ -10,7 +10,7 @@ from app.dependencies import get_current_active_user
 from app.models.user import User
 from app.models.pronunciation import TargetType
 from app.schemas.base_schema import ApiResponse, PaginationResponse, PaginationMetadata
-from app.schemas.pronunciation import (
+from app.schemas.pronunciation.pronunciation import (
     PronunciationPracticeCreateResponse,
     PronunciationPracticeDetailResponse,
     PronunciationPracticeListItem,
@@ -18,19 +18,19 @@ from app.schemas.pronunciation import (
     PronunciationStreakResponse,
     DrillSuggestionsResponse,
 )
-from app.services.pronunciation_service import pronunciation_service
-from app.schemas.pronunciation_word_list import (
+from app.services.pronunciation.pronunciation_service import pronunciation_service
+from app.schemas.pronunciation.pronunciation_word_list import (
     WordListAddRequest,
     WordListItemResponse,
     WordListResponse,
 )
-from app.services.pronunciation_word_list_service import pronunciation_word_list_service
-from app.schemas.pronunciation_practice_set import (
+from app.services.pronunciation.pronunciation_word_list_service import pronunciation_word_list_service
+from app.schemas.pronunciation.pronunciation_practice_set import (
     PracticeSetGenerateRequest,
     PracticeSetResponse,
     DrillTopicsResponse,
 )
-from app.services.pronunciation_practice_set_service import pronunciation_practice_set_service
+from app.services.pronunciation.pronunciation_practice_set_service import pronunciation_practice_set_service
 
 # Kho dữ liệu từ vựng và câu IELTS theo 6 chủ đề chuẩn
 DRILL_TOPICS_DATA: Dict[str, List[str]] = {

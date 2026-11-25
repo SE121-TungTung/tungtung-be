@@ -17,7 +17,7 @@ from app.models.kpi import (
     ApprovalStatus, ApprovalAction, DataSource,
 )
 from app.models.user import User, UserRole
-from app.schemas.kpi import (
+from app.schemas.kpi.kpi import (
     UpdateMetricsRequest, MetricActualValueInput,
     KPIRecordListItem, KPIRecordDetailResponse,
     MetricResultResponse, RejectRequest,

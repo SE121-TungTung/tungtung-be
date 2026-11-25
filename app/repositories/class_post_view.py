@@ -17,7 +17,7 @@ from app.models.class_post import ClassPost
 from app.models.class_post_reaction import ClassPostReaction
 from app.models.class_post_comment import ClassPostComment
 from app.models.class_post_download import ClassPostDownload
-from app.schemas.class_post_view import (
+from app.schemas.class_post.class_post_view import (
     ViewerInfo,
     InteractedStudentInfo,
     DownloadedStudentInfo,

@@ -9,10 +9,10 @@ from app.models.message import Message, ChatRoom, ChatRoomMember, MessageType
 from app.models.user import User
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
 from app.schemas.base_schema import PaginationResponse
-from app.schemas.message import ConversationResponse, MessageResponse
+from app.schemas.message.message import ConversationResponse, MessageResponse
 
 from app.repositories.message import recipient_repository as recipient_repo
-from app.schemas.user import UserMiniResponse
+from app.schemas.system.user import UserMiniResponse
 
 class ConversationService:
     async def get_user_conversations(

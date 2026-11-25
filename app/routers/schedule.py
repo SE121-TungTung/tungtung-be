@@ -6,8 +6,8 @@ from uuid import UUID
 
 from app.core.database import get_db
 from app.dependencies import get_current_admin_user, get_current_active_user, get_current_week_range
-from app.services.schedule_service import schedule_service
-from app.schemas.schedule import (
+from app.services.schedule.schedule_service import schedule_service
+from app.schemas.schedule.schedule import (
     ScheduleGenerateRequest, 
     ScheduleProposal, 
     SessionCreate, 

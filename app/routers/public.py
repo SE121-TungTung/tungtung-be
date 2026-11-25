@@ -9,13 +9,13 @@ from app.core.database import get_db
 from app.models.academic import Course, Class, CourseStatus, ClassStatus
 from app.models.lead import Lead, LeadStatus
 from app.models.user import User, UserRole, UserStatus
-from app.schemas.public import PublicCourseResponse, PublicClassResponse, PublicLeadCreate
+from app.schemas.system.public import PublicCourseResponse, PublicClassResponse, PublicLeadCreate
 from app.schemas.base_schema import ApiResponse
-from app.schemas.notification import NotificationCreate
+from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
-from app.services.notification_service import notification_service
+from app.services.system.notification_service import notification_service
 from app.core.redis import redis_manager
-from app.services.chatbot_service import chatbot_service
+from app.services.ai.chatbot_service import chatbot_service
 from app.dependencies import get_current_user_optional
 
 

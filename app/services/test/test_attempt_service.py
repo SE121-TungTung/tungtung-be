@@ -31,11 +31,11 @@ from app.schemas.test.test_attempt import (
 )
 from app.schemas.test.test_read import TestAttemptDetailResponse, QuestionResultResponse
 
-from app.services.audit_log_service import audit_service
+from app.services.system.audit_log_service import audit_service
 from app.models.audit_log import AuditAction
 
-from app.services.notification_service import notification_service
-from app.schemas.notification import NotificationCreate
+from app.services.system.notification_service import notification_service
+from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
 from app.services.test.test_grader_service import get_grader
 from app.core.redis import redis_manager

@@ -15,11 +15,11 @@ from app.schemas.base_schema import ApiResponse, PaginationResponse
 from app.core.exceptions import APIException
 from app.dependencies import get_current_user, get_current_user_optional, get_current_admin_user, CommonQueryParams
 
-from app.services.chatbot_service import chatbot_service, normalize_audience
-from app.services.audit_log_service import audit_service
+from app.services.ai.chatbot_service import chatbot_service, normalize_audience
+from app.services.system.audit_log_service import audit_service
 from app.models.audit_log import AuditAction
 from app.models.chatbot_document import ChatbotDocument, DocCategory, DocStatus, DEFAULT_DOCUMENT_AUDIENCE
-from app.schemas.chatbot import (
+from app.schemas.ai.chatbot import (
     ChatbotDocumentResponse,
     ChatbotDocumentAudienceUpdate,
     ChatbotDocumentBulkAudienceUpdate,
@@ -121,8 +121,8 @@ async def _process_upload_to_ai(
             db.commit()
 
             # Send success notification
-            from app.services.notification_service import notification_service
-            from app.schemas.notification import NotificationCreate
+            from app.services.system.notification_service import notification_service
+            from app.schemas.system.notification import NotificationCreate
             from app.models.notification import NotificationType, NotificationPriority
 
             noti = NotificationCreate(
@@ -146,8 +146,8 @@ async def _process_upload_to_ai(
 
             # Send failure notification
             try:
-                from app.services.notification_service import notification_service
-                from app.schemas.notification import NotificationCreate
+                from app.services.system.notification_service import notification_service
+                from app.schemas.system.notification import NotificationCreate
                 from app.models.notification import NotificationType, NotificationPriority
 
                 noti = NotificationCreate(

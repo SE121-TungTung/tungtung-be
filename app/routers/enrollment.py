@@ -16,7 +16,7 @@ from app.models.academic import ClassEnrollment, Class, ClassStatus, PaymentStat
 from app.models.finance import Invoice, InvoiceStatus
 from app.models.user import User, UserRole
 from app.schemas.base_schema import ApiResponse, PaginationResponse, PaginationMetadata
-from app.schemas.enrollment import ClassEnrollmentResponse
+from app.schemas.academic.enrollment import ClassEnrollmentResponse
 from app.routers.generator import create_crud_router
 from pydantic import BaseModel
 from decimal import Decimal
@@ -217,4 +217,4 @@ async def create_enrollment(
 
     # Enrich response
     item = _enrich_enrollment(db, enrollment)
-    return ApiResponse(success=True, data=item, message="Đăng ký lớp học thành công")
+    return ApiResponse(success=True, data=item, message="Đăng ký lớp học thành công")
