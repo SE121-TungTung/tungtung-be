@@ -43,6 +43,7 @@ from app.services.flashcard_service import (
     flashcard_stats_service,
 )
 from app.repositories.flashcard import flashcard_review_repo
+from app.repositories.self_study import daily_goal_repo
 
 # ---- RBAC helpers ----
 _require_content_manager = require_any_role(
@@ -319,6 +320,7 @@ async def get_due_cards(
             card_resp.due_date = review.due_date
             card_resp.stability = review.stability
             card_resp.difficulty = review.difficulty
+            card_resp.is_starred = review.is_starred
         else:
             card_resp.review_state = "new"
         result.append(card_resp.model_dump())
@@ -351,6 +353,7 @@ async def submit_review(
     **Acceptance**: rating=3 với thẻ mới → `due_date` khoảng 4–8 ngày từ now.
     """
     review = await flashcard_review_service.submit_review(db, user_id=current_user.id, payload=payload)
+    daily_goal_repo.increment_flashcards(db, current_user.id)
 
     from datetime import datetime as _dt
     interval_days = (review.due_date - _dt.now(review.due_date.tzinfo)).days if review.due_date else 0

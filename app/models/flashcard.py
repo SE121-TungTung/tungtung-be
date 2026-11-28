@@ -101,4 +101,6 @@ class FlashcardReview(BaseModel):
     due_date = Column(DateTime(timezone=True), nullable=True)
     last_rating = Column(Enum(Rating, name="review_rating_enum", native_enum=False, values_callable=lambda x: [e.value for e in x]), nullable=True)
 
+    is_starred = Column(Boolean, default=False, nullable=False)
+
     card = relationship("Flashcard", back_populates="reviews")

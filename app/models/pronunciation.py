@@ -13,6 +13,7 @@ class TargetType(str, enum.Enum):
     WORD = "word"
     PHRASE = "phrase"
     SENTENCE = "sentence"
+    PARAGRAPH = "paragraph"
     IPA = "ipa"
 
 

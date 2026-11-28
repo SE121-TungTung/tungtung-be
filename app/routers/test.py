@@ -34,6 +34,7 @@ from app.schemas.test.test_attempt import (
 
 from app.services.test.test import test_service
 from app.services.test.test_attempt_service import attempt_service
+from app.services.self_study_tasks import collect_test_mistakes
 
 from app.schemas.test.speaking import (
     PreUploadResponse,
@@ -287,10 +288,12 @@ def start_test_attempt(
 async def submit_test_attempt(
     attempt_id: UUID,
     payload: SubmitAttemptRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user)
 ):
     result = await attempt_service.submit_attempt(db=db, attempt_id=attempt_id, data=payload, user_id=current_user.id)
+    background_tasks.add_task(collect_test_mistakes, attempt_id, current_user.id)
     return ApiResponse(data=result)
 
 @router.post("/{test_id}/guest-start", response_model=ApiResponse[StartAttemptResponse])

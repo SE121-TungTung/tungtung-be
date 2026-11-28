@@ -104,6 +104,7 @@ class FlashcardWithReviewResponse(FlashcardResponse):
     due_date: Optional[datetime] = None
     stability: Optional[float] = None
     difficulty: Optional[float] = None
+    is_starred: bool = False
 
 
 # ---------------------------------------------------------------------------

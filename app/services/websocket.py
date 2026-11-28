@@ -426,3 +426,6 @@ class ConnectionManager:
 
 
 websocket_manager = ConnectionManager()
+
+# Backward compatibility alias
+manager = websocket_manager

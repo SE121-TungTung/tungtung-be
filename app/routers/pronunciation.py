@@ -148,7 +148,7 @@ async def get_drill_suggestions(
 async def create_practice(
     audio: UploadFile = File(..., description="File âm thanh giọng đọc (wav, mp3, m4a, webm)"),
     target: str = Form(..., description="Từ, cụm từ, câu hoặc âm IPA mẫu"),
-    target_type: TargetType = Form(TargetType.WORD, description="Loại mục tiêu: word, phrase, sentence, ipa"),
+    target_type: TargetType = Form(TargetType.WORD, description="Loại mục tiêu: word, phrase, sentence, paragraph, ipa"),
     accent: Optional[str] = Form("US", description="Giọng chuẩn đối chiếu: US (Mỹ) hoặc UK (Anh)"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
@@ -211,7 +211,7 @@ async def get_practice_streak(
 async def list_practices(
     page: int = Query(1, ge=1, description="Số trang (từ 1)"),
     limit: int = Query(20, ge=1, le=100, description="Số bản ghi mỗi trang"),
-    target_type: Optional[TargetType] = Query(None, description="Lọc theo target_type (word, phrase, sentence, ipa)"),
+    target_type: Optional[TargetType] = Query(None, description="Lọc theo target_type (word, phrase, sentence, paragraph, ipa)"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):

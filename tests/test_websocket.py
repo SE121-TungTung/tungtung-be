@@ -12,9 +12,10 @@ from fastapi import WebSocket, WebSocketDisconnect
 def manager_instance():
     # Sử dụng một instance mới cho mỗi test
     new_manager = ConnectionManager()
-    # Mock task để tránh lỗi khi cleanup
-    new_manager._heartbeat_task = MagicMock()
-    return new_manager
+    new_manager.start_heartbeat = MagicMock()
+    yield new_manager
+    if new_manager._heartbeat_task and not new_manager._heartbeat_task.done():
+        new_manager._heartbeat_task.cancel()
 
 @pytest.fixture
 def mock_websocket():
@@ -103,8 +104,8 @@ async def test_send_personal_message_offline_queuing(manager_instance, user_ids)
     assert manager_instance.message_queues[user_id][0] == message
 
 @pytest.mark.asyncio
-async def test_send_queued_messages_on_reconnect():
-    manager = ConnectionManager()
+async def test_send_queued_messages_on_reconnect(manager_instance):
+    manager = manager_instance
 
     user_id = uuid4()
 

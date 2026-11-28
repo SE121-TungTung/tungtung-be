@@ -7,10 +7,10 @@ from app.core.config import settings
 from app.core.exceptions import APIException, api_exception_handler, http_exception_handler, global_exception_handler, validation_exception_handler
 from app.routers import (
     auth, users, room, course, classes, enrollment, class_session,
-    attendance, schedule, ga_schedule, message, test,
+    attendance, schedule, ga_schedule, auto_schedule, message, test,
     notification, kpi, invoice, payment, report, refund,
     chatbot, audit_log, recommendation, substitution, certificate, vocabulary, public,
-    lead, class_posts, class_post_comments, wallet, pronunciation, dictionary
+    lead, class_posts, class_post_comments, wallet, pronunciation, dictionary, schedule_runs, self_study
 )
 from app.routers import flashcard
 from fastapi.middleware.cors import CORSMiddleware
@@ -78,6 +78,8 @@ api_router.include_router(class_session.router)
 api_router.include_router(attendance.router)
 api_router.include_router(schedule.router)
 api_router.include_router(ga_schedule.router)
+api_router.include_router(auto_schedule.router)
+api_router.include_router(schedule_runs.router)
 api_router.include_router(message.router)
 api_router.include_router(test.router)
 api_router.include_router(notification.router)
@@ -100,6 +102,7 @@ api_router.include_router(flashcard.router)
 api_router.include_router(public.router)
 api_router.include_router(pronunciation.router)
 api_router.include_router(dictionary.router)
+api_router.include_router(self_study.router)
 
 app.include_router(api_router, prefix="/api/v1")
 
