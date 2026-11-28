@@ -70,11 +70,15 @@ class GAClassInput:
     teacher_id: UUID
     room_id: Optional[UUID]          # Preferred room (nullable)
     max_students: int
-    current_students: int            # Added for HC5 and SC4
     sessions_per_week: int
     preferred_slots: List[Dict]       # Soft: [{"day": "monday", "slots": [1,2]}, ...]
     unavailable_slots: List[Dict]    # Hard: [{"day": "wednesday", "slots": [1,2,3,4,5,6]}, ...]
+    current_students: int = 0        # Added for HC5 and SC4
     preferred_time_period: Optional[str] = None  # "morning" / "afternoon" / "evening"
+
+    def __post_init__(self):
+        if self.current_students <= 0:
+            self.current_students = self.max_students
 
 
 @dataclass

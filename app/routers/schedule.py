@@ -13,7 +13,8 @@ from app.schemas.schedule import (
     SessionCreate, 
     SessionUpdate, 
     SessionResponse, 
-    WeeklySchedule
+    WeeklySchedule,
+    CalendarScheduleResponse
 )
 
 # Step 1: Import core components
@@ -113,3 +114,30 @@ async def get_weekly_schedule_view(
         db, start_date, end_date, class_id=class_id, user_id=user_id
     )
     return ApiResponse(data=result)
+
+
+@router.get("/calendar", tags=["Schedule Viewing"], response_model=ApiResponse[CalendarScheduleResponse])
+async def get_calendar_schedule_view(
+    start_date: date = Query(..., description="Ngày bắt đầu (YYYY-MM-DD)"),
+    end_date: date = Query(..., description="Ngày kết thúc (YYYY-MM-DD)"),
+    class_id: Optional[UUID] = Query(None, description="Lọc theo ID lớp học"),
+    teacher_id: Optional[UUID] = Query(None, description="Lọc theo ID giáo viên"),
+    room_id: Optional[UUID] = Query(None, description="Lọc theo ID phòng học"),
+    status: Optional[str] = Query(None, description="Lọc theo trạng thái"),
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_active_user)
+):
+    """
+    Lấy danh sách các buổi học cho FullCalendar:
+    Hiển thị theo chế độ Tuần / Tháng với bộ lọc linh hoạt theo Giáo viên hoặc Phòng học.
+    """
+    result = schedule_service.get_calendar_schedule(
+        db,
+        start_date=start_date,
+        end_date=end_date,
+        class_id=class_id,
+        teacher_id=teacher_id,
+        room_id=room_id,
+        status=status,
+    )
+    return ApiResponse(data=result)

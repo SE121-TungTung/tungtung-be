@@ -33,6 +33,12 @@ class GAScheduleRequest(BaseModel):
     end_date: date = Field(..., description="Ngày kết thúc")
     class_ids: Optional[List[UUID]] = Field(None, description="Danh sách class cần xếp (null = tất cả active)")
 
+    algorithm_type: str = Field(
+        "CP_SAT",
+        pattern="^(GA|CP_SAT|HYBRID)$",
+        description="Thuật toán lập lịch: GA, CP_SAT, hoặc HYBRID"
+    )
+
     # GA Hyperparameters (with sensible defaults)
     population_size: int = Field(100, ge=10, le=500, description="Kích thước quần thể")
     generations: int = Field(300, ge=10, le=2000, description="Số thế hệ tối đa")
@@ -122,6 +128,7 @@ class GARunResponse(BaseModel):
     run_id: UUID
     status: str
     review_status: Optional[str] = None
+    algorithm_type: Optional[str] = None  # 'GA' | 'CP_SAT' | 'HYBRID'
     best_fitness: Optional[float] = None
     hard_violations: Optional[int] = None
     soft_score: Optional[float] = None
@@ -134,6 +141,7 @@ class GARunResponse(BaseModel):
     completed_at: Optional[datetime] = None
     created_at: datetime
     error_message: Optional[str] = None
+    runtime: Optional[float] = None
 
     class Config:
         from_attributes = True
@@ -151,6 +159,7 @@ class GAApplyResponse(BaseModel):
     """Response khi apply GA proposal."""
     success: bool
     created_count: int
+    skipped_count: int = 0  # Số sessions bị skip do đã tồn tại (tránh đụng độ)
     message: str
     applied_run_id: UUID
 

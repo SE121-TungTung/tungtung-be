@@ -9,7 +9,7 @@ import logging
 from app.schemas.schedule import (
     TimeSlot, ScheduleGenerateRequest, ScheduleProposal, 
     SessionProposal, ConflictInfo, SessionCreate, SessionUpdate, SessionResponse,
-    WeeklySchedule, WeeklySession
+    WeeklySchedule, WeeklySession, CalendarSession, CalendarScheduleResponse
 )
 
 from app.models.academic import Room
@@ -21,6 +21,7 @@ from app.repositories.user import user_repository
 from app.repositories.room import room_repository
 from app.repositories.class_session import class_repository
 from app.repositories.class_session import class_session_repository
+from app.repositories.schedule_apply import schedule_apply_repository
 from app.core import config
 
 from app.services.notification_service import notification_service
@@ -491,7 +492,72 @@ class ScheduleService:
             ))
             
         return WeeklySchedule(schedule=schedule_data)
-            
+
+    def get_calendar_schedule(
+        self,
+        db: Session,
+        start_date: date,
+        end_date: date,
+        class_id: Optional[UUID] = None,
+        teacher_id: Optional[UUID] = None,
+        room_id: Optional[UUID] = None,
+        status: Optional[str] = None,
+    ) -> CalendarScheduleResponse:
+        """
+        Lấy danh sách các buổi học cho FullCalendar:
+        Hỗ trợ khoảng ngày linh hoạt (Tuần, Tháng), lọc theo giáo viên, phòng học, lớp học.
+        """
+        query = db.query(ClassSession).filter(
+            ClassSession.session_date >= start_date,
+            ClassSession.session_date <= end_date,
+        )
+
+        if status:
+            query = query.filter(ClassSession.status == status)
+        else:
+            query = query.filter(ClassSession.status.in_(['scheduled', 'in_progress', 'completed']))
+
+        if class_id:
+            query = query.filter(ClassSession.class_id == class_id)
+
+        if teacher_id:
+            query = query.filter(
+                (ClassSession.teacher_id == teacher_id) | (ClassSession.substitute_teacher_id == teacher_id)
+            )
+
+        if room_id:
+            query = query.filter(ClassSession.room_id == room_id)
+
+        sessions = query.order_by(ClassSession.session_date.asc(), ClassSession.start_time.asc()).all()
+
+        calendar_sessions = []
+        for session in sessions:
+            class_obj = self.class_repo.get(db, session.class_id)
+            active_teacher_id = session.substitute_teacher_id if session.substitute_teacher_id else session.teacher_id
+            teacher = self.user_repo.get(db, active_teacher_id) if active_teacher_id else None
+            room = self.room_repo.get(db, session.room_id) if session.room_id else None
+
+            calendar_sessions.append(CalendarSession(
+                session_id=session.id,
+                session_date=session.session_date,
+                start_time=session.start_time,
+                end_time=session.end_time,
+                time_slots=session.time_slots or [],
+                class_id=session.class_id,
+                class_name=class_obj.name if class_obj else "Lớp học",
+                teacher_id=active_teacher_id or session.class_id,
+                teacher_name=f"{teacher.first_name} {teacher.last_name}" if teacher else "Chưa gán",
+                room_id=session.room_id,
+                room_name=room.name if room else "Chưa gán phòng",
+                topic=session.topic,
+                status=session.status or "scheduled",
+            ))
+
+        return CalendarScheduleResponse(
+            sessions=calendar_sessions,
+            total=len(calendar_sessions),
+        )
+
     
     async def create_session_manual(
         self, 
@@ -511,6 +577,9 @@ class ScheduleService:
         if not teacher_id:
             raise HTTPException(400, "Class has no teacher and no teacher_id provided")
 
+        # Coordinate manual inserts with proposal apply transactions.
+        schedule_apply_repository.lock_resources(db, [teacher_id], [])
+
         # 3. Check Teacher Conflict
         if self._check_teacher_conflict(db, teacher_id, data.session_date, data.time_slots):
             raise HTTPException(409, "Teacher has conflict at this time")
@@ -521,7 +590,13 @@ class ScheduleService:
             room_id = self._find_available_room(db, data.session_date, data.time_slots, class_obj.max_students)
             if not room_id: 
                 raise HTTPException(409, "No available room found")
-        elif self._check_room_conflict(db, room_id, data.session_date, data.time_slots):
+        schedule_apply_repository.lock_resources(db, [], [room_id], [class_obj.id])
+        capacity = schedule_apply_repository.get_capacity_map(
+            db, [class_obj.id], [room_id]
+        ).get((class_obj.id, room_id))
+        if capacity is None or capacity[1] < capacity[0]:
+            raise HTTPException(409, "Room capacity is insufficient for this class")
+        if self._check_room_conflict(db, room_id, data.session_date, data.time_slots):
             raise HTTPException(409, "Room is not available at this time")
             
         # 5. Calculate Time Range
@@ -628,19 +703,37 @@ class ScheduleService:
             raise HTTPException(404, "Session not found")
         
         # Check conflicts if changing time/date
-        if update_data.session_date or update_data.time_slots:
+        if (
+            update_data.session_date
+            or update_data.time_slots
+            or update_data.teacher_id
+            or update_data.room_id
+        ):
             new_date = update_data.session_date or session.session_date
             new_slots = update_data.time_slots or session.time_slots
             teacher_id = update_data.teacher_id or session.teacher_id
+            room_id = update_data.room_id or session.room_id
+            schedule_apply_repository.lock_resources(
+                db,
+                [teacher_id],
+                [room_id] if room_id else [],
+                [session.class_id],
+            )
+            if room_id:
+                capacity = schedule_apply_repository.get_capacity_map(
+                    db, [session.class_id], [room_id]
+                ).get((session.class_id, room_id))
+                if capacity is None or capacity[1] < capacity[0]:
+                    raise HTTPException(409, "Room capacity is insufficient for this class")
             
             if self._check_teacher_conflict(
                 db, teacher_id, new_date, new_slots, exclude_session_id=session_id
             ):
                 raise HTTPException(409, "Teacher conflict")
             
-            if update_data.room_id:
+            if room_id:
                 if self._check_room_conflict(
-                    db, update_data.room_id, new_date, new_slots, exclude_session_id=session_id
+                    db, room_id, new_date, new_slots, exclude_session_id=session_id
                 ):
                     raise HTTPException(409, "Room conflict")
         

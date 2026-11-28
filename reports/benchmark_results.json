@@ -1,0 +1,23 @@
+[
+    {
+        "dataset": "Small (5 C, 3 R, 2 W)",
+        "algorithm": "GA",
+        "runtime": 9.526952028274536,
+        "hard_violations": 0,
+        "soft_penalty": 0.0
+    },
+    {
+        "dataset": "Small (5 C, 3 R, 2 W)",
+        "algorithm": "CP-SAT",
+        "runtime": 0.35424208641052246,
+        "hard_violations": 0,
+        "soft_penalty": 0.0
+    },
+    {
+        "dataset": "Small (5 C, 3 R, 2 W)",
+        "algorithm": "HYBRID",
+        "runtime": 3.4560797214508057,
+        "hard_violations": 0,
+        "soft_penalty": 0.0
+    }
+]

@@ -136,6 +136,25 @@ class WeeklySession(BaseModel):
 class WeeklySchedule(BaseModel):
     schedule: List[WeeklySession]
 
+class CalendarSession(BaseModel):
+    session_id: UUID
+    session_date: date
+    start_time: time
+    end_time: time
+    time_slots: List[int] = Field(default_factory=list)
+    class_id: UUID
+    class_name: str
+    teacher_id: UUID
+    teacher_name: str
+    room_id: Optional[UUID] = None
+    room_name: Optional[str] = "N/A"
+    topic: Optional[str] = None
+    status: str = "scheduled"
+
+class CalendarScheduleResponse(BaseModel):
+    sessions: List[CalendarSession]
+    total: int
+
 class ScheduleCopyRequest(BaseModel):
     """Copy schedule từ tuần/tháng trước (AF1)"""
     source_start_date: date

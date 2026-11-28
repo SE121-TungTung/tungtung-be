@@ -60,6 +60,7 @@ def test_get_run_result_success(mock_db_session):
     mock_run.created_at = datetime.now(timezone.utc)
     mock_run.result_summary = {"total_sessions": 2, "conflict_count": 0}
     mock_run.config = {}
+    mock_run.error_message = None
 
     # Mock DB Query for GARun
     mock_query = mock_db_session.query.return_value

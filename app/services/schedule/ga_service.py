@@ -31,6 +31,7 @@ from app.schemas.ga_schedule import (
     TeacherUnavailabilityResponse,
 )
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
+from app.repositories.schedule_apply import schedule_apply_repository
 
 from app.services.schedule.genetic_algorithm import (
     GAClassInput,
@@ -44,6 +45,9 @@ from app.services.schedule.genetic_algorithm import (
     _build_lookups,
 )
 
+from app.services.schedule.cp_sat_solver import run_cp_sat
+from app.services.schedule.hybrid_solver import run_hybrid
+
 from app.services.notification_service import notification_service
 from app.schemas.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
@@ -52,13 +56,14 @@ from app.core.database import SessionLocal
 
 logger = logging.getLogger(__name__)
 
-# System time slots — mirrors schedule_service.SYSTEM_TIME_SLOTS
+# System time slots — keep aligned with schedule_service and the frontend.
 SYSTEM_TIME_SLOTS = [
-    TimeSlotConfig(1, time(8, 0), time(10, 0)),
-    TimeSlotConfig(2, time(10, 0), time(12, 0)),
-    TimeSlotConfig(3, time(13, 0), time(15, 0)),
-    TimeSlotConfig(4, time(15, 0), time(17, 0)),
-    TimeSlotConfig(5, time(18, 0), time(20, 0)),
+    TimeSlotConfig(1, time(8, 0), time(9, 30)),
+    TimeSlotConfig(2, time(9, 45), time(11, 15)),
+    TimeSlotConfig(3, time(13, 0), time(14, 30)),
+    TimeSlotConfig(4, time(14, 45), time(16, 15)),
+    TimeSlotConfig(5, time(18, 0), time(19, 30)),
+    TimeSlotConfig(6, time(19, 45), time(21, 15)),
 ]
 
 
@@ -90,6 +95,7 @@ class GAScheduleService:
         """
         # 1. Create GARun record (status=pending)
         config_dict = {
+            "algorithm_type": request.algorithm_type,
             "population_size": request.population_size,
             "generations": request.generations,
             "crossover_rate": request.crossover_rate,
@@ -121,6 +127,7 @@ class GAScheduleService:
         return GARunResponse(
             run_id=run_id,
             status=ga_run.status.value,
+            algorithm_type=request.algorithm_type,
             start_date=ga_run.start_date,
             end_date=ga_run.end_date,
             created_at=ga_run.created_at,
@@ -169,15 +176,35 @@ class GAScheduleService:
                     penalty_preserve_existing=request.penalty_preserve_existing,
                 )
 
-                # Run GA engine
-                result = run_ga(
-                    classes=classes_input,
-                    rooms=rooms_input,
-                    constraints=constraints_input,
-                    config=ga_config,
-                    time_slots_config=SYSTEM_TIME_SLOTS,
-                    date_range=(request.start_date, request.end_date),
-                )
+                # Run Engine
+                alg = getattr(request, "algorithm_type", "GA")
+                if alg == "CP_SAT":
+                    result = run_cp_sat(
+                        classes=classes_input,
+                        rooms=rooms_input,
+                        constraints=constraints_input,
+                        config=ga_config,
+                        time_slots_config=SYSTEM_TIME_SLOTS,
+                        date_range=(request.start_date, request.end_date),
+                    )
+                elif alg == "HYBRID":
+                    result = run_hybrid(
+                        classes=classes_input,
+                        rooms=rooms_input,
+                        constraints=constraints_input,
+                        config=ga_config,
+                        time_slots_config=SYSTEM_TIME_SLOTS,
+                        date_range=(request.start_date, request.end_date),
+                    )
+                else:
+                    result = run_ga(
+                        classes=classes_input,
+                        rooms=rooms_input,
+                        constraints=constraints_input,
+                        config=ga_config,
+                        time_slots_config=SYSTEM_TIME_SLOTS,
+                        date_range=(request.start_date, request.end_date),
+                    )
 
                 # Convert result to session dicts
                 lookups = _build_lookups(
@@ -226,7 +253,15 @@ class GAScheduleService:
                     },
                 }
 
+                # Cập nhật runtime & config
+                cfg = dict(ga_run.config or {})
+                if ga_run.started_at and ga_run.completed_at:
+                    cfg["runtime"] = (ga_run.completed_at - ga_run.started_at).total_seconds()
+                if hasattr(request, "algorithm_type") and request.algorithm_type:
+                    cfg["algorithm_type"] = request.algorithm_type
+                ga_run.config = cfg
                 bg_db.commit()
+
                 logger.info(f"GA run {run_id} completed: {len(session_dicts)} sessions, {conflict_count} conflicts")
 
             except Exception as e:
@@ -302,10 +337,16 @@ class GAScheduleService:
         if status_str == "completed":
             review_status = "CLEAN" if (ga_run.hard_violations or 0) == 0 else "HAS_CONFLICT"
 
+        # Extract algorithm_type from config JSONB
+        algorithm_type = None
+        if ga_run.config:
+            algorithm_type = ga_run.config.get("algorithm_type")
+
         return GARunDetailResponse(
             run_id=ga_run.id,
             status=status_str,
             review_status=review_status,
+            algorithm_type=algorithm_type,
             best_fitness=ga_run.best_fitness,
             hard_violations=ga_run.hard_violations,
             soft_score=ga_run.soft_score,
@@ -318,6 +359,15 @@ class GAScheduleService:
             completed_at=ga_run.completed_at,
             created_at=ga_run.created_at,
             error_message=ga_run.error_message,
+            runtime=(
+                ga_run.config.get("runtime")
+                if ga_run.config and ga_run.config.get("runtime") is not None
+                else (
+                    (ga_run.completed_at - ga_run.started_at).total_seconds()
+                    if ga_run.started_at and ga_run.completed_at
+                    else None
+                )
+            ),
             sessions=sessions,
             conflicts=conflicts,
             statistics=summary.get("statistics", {}),
@@ -347,10 +397,16 @@ class GAScheduleService:
             if status_str == "completed":
                 review_status = "CLEAN" if (r.hard_violations or 0) == 0 else "HAS_CONFLICT"
 
+            # Extract algorithm_type from config JSONB
+            algorithm_type = None
+            if r.config:
+                algorithm_type = r.config.get("algorithm_type")
+
             items.append(GARunResponse(
                 run_id=r.id,
                 status=status_str,
                 review_status=review_status,
+                algorithm_type=algorithm_type,
                 best_fitness=r.best_fitness,
                 hard_violations=r.hard_violations,
                 soft_score=r.soft_score,
@@ -363,6 +419,7 @@ class GAScheduleService:
                 completed_at=r.completed_at,
                 created_at=r.created_at,
                 error_message=r.error_message,
+                runtime=r.config.get("runtime") if r.config else None,
             ))
 
         return PaginationResponse(
@@ -390,7 +447,7 @@ class GAScheduleService:
             4. Send notifications
             5. Update ga_runs status → applied
         """
-        ga_run = db.query(GARun).filter(GARun.id == run_id, GARun.deleted_at.is_(None)).first()
+        ga_run = schedule_apply_repository.get_run_for_update(db, run_id)
         if not ga_run:
             raise HTTPException(404, "GA run not found")
 
@@ -405,15 +462,23 @@ class GAScheduleService:
                 f"GA run phải ở trạng thái 'completed' để apply. Trạng thái hiện tại: {status_val.value}"
             )
 
+        if (ga_run.hard_violations or 0) > 0:
+            db.rollback()
+            raise HTTPException(409, "Không thể áp dụng run còn vi phạm ràng buộc cứng.")
+
         # Load proposals
-        proposals = (
-            db.query(GAScheduleProposal)
-            .filter(GAScheduleProposal.ga_run_id == run_id)
-            .all()
-        )
+        proposals = schedule_apply_repository.get_proposals(db, run_id)
 
         if not proposals:
             raise HTTPException(400, "No proposals found for this GA run")
+
+        expected_sessions = (ga_run.result_summary or {}).get("total_sessions")
+        if expected_sessions is not None and len(proposals) != expected_sessions:
+            db.rollback()
+            raise HTTPException(
+                409,
+                "Đề xuất không đủ số buổi dự kiến; hãy chạy lại bộ xếp lịch trước khi áp dụng.",
+            )
 
         # Check for hard conflicts
         conflict_proposals = [p for p in proposals if p.is_conflict]
@@ -424,7 +489,61 @@ class GAScheduleService:
                 f"Vui lòng chạy lại GA hoặc xóa các sessions có conflict."
             )
 
-        # Create ClassSession records
+        # Validate against current sessions and conflicts inside this proposal.
+        teacher_ids = sorted({p.teacher_id for p in proposals}, key=str)
+        room_ids = sorted({p.room_id for p in proposals if p.room_id}, key=str)
+        class_ids = sorted({p.class_id for p in proposals}, key=str)
+        schedule_apply_repository.lock_resources(db, teacher_ids, room_ids, class_ids)
+        capacity_map = schedule_apply_repository.get_capacity_map(db, class_ids, room_ids)
+
+        date_proposals: Dict[date, List[Any]] = {}
+        for proposal in proposals:
+            date_proposals.setdefault(proposal.session_date, []).append(proposal)
+
+        existing_by_date: Dict[date, List[ClassSession]] = {}
+        existing_sessions = schedule_apply_repository.get_sessions_for_dates(
+            db, list(date_proposals)
+        )
+        for existing in existing_sessions:
+            existing_by_date.setdefault(existing.session_date, []).append(existing)
+
+        for proposal in proposals:
+            if proposal.room_id is None:
+                db.rollback()
+                raise HTTPException(409, "Đề xuất còn buổi chưa được gán phòng học.")
+            capacity = capacity_map.get((proposal.class_id, proposal.room_id))
+            if capacity is None:
+                db.rollback()
+                raise HTTPException(409, "Không tìm thấy lớp hoặc phòng trong đề xuất.")
+            required_capacity, room_capacity = capacity
+            if room_capacity < required_capacity:
+                db.rollback()
+                raise HTTPException(409, "Sức chứa phòng không còn đủ cho sĩ số hiện tại.")
+
+            proposal_slots = set(proposal.time_slots or [])
+            for other in date_proposals[proposal.session_date]:
+                if other.id == proposal.id or not proposal_slots.intersection(other.time_slots or []):
+                    continue
+                if proposal.teacher_id == other.teacher_id or (
+                    proposal.room_id is not None and proposal.room_id == other.room_id
+                ):
+                    db.rollback()
+                    raise HTTPException(409, "Đề xuất có buổi trùng giáo viên hoặc phòng học.")
+
+            for existing in existing_by_date.get(proposal.session_date, []):
+                existing_status = getattr(existing.status, "value", existing.status)
+                if existing_status == "cancelled" or not proposal_slots.intersection(existing.time_slots or []):
+                    continue
+                if existing.class_id == proposal.class_id or existing.teacher_id == proposal.teacher_id or (
+                    proposal.room_id is not None and existing.room_id == proposal.room_id
+                ):
+                    db.rollback()
+                    raise HTTPException(
+                        409,
+                        "Lịch hiện tại đã thay đổi và xung đột với đề xuất. Hãy chạy lại bộ xếp lịch.",
+                    )
+
+        # Create all rows atomically; never silently skip part of a proposal.
         created_sessions = []
         try:
             for p in proposals:
@@ -448,6 +567,7 @@ class GAScheduleService:
             # Update classes.preferred_slots with the new weekly pattern
             self._update_class_preferred_slots(db, proposals)
 
+            db.flush()
             db.commit()
 
             # Send notifications in a separate session to avoid blocking
@@ -456,11 +576,13 @@ class GAScheduleService:
             return GAApplyResponse(
                 success=True,
                 created_count=len(created_sessions),
-                message=f"Đã tạo {len(created_sessions)} buổi học từ GA proposal",
+                skipped_count=0,
+                message=f"Đã tạo đủ {len(created_sessions)} buổi học từ đề xuất lịch.",
                 applied_run_id=run_id,
             )
 
         except HTTPException:
+            db.rollback()
             raise
         except Exception as e:
             db.rollback()
