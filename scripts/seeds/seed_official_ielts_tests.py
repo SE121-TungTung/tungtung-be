@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import re
 import urllib.request
 from decimal import Decimal
 from pathlib import Path
@@ -69,6 +70,95 @@ def cleanup_old_tests(db):
             db.delete(sec)
         db.delete(t)
     db.commit()
+
+PART_1_FORM_TEMPLATE = """# Pacific Freight & Logistics — Commercial Freight Booking Form
+
+## Client & Shipment Overview
+- Representative: Lisa · First-time commercial shipper: David
+- Company Name: {{1}}
+- Goods to be shipped: custom wooden dining chairs
+- Destination Country: {{2}} (Direct arrival: Port of Auckland)
+
+## Cargo Specifications & Protection
+- Total shipment weight (adjusted): {{3}} kg
+- Cargo dimensions: Length 2.5 m · Width 1.2 m · Height {{4}} m
+- Moisture protection: Waterproof wrapping added (+£40)
+- Insurance option selected: {{5}} policy (full retail value coverage)
+
+## Customs & Biosecurity Requirements
+- Timber preparation: kiln-dried and fully treated (no bark attached)
+- Prohibited packing materials: plant matter, {{6}}, or untreated organic material
+
+## Collection & Billing
+- Workshop pickup date: Monday, {{7}}
+- Pickup time slot: {{8}}
+- Preferred payment method: {{9}}
+- Booking Reference Number: {{10}}"""
+
+PART_4_NOTES_TEMPLATE = """# The Evolution of Global Supply Chains
+
+## Historical Foundations
+- Prior to the mid-20th century, international freight movement was largely disjointed.
+- The invention of {{31}} in 1956 standardized cargo boxes, cutting port times and shipping costs.
+- In the 1980s, Japanese automakers pioneered 'Just-in-Time' manufacturing to reduce warehouse overheads.
+- While hyper-lean, this model created severe {{32}} when a single canal or factory is disrupted.
+
+## Digitalisation, Automation & AI
+- Modern supply chains adopt {{33}} technology as an immutable ledger tracking goods from origin to consumer.
+- End-to-end transparency helps sharply lower {{34}} and counterfeiting.
+- Distribution centers now deploy autonomous mobile {{35}} (AMRs) that bring shelves directly to staff.
+- AI enables proactive inventory placement through accurate demand {{36}}.
+
+## Sustainability & Last-Mile Logistics
+- The most urgent ethical challenge facing global logistics networks is {{37}} (maritime shipping produces ~3% of GHG emissions).
+- Major shipping groups are trialling green {{38}} as a zero-carbon alternative fuel.
+- The least efficient, costliest stage to the customer's doorstep is {{39}} delivery.
+- Urban networks are installing automated micro-fulfillment {{40}} to cut delivery times to hours."""
+
+TERMINAL_3_MAP_URL = "/assets/maps/terminal-3-map.svg"
+TERMINAL_3_LETTERS = ["A", "B", "C", "D", "E", "F", "G"]
+
+
+def normalize_options(raw_options):
+    """Convert raw seed option items (strings or dicts) into [{key, text}]."""
+    if not raw_options:
+        return None
+    if isinstance(raw_options, dict):
+        return [{"key": str(k).strip(), "text": str(v).strip()} for k, v in raw_options.items()]
+    if not isinstance(raw_options, list):
+        return None
+
+    normalized = []
+    for idx, item in enumerate(raw_options):
+        fallback_key = chr(65 + idx) if idx < 26 else str(idx + 1)
+        if isinstance(item, str):
+            text_val = item.strip()
+            match = re.match(r"^([A-Za-z0-9]{1,3})\s*[.)\]:-]\s*(.+)$", text_val)
+            if match:
+                normalized.append({"key": match.group(1).strip().upper(), "text": match.group(2).strip()})
+            else:
+                normalized.append({"key": fallback_key, "text": text_val})
+        elif isinstance(item, dict):
+            key = str(item.get("key") or item.get("id") or item.get("label") or fallback_key).strip()
+            text_val = str(item.get("text") or item.get("content") or item.get("value") or "").strip()
+            prefix_match = re.match(r"^([A-Za-z0-9]{1,3})\s*[.)\]:-]\s*(.+)$", text_val)
+            if prefix_match and prefix_match.group(1).strip().upper() == key.upper():
+                text_val = prefix_match.group(2).strip()
+            entry = {"key": key, "text": text_val}
+            if "is_correct" in item:
+                entry["is_correct"] = bool(item["is_correct"])
+            normalized.append(entry)
+    return normalized
+
+
+def clean_completion_blanks(q_text: str) -> str:
+    """Normalize malformed blanks like [[_______]_] or repeated underscores into [_______]."""
+    if not q_text:
+        return q_text
+    cleaned = re.sub(r"[\[\]_]*_{2,}[\[\]_]*", "[_______]", q_text)
+    cleaned = re.sub(r"(?<=\s)_(?=\s|$)", "[_______]", cleaned)
+    return cleaned
+
 
 def fetch_json(url):
     print(f"[*] Downloading authentic IELTS data: {url}")
@@ -156,28 +246,51 @@ def seed_tests():
 
             for g_idx, g in enumerate(s.get("question_groups", []), 1):
                 raw_q_type = g.get("question_type", "sentence-completion")
-                q_type = QuestionType.MULTIPLE_CHOICE if "multiple-choice" in raw_q_type else QuestionType.SENTENCE_COMPLETION
+                group_image_url = None
+                group_instructions = g.get("instructions", "Answer the questions.")
+                group_template = None
+
+                if s_idx in (1, 4) and "sentence-completion" in raw_q_type:
+                    q_type = QuestionType.NOTE_COMPLETION
+                    group_template = PART_1_FORM_TEMPLATE if s_idx == 1 else PART_4_NOTES_TEMPLATE
+                elif s_idx == 2 and g_idx == 2:
+                    q_type = QuestionType.DIAGRAM_LABELING
+                    group_image_url = TERMINAL_3_MAP_URL
+                    group_instructions = (
+                        "Look at the map of Greenwich Airport Terminal 3 below. "
+                        "Match each facility (16–20) to the correct letter (A–G)."
+                    )
+                elif s_idx == 3 and g_idx == 2:
+                    q_type = QuestionType.MATCHING_FEATURES
+                elif "multiple-choice" in raw_q_type:
+                    q_type = QuestionType.MULTIPLE_CHOICE
+                else:
+                    q_type = QuestionType.SENTENCE_COMPLETION
 
                 q_group = QuestionGroup(
                     part_id=part_l.id,
                     name=f"Questions Group {g_idx}",
                     order_number=g_idx,
                     question_type=q_type,
-                    instructions=g.get("instructions", "Answer the questions."),
+                    instructions=group_instructions,
+                    image_url=group_image_url,
                 )
                 db.add(q_group)
                 db.flush()
 
                 for local_idx, q in enumerate(g.get("questions", []), 1):
                     q_text = q.get("text") or q.get("stem") or f"Question {q_l_global}"
-                    # Format blanks cleanly
-                    if "sentence-completion" in raw_q_type:
-                        q_text = q_text.replace("________", "[_______]").replace("______", "[_______]")
-                        if "[_______]" not in q_text and "_" in q_text:
-                            q_text = q_text.replace("_", "[_______]")
+                    if q_type in (QuestionType.SENTENCE_COMPLETION, QuestionType.NOTE_COMPLETION):
+                        q_text = clean_completion_blanks(q_text)
 
-                    options = q.get("options")
+                    if q_type == QuestionType.DIAGRAM_LABELING:
+                        options = [{"key": letter, "text": f"Location {letter}"} for letter in TERMINAL_3_LETTERS]
+                    else:
+                        options = normalize_options(q.get("options"))
                     ans = q.get("answer", "")
+                    extra_meta = None
+                    if local_idx == 1 and group_template:
+                        extra_meta = {"group_template": group_template}
 
                     qb = QuestionBank(
                         title=f"Listening Q{q_l_global} - Part {s_idx}",
@@ -188,6 +301,7 @@ def seed_tests():
                         options=options,
                         correct_answer=ans,
                         audio_url=audio_url,
+                        extra_metadata=extra_meta,
                         points=Decimal("1.0"),
                         status=ContentStatus.ACTIVE,
                         created_by=admin.id,
@@ -302,15 +416,9 @@ def seed_tests():
 
                 for local_idx, q in enumerate(g.get("questions", []), 1):
                     q_text = q.get("text") or q.get("stem") or f"Question {q_r_global}"
-                    options = q.get("options")
+                    options = normalize_options(q.get("options"))
                     if not options and g.get("word_bank"):
-                        options = []
-                        for wb_item in g.get("word_bank", []):
-                            if "." in wb_item:
-                                p_k, p_t = wb_item.split(".", 1)
-                                options.append({"key": p_k.strip(), "text": p_t.strip()})
-                            else:
-                                options.append({"key": wb_item, "text": wb_item})
+                        options = normalize_options(g.get("word_bank", []))
                     ans = q.get("answer", "")
 
                     # Handle table completion rows if text is just Row X

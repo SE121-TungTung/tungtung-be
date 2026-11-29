@@ -14,3 +14,6 @@ media/*
 
 # Generated audit, OpenAPI, and benchmark artifacts
 artifacts/
+
+# Local extracted PDF/OCR datasets (not tracked in Git)
+scripts/seeds/extracted/
