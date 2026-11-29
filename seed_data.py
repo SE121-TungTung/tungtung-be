@@ -20,7 +20,16 @@ from app.models import (
 from app.models.user import UserRole, UserStatus
 from app.models.academic import RoomType, RoomStatus, CourseLevel, CourseType, CourseStatus, ClassStatus, PaymentStatus, EnrollmentStatus
 from app.models.session_attendance import SessionStatus, AttendanceStatus
-from app.models.test import TestStatus, TestType, AttemptStatus, QuestionType, SkillArea, DifficultyLevel, ContentStatus
+from app.models.test import (
+    TestStatus,
+    TestType,
+    AttemptStatus,
+    QuestionType,
+    SkillArea,
+    DifficultyLevel,
+    ContentStatus,
+    ContentPassage,
+)
 from app.models.kpi import ContractType, BonusType, MetricUnit, ApprovalStatus, DataSource, PeriodType, SalaryStatus, AdjustmentType
 
 def clean_database(db: Session):
@@ -709,6 +718,44 @@ def seed_data():
             },
         ]
 
+        listening_audio_url = "/assets/audio/ielts-listening-placement-part1.mp3"
+        listening_transcript = (
+            "Recording 1 (Question 1 — University Library Orientation):\n"
+            "Librarian: Welcome to the Main University Library. During the academic semester, our weekday opening hours "
+            "run from 8:00 AM until 9:00 PM Monday through Friday. On Saturdays and Sundays, the building closes earlier "
+            "at 5:00 PM, though the 24-hour study lounge remains accessible with your student ID.\n\n"
+            "Recording 2 (Question 2 — Horizon Travel Agency Customer Call):\n"
+            "Agent: Good morning, Horizon Travel Agency, how may I assist you?\n"
+            "Caller: Hi, I have a confirmed flight reservation to Sydney under booking reference HT-409. I don't want to "
+            "cancel the trip, but a conference came up and I need to change my departure date from the 14th to the 18th "
+            "of next month.\n\n"
+            "Recording 3 (Question 3 — City Sports & Fitness Center Enquiry):\n"
+            "Receptionist: We offer three annual membership tiers. Our Basic gym-only plan is $120 per year, the Standard "
+            "plan including swimming pool access is $150, and our Advanced membership—which covers all group coaching "
+            "sessions and sauna access—costs $180 per year.\n\n"
+            "Recording 4 (Question 4 — Campus Freshman Orientation Announcement):\n"
+            "Coordinator: Attention all incoming first-year students: due to the high number of registrants, this "
+            "afternoon's welcome orientation session has been moved from Room 204 to the main auditorium on the ground "
+            "floor of the Student Union building.\n\n"
+            "Recording 5 (Question 5 — Academic Seminar Discussion on Assessment Design):\n"
+            "Student: Professor, some students feel that graded group projects take more coordination time than individual essays.\n"
+            "Professor: I understand the scheduling challenge, but I firmly believe group projects are invaluable because "
+            "they help students develop essential collaborative teamwork and conflict-resolution skills that employers demand."
+        )
+
+        listening_passage = ContentPassage(
+            title="IELTS Academic Listening Placement — Short Recordings (Questions 1–5)",
+            content_type="listening_audio",
+            audio_url=listening_audio_url,
+            text_content=listening_transcript,
+            word_count=len(listening_transcript.split()),
+            duration_seconds=113,
+            status=ContentStatus.ACTIVE,
+            created_by=users_map["admin@tungtung.edu.vn"].id,
+        )
+        db.add(listening_passage)
+        db.flush()
+
         q_listening_bank = []
         for qd in listening_questions_data:
             q = QuestionBank(
@@ -719,6 +766,7 @@ def seed_data():
                 difficulty_level=DifficultyLevel.MEDIUM,
                 options=qd["options"],
                 correct_answer=qd["correct"],
+                audio_url=listening_audio_url,
                 points=Decimal(2.0),
                 status=ContentStatus.ACTIVE
             )
@@ -739,7 +787,10 @@ def seed_data():
         part_l = TestSectionPart(
             test_section_id=sec_l.id,
             name="Part 1",
-            order_number=1
+            order_number=1,
+            passage_id=listening_passage.id,
+            audio_url=listening_audio_url,
+            instructions="Listen to the five short recordings and answer Questions 1–5."
         )
         db.add(part_l)
         db.flush()

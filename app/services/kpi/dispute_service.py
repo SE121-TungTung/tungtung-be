@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import List
 
 from app.models.kpi import KpiDispute, KPIRecord, ApprovalStatus, DisputeStatus
-from app.schemas.kpi import KpiDisputeCreate, KpiDisputeResolveRequest
+from app.schemas.kpi.kpi import KpiDisputeCreate, KpiDisputeResolveRequest
 
 
 class KpiDisputeService:
@@ -66,8 +66,8 @@ class KpiDisputeService:
 
         # Trigger notification to all active admins
         try:
-            from app.services.notification_service import notification_service
-            from app.schemas.notification import NotificationCreate
+            from app.services.system.notification_service import notification_service
+            from app.schemas.system.notification import NotificationCreate
             from app.models.notification import NotificationType, NotificationPriority
             from app.models.user import User, UserRole, UserStatus
 
@@ -128,8 +128,8 @@ class KpiDisputeService:
 
         # Trigger notification to teacher
         try:
-            from app.services.notification_service import notification_service
-            from app.schemas.notification import NotificationCreate
+            from app.services.system.notification_service import notification_service
+            from app.schemas.system.notification import NotificationCreate
             from app.models.notification import NotificationType, NotificationPriority
 
             status_str = "chấp nhận" if payload.status == DisputeStatus.RESOLVED else "từ chối"

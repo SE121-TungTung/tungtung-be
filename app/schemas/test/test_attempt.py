@@ -129,6 +129,8 @@ class TestAttemptHistoryResponse(BaseModel):
     score: Optional[float] = None
     started_at: datetime
     submitted_at: Optional[datetime] = None
+    time_limit_minutes: Optional[int] = None
+    skill: Optional[str] = None
 
 class GuestSubmitAttemptResponse(BaseModel):
     attempt_id: UUID

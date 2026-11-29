@@ -4,8 +4,8 @@ from uuid import UUID
 from typing import List, Optional
 
 from app.core.database import get_db
-from app.services.attendance_service import attendance_service
-from app.schemas.attendance import (
+from app.services.academic.attendance_service import attendance_service
+from app.schemas.academic.attendance import (
     BatchAttendanceRequest, AttendanceResponseItem,
     StudentCheckInRequest, StudentCheckInResponse,
     BatchNoteUpdateRequest, QRTokenResponse,

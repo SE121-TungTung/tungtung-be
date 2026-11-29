@@ -13,7 +13,7 @@ from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse, PaginationResponse
 from app.core.exceptions import APIException
 
-from app.schemas.message import (
+from app.schemas.message.message import (
     GroupDetailResponse,
     MessageCreate, 
     ConversationResponse, 
@@ -26,7 +26,7 @@ from app.schemas.message import (
     MessageReadResponse
 )
 
-from app.services.websocket import websocket_manager
+from app.services.infra.websocket import websocket_manager
 from app.services.message.sender_service import message_sender_service
 from app.services.message.conversation_service import message_conversation_service
 from app.services.message.interaction_service import message_interaction_service

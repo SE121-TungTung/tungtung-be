@@ -11,7 +11,7 @@ from decimal import Decimal
 import logging
 
 from app.models.kpi import KPITemplate, KPITemplateMetric
-from app.schemas.kpi import (
+from app.schemas.kpi.kpi import (
     KPITemplateCreate, KPITemplateUpdate,
     KPITemplateMetricCreate, KPITemplateMetricUpdate,
 )

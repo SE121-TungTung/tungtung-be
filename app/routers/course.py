@@ -6,12 +6,12 @@ from app.core.database import get_db
 from app.dependencies import get_current_admin_user, CommonQueryParams, get_current_active_user, require_any_role
 from app.models.academic import Course
 from app.models.user import UserRole
-from app.services.course_service import course_service
+from app.services.academic.course_service import course_service
 from app.routers.generator import create_crud_router
 
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import PaginationResponse
-from app.schemas.course import CourseResponse
+from app.schemas.academic.course import CourseResponse
 
 # Generate base CRUD
 base_router = create_crud_router(

@@ -2,22 +2,38 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, case, cast
 from sqlalchemy.dialects.postgresql import JSONB
 from uuid import UUID
-from fastapi import HTTPException
-from typing import Optional, List, Dict
-from datetime import datetime
+from fastapi import HTTPException, UploadFile
+from typing import Optional, List, Dict, Any
+from datetime import datetime, timezone
+import json
+import logging
+import math
+import re
+
+logger = logging.getLogger(__name__)
 
 from app.schemas.base_schema import PaginationResponse, PaginationMetadata
-from app.schemas.test.test_create import TestCreate
-from app.schemas.test.test_read import TestDetailResponse, TeacherTestDetailResponse, TeacherTestListResponse, StudentTestListResponse
+from app.schemas.test.test_create import (
+    TestCreate,
+    TestUpdate,
+    TestSectionCreate,
+    TeacherGenerateExplanationRequest,
+)
+from app.schemas.test.test_read import (
+    TestDetailResponse,
+    TeacherTestDetailResponse,
+    TeacherTestListResponse,
+    StudentTestListResponse,
+    DetailedQuestionExplanationResponse,
+    ParaphrasePairSchema,
+)
 from app.models.test import ContentPassage
 from app.core.exceptions import APIException
-import math
 
-from app.services.audit_log_service import audit_service
+from app.services.system.audit_log_service import audit_service
 from app.models.audit_log import AuditAction
-
-from fastapi import UploadFile
-from app.services.cloudinary import upload_and_save_metadata
+from app.services.infra.cloudinary import upload_and_save_metadata
+from app.services.infra.gemini_client import call_gemini_json
 
 from app.models.test import (
     Test,
@@ -32,13 +48,208 @@ from app.models.test import (
     DifficultyLevel,
     SkillArea
 )
-from app.schemas.test.test_create import TestUpdate
-from datetime import datetime, timezone
-
-from app.services.cloudinary import upload_and_save_metadata
 from app.models.file_upload import UploadType, AccessLevel
 
+
+OBJECTIVE_EXPLANATION_TYPES = {
+    "multiple_choice",
+    "true_false_not_given",
+    "yes_no_not_given",
+    "matching_headings",
+    "matching_information",
+    "matching_features",
+    "sentence_completion",
+    "summary_completion",
+    "note_completion",
+    "diagram_labeling",
+    "short_answer",
+    "fill_in_blank",
+}
+
+
 class TestService:
+    async def _upload_test_files(
+        self,
+        db: Session,
+        files: Optional[List[UploadFile]],
+        user_id: UUID,
+    ) -> Dict[str, str]:
+        uploaded_map: Dict[str, str] = {}
+        if not files:
+            return uploaded_map
+
+        for file in files:
+            u_type = UploadType.AUDIO
+            if file.filename and (
+                "image" in file.filename.lower()
+                or any(ext in file.filename.lower() for ext in [".jpg", ".png", ".jpeg", ".webp"])
+            ):
+                u_type = UploadType.IMAGE
+
+            file_meta = await upload_and_save_metadata(
+                db=db,
+                uploaded_file=file,
+                user_id=user_id,
+                folder="test_material",
+                upload_type_value=u_type,
+                access_level_value=AccessLevel.PUBLIC,
+            )
+            if not file_meta or not file_meta.file_path:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Upload failed for file {file.filename}",
+                )
+            uploaded_map[file.filename] = file_meta.file_path
+
+        return uploaded_map
+
+    @staticmethod
+    def _resolve_file_url(url: Optional[str], uploaded_map: Dict[str, str]) -> Optional[str]:
+        if not url:
+            return None
+        prefix = "file:"
+        if url.startswith(prefix):
+            filename = url[len(prefix):]
+            return uploaded_map.get(filename)
+        return url
+
+    def _populate_test_hierarchy(
+        self,
+        db: Session,
+        test: Test,
+        sections_data: List[TestSectionCreate],
+        user_id: UUID,
+        uploaded_map: Dict[str, str],
+    ) -> None:
+        global_order = 1
+
+        for sec in sections_data:
+            section = TestSection(
+                test_id=test.id,
+                structure_section_id=sec.structure_section_id,
+                name=sec.name,
+                skill_area=sec.skill_area,
+                order_number=sec.order_number,
+                instructions=sec.instructions,
+                time_limit_minutes=sec.time_limit_minutes,
+            )
+            db.add(section)
+            db.flush()
+
+            for part in sec.parts:
+                passage_id = part.passage_id
+                if not passage_id and part.passage:
+                    new_passage = ContentPassage(
+                        title=part.passage.title,
+                        content_type=part.passage.content_type,
+                        text_content=part.passage.text_content,
+                        audio_url=self._resolve_file_url(part.passage.audio_url, uploaded_map),
+                        image_url=self._resolve_file_url(part.passage.image_url, uploaded_map),
+                        topic=part.passage.topic,
+                        difficulty_level=part.passage.difficulty_level,
+                        word_count=part.passage.word_count,
+                        duration_seconds=part.passage.duration_seconds,
+                        created_by=user_id,
+                    )
+                    db.add(new_passage)
+                    db.flush()
+                    passage_id = new_passage.id
+
+                part_obj = TestSectionPart(
+                    test_section_id=section.id,
+                    structure_part_id=part.structure_part_id,
+                    name=part.name,
+                    order_number=part.order_number,
+                    passage_id=passage_id,
+                    min_questions=part.min_questions,
+                    max_questions=part.max_questions,
+                    audio_url=self._resolve_file_url(part.audio_url, uploaded_map),
+                    image_url=self._resolve_file_url(part.image_url, uploaded_map),
+                    instructions=part.instructions,
+                )
+                db.add(part_obj)
+                db.flush()
+
+                for group_data in part.question_groups:
+                    group = QuestionGroup(
+                        part_id=part_obj.id,
+                        name=group_data.name,
+                        order_number=group_data.order_number,
+                        question_type=group_data.question_type,
+                        instructions=group_data.instructions,
+                        image_url=self._resolve_file_url(group_data.image_url, uploaded_map),
+                    )
+                    db.add(group)
+                    db.flush()
+
+                    group_order = 1
+                    for q in group_data.questions:
+                        if q.id:
+                            question = (
+                                db.query(QuestionBank)
+                                .filter(
+                                    QuestionBank.id == q.id,
+                                    QuestionBank.deleted_at.is_(None),
+                                )
+                                .first()
+                            )
+                            if not question:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=f"Question {q.id} not found",
+                                )
+                            question.title = q.title
+                            question.question_text = q.question_text
+                            question.question_type = q.question_type
+                            question.skill_area = q.skill_area
+                            question.difficulty_level = q.difficulty_level
+                            question.options = q.options
+                            question.correct_answer = q.correct_answer
+                            question.explanation = q.explanation
+                            question.rubric = q.rubric
+                            question.points = q.points
+                            question.tags = q.tags
+                            question.extra_metadata = q.extra_metadata
+                            if q.audio_url is not None:
+                                question.audio_url = self._resolve_file_url(q.audio_url, uploaded_map)
+                            if q.image_url is not None:
+                                question.image_url = self._resolve_file_url(q.image_url, uploaded_map)
+                            question.updated_by = user_id
+                        else:
+                            question = QuestionBank(
+                                title=q.title,
+                                question_text=q.question_text,
+                                question_type=q.question_type,
+                                skill_area=q.skill_area,
+                                difficulty_level=q.difficulty_level,
+                                options=q.options,
+                                correct_answer=q.correct_answer,
+                                explanation=q.explanation,
+                                rubric=q.rubric,
+                                audio_url=self._resolve_file_url(q.audio_url, uploaded_map),
+                                image_url=self._resolve_file_url(q.image_url, uploaded_map),
+                                points=q.points,
+                                tags=q.tags,
+                                extra_metadata=q.extra_metadata,
+                                created_by=user_id,
+                            )
+                            db.add(question)
+                            db.flush()
+
+                        db.add(
+                            TestQuestion(
+                                test_id=test.id,
+                                group_id=group.id,
+                                question_id=question.id,
+                                order_number=global_order,
+                                group_order_number=group_order,
+                                points=q.points,
+                                required=True,
+                            )
+                        )
+                        global_order += 1
+                        group_order += 1
+
     # ============================================================
     # CREATE TEST
     # ============================================================
@@ -50,42 +261,8 @@ class TestService:
         files: Optional[List[UploadFile]] = None
     ):
         try:
-            uploaded_map = {}
+            uploaded_map = await self._upload_test_files(db, files, created_by)
 
-            if files:
-                for file in files:
-                    u_type = UploadType.AUDIO
-                    if file.filename and ("image" in file.filename.lower() or any(ext in file.filename.lower() for ext in ['.jpg', '.png', '.jpeg'])):
-                        u_type = UploadType.IMAGE
-                    file_meta = await upload_and_save_metadata(
-                        db=db,
-                        uploaded_file=file,
-                        user_id=created_by,
-                        folder="test_material",
-                        upload_type_value=u_type,
-                        access_level_value=AccessLevel.PUBLIC
-                    )
-
-                    if not file_meta or not file_meta.file_path:
-                        raise HTTPException(
-                            status_code=500,
-                            detail=f"Upload failed for file {file.filename}"
-                        )
-
-                    uploaded_map[file.filename] = file_meta.file_path
-
-            def resolve_url(url: Optional[str]) -> Optional[str]:
-                if not url:
-                    return None
-                prefix = "file:"
-                if url.startswith(prefix):
-                    filename = url[len(prefix):]
-                    if filename not in uploaded_map:
-                        print(f"File {filename} not found in upload map")
-                        return None
-                    return uploaded_map[filename]
-                return url
-            
             total_points = sum(
                 q.points for sec in data.sections 
                 for part in sec.parts 
@@ -118,116 +295,13 @@ class TestService:
             db.add(test)
             db.flush()
 
-            global_order = 1
-
-            for sec in data.sections:
-                section = TestSection(
-                    test_id=test.id,
-                    structure_section_id=sec.structure_section_id,
-                    name=sec.name,
-                    skill_area=sec.skill_area,
-                    order_number=sec.order_number,
-                    instructions=sec.instructions,
-                    time_limit_minutes=sec.time_limit_minutes
-                )
-                db.add(section)
-                db.flush()
-
-                for part in sec.parts:
-    # ================= CREATE PASSAGE IF INLINE =================
-                    passage_id = part.passage_id
-
-                    if not passage_id and part.passage:
-                        new_passage = ContentPassage(
-                            title=part.passage.title,
-                            content_type=part.passage.content_type,
-                            text_content=part.passage.text_content,
-                            audio_url=resolve_url(part.passage.audio_url),
-                            image_url=resolve_url(part.passage.image_url),
-                            topic=part.passage.topic,
-                            difficulty_level=part.passage.difficulty_level,
-                            word_count=part.passage.word_count,
-                            duration_seconds=part.passage.duration_seconds,
-                            created_by=created_by
-                        )
-                        db.add(new_passage)
-                        db.flush()
-
-                        passage_id = new_passage.id
-
-                    part_obj = TestSectionPart(
-                        test_section_id=section.id,
-                        structure_part_id=part.structure_part_id,
-                        name=part.name,
-                        order_number=part.order_number,
-                        passage_id=passage_id,
-                        min_questions=part.min_questions,
-                        max_questions=part.max_questions,
-                        audio_url=resolve_url(part.audio_url),
-                        image_url=resolve_url(part.image_url),
-                        instructions=part.instructions
-                    )
-                    db.add(part_obj)
-                    db.flush()
-
-
-                    for group_data in part.question_groups:
-                        group = QuestionGroup(
-                            part_id=part_obj.id,
-                            name=group_data.name,
-                            order_number=group_data.order_number,
-                            question_type=group_data.question_type,
-                            instructions=group_data.instructions,
-                            image_url=resolve_url(group_data.image_url)
-                        )
-                        db.add(group)
-                        db.flush()
-
-                        group_order = 1
-
-                        for q in group_data.questions:
-                            if q.id:
-                                question = db.query(QuestionBank).filter(
-                                    QuestionBank.id == q.id,
-                                    QuestionBank.deleted_at.is_(None)
-                                ).first()
-                                if not question:
-                                    raise HTTPException(
-                                        status_code=400,
-                                        detail=f"Question {q.id} not found"
-                                    )
-                            else:
-                                question = QuestionBank(
-                                    title=q.title,
-                                    question_text=q.question_text,
-                                    question_type=q.question_type,
-                                    skill_area=q.skill_area,
-                                    difficulty_level=q.difficulty_level,
-                                    options=q.options,
-                                    correct_answer=q.correct_answer,
-                                    rubric=q.rubric,
-                                    audio_url=resolve_url(q.audio_url),
-                                    image_url=resolve_url(q.image_url),
-                                    points=q.points,
-                                    tags=q.tags,
-                                    extra_metadata=q.extra_metadata,
-                                    created_by=created_by
-                                )
-                                db.add(question)
-                                db.flush()
-
-                            db.add(TestQuestion(
-                                test_id=test.id,
-                                group_id=group.id,
-                                question_id=question.id,
-                                order_number=global_order,
-                                group_order_number=group_order,
-                                points=q.points,
-                                required=True
-                            ))
-
-                            global_order += 1
-                            group_order += 1
+            self._populate_test_hierarchy(
+                db=db,
+                test=test,
+                sections_data=data.sections,
+                user_id=created_by,
+                uploaded_map=uploaded_map,
+            )
 
             audit_service.log(
                 db=db,
@@ -261,87 +335,546 @@ class TestService:
         user_id: UUID,
         files: Optional[List[UploadFile]] = None
     ):
-        
-        uploaded_map = {}
+        uploaded_map = await self._upload_test_files(db, files, user_id)
+        test = self.get_test_by_id(db, test_id)
 
-        if files:
-            for file in files:
-                u_type = UploadType.AUDIO
-                if file.filename and any(ext in file.filename.lower() for ext in ['.jpg', '.png', '.jpeg']):
-                    u_type = UploadType.IMAGE
+        sections_payload = payload.sections
+        update_data = payload.model_dump(exclude_unset=True, exclude={"sections"})
 
-                file_meta = await upload_and_save_metadata(
-                    db=db,
-                    uploaded_file=file,
-                    user_id=user_id,
-                    folder="test_material",
-                    upload_type_value=u_type,
-                    access_level_value=AccessLevel.PUBLIC
-                )
-
-                if not file_meta or not file_meta.file_path:
-                    raise HTTPException(500, f"Upload failed for file {file.filename}")
-
-                uploaded_map[file.filename] = file_meta.file_path
-
-
-        def resolve_url(url: Optional[str]) -> Optional[str]:
-            if not url:
-                return None
-            if url.startswith("file:"):
-                filename = url.replace("file:", "")
-                return uploaded_map.get(filename)
-            return url
-
-
-        test = self.get_test_by_id(db, test_id) # Tận dụng hàm get có sẵn để check 404/Deleted
-
-        # Convert payload sang dict, loại bỏ các trường None
-        update_data = payload.model_dump(exclude_unset=True)
-
-        # --- LOGIC 1: CHẶN PUBLISH TẠI HÀM NÀY ---
-        # Nếu muốn Publish, phải gọi route /publish riêng để validate dữ liệu
-        if update_data.get("status") == TestStatus.PUBLISHED:
-             raise HTTPException(
-                400, 
+        # Chặn chuyển sang Published bằng route update (chỉ chặn khi test hiện chưa Published)
+        if update_data.get("status") == TestStatus.PUBLISHED and test.status != TestStatus.PUBLISHED:
+            raise HTTPException(
+                400,
                 "To publish a test, please use the 'Publish' endpoint."
             )
 
-        # --- LOGIC 2: CHECK KHI UN-PUBLISH (Về Draft) ---
-        # Nếu đang Published mà muốn về Draft -> Phải check xem có ai thi chưa
+        # Check khi Un-publish (về Draft)
         if (
-            test.status == TestStatus.PUBLISHED 
+            test.status == TestStatus.PUBLISHED
             and update_data.get("status") == TestStatus.DRAFT
         ):
             has_attempt = db.query(TestAttempt).filter(TestAttempt.test_id == test.id).first()
             if has_attempt:
                 raise HTTPException(400, "Cannot unpublish (set to Draft) a test that already has student attempts.")
 
-        # --- LOGIC 3: UPDATE DỮ LIỆU ---
-        update_data = payload.model_dump(exclude_unset=True)
-
         for field, value in update_data.items():
             if field in ("audio_url", "image_url"):
-                value = resolve_url(value)
-
+                value = self._resolve_file_url(value, uploaded_map)
             setattr(test, field, value)
 
+        if sections_payload is not None:
+            test.total_points = sum(
+                q.points
+                for sec in sections_payload
+                for part in sec.parts
+                for group in part.question_groups
+                for q in group.questions
+            )
+            db.query(TestQuestion).filter(TestQuestion.test_id == test.id).delete(
+                synchronize_session=False
+            )
+            for existing_sec in list(test.sections or []):
+                db.delete(existing_sec)
+            db.flush()
+            self._populate_test_hierarchy(
+                db=db,
+                test=test,
+                sections_data=sections_payload,
+                user_id=user_id,
+                uploaded_map=uploaded_map,
+            )
 
         test.updated_by = user_id
-        
-        # Ghi Audit Log
+
+        audit_values = payload.model_dump(exclude_unset=True, exclude={"sections"}, mode="json")
+        if sections_payload is not None:
+            audit_values["sections_updated"] = len(sections_payload)
+
         audit_service.log(
             db=db,
             user_id=user_id,
             action=AuditAction.UPDATE,
             table_name="tests",
             record_id=test.id,
-            new_values=update_data
+            new_values=audit_values,
         )
 
         db.commit()
         db.refresh(test)
         return test
+
+    @staticmethod
+    def _detect_paragraph_location(
+        passage_content: Optional[str],
+        quote: Optional[str],
+    ) -> Optional[str]:
+        if not passage_content or not quote:
+            return None
+        needle = re.sub(r"\s+", " ", quote.strip()).lower()
+        if len(needle) < 4:
+            return None
+
+        has_double = bool(re.search(r"\r?\n\s*\r?\n", passage_content))
+        parts = re.split(r"\r?\n\s*\r?\n" if has_double else r"\r?\n", passage_content)
+        paragraphs = [p.strip() for p in parts if p.strip()]
+        for idx, para in enumerate(paragraphs):
+            para_norm = re.sub(r"\s+", " ", para).lower()
+            if needle in para_norm:
+                prefix_match = re.match(r"^([A-Z])(?:\s*[.)\]:-]|\s{2,})", para)
+                if prefix_match:
+                    return f"Đoạn {prefix_match.group(1)}"
+                return f"Đoạn {idx + 1}"
+        return None
+
+    @staticmethod
+    def _extract_best_fallback_quote(
+        passage_content: Optional[str],
+        question_text: str,
+        correct_answer: Optional[str],
+    ) -> Optional[str]:
+        if not passage_content or not passage_content.strip():
+            return None
+        query_tokens = {
+            t
+            for t in re.findall(r"[a-z]{4,}", f"{question_text} {correct_answer or ''}".lower())
+        }
+        if not query_tokens:
+            return None
+        best_sentence = None
+        best_score = 0
+        for raw_sent in re.split(r"(?<=[.!?])\s+|\r?\n+", passage_content):
+            sent = raw_sent.strip()
+            if len(sent) < 20:
+                continue
+            sent_tokens = set(re.findall(r"[a-z]{4,}", sent.lower()))
+            score = len(query_tokens & sent_tokens)
+            if score > best_score:
+                best_score = score
+                best_sentence = sent
+        return best_sentence if best_score >= 1 else None
+
+    async def generate_question_explanation(
+        self,
+        data: TeacherGenerateExplanationRequest,
+    ) -> DetailedQuestionExplanationResponse:
+        """Sinh gợi ý giải thích chi tiết & dẫn chứng bài đọc cho giáo viên trong màn Tạo/Sửa đề thi."""
+        q_text = (data.question_text or "").strip()
+        passage_title = (data.passage_title or "").strip()
+        passage_content = (data.passage_content or "").strip()[:9000]
+        correct_answer = (data.correct_answer or "").strip()
+        teacher_quote = (data.evidence_quote or "").strip()
+        teacher_location = (data.evidence_location or "").strip()
+        teacher_note = (data.explanation or "").strip()
+
+        options_lines: list[str] = []
+        if isinstance(data.options, list):
+            for idx, opt in enumerate(data.options):
+                if isinstance(opt, dict):
+                    key = opt.get("key") or opt.get("id") or chr(65 + idx)
+                    text = opt.get("text") or opt.get("content") or opt.get("value") or ""
+                    options_lines.append(f"- {key}: {text}")
+        elif isinstance(data.options, dict):
+            options_lines = [f"- {k}: {v}" for k, v in data.options.items()]
+        options_block = "\n".join(options_lines)
+
+        evidence_instruction = (
+            f'- Giáo viên đã chỉ định dẫn chứng liên quan: "{teacher_quote}". '
+            "Hãy sử dụng nguyên văn đoạn này làm `evidence_quote` (hoặc tinh chỉnh gọn từ chính bài đọc nếu quá dài), dịch nghĩa và phân tích bám sát đoạn đó.\n"
+            if teacher_quote
+            else ""
+        )
+
+        prompt = (
+            "Bạn là chuyên gia biên soạn đáp án chi tiết đề thi IELTS 8.5 bằng tiếng Việt.\n"
+            f"- Kỹ năng: {data.skill_area or 'reading'}\n"
+            f"- Dạng câu hỏi: {data.question_type}\n"
+            f"- Câu hỏi: {q_text}\n"
+            + (f"- Các lựa chọn:\n{options_block}\n" if options_block else "")
+            + f"- Đáp án đúng: {correct_answer or '(chưa nhập)'}\n"
+            + (f"- Ghi chú hiện tại của giáo viên: {teacher_note}\n" if teacher_note else "")
+            + evidence_instruction
+            + (
+                f"- Nội dung bài đọc / Transcript ({passage_title or 'Passage'}):\n\"\"\"\n{passage_content}\n\"\"\"\n"
+                if passage_content
+                else "- Nội dung bài đọc / Transcript: (không có)\n"
+            )
+            + "\nYêu cầu TRẢ VỀ DUY NHẤT JSON THUẦN (không markdown code block) với các trường:\n"
+            "{\n"
+            '  "summary": "1 câu tóm tắt ngắn gọn bằng tiếng Việt",\n'
+            '  "evidence_quote": "Trích NGUYÊN VĂN 1-2 câu tiếng Anh từ bài đọc/transcript chứng minh đáp án đúng (copy nguyên văn từng chữ; null nếu không có văn bản)",\n'
+            '  "evidence_location": "Vị trí đoạn trong bài, ví dụ: Đoạn 2 (null nếu không có văn bản)",\n'
+            '  "evidence_translation": "Bản dịch tiếng Việt tự nhiên cho evidence_quote (null nếu không có)",\n'
+            '  "paraphrase_pairs": [{"in_question": "cụm trong câu hỏi/đáp án", "in_passage": "cụm tương ứng trong bài", "note": "ghi chú ngắn"}],\n'
+            '  "why_correct": "Giải thích chi tiết, rõ ràng bằng tiếng Việt vì sao đáp án đúng dựa trên dẫn chứng",\n'
+            '  "why_wrong": "Chỉ ra bẫy từ vựng hoặc phương án gây nhiễu thường gặp ở câu này bằng tiếng Việt",\n'
+            '  "exam_tip": "1 mẹo làm bài ngắn gọn bằng tiếng Việt"\n'
+            "}"
+        )
+
+        raw: Optional[dict[str, Any]] = None
+        try:
+            parsed = await call_gemini_json(prompt, temperature=0.2, timeout=15.0, max_models=2)
+            if isinstance(parsed, dict):
+                raw = parsed
+        except APIException:
+            raw = None
+        except Exception as e:
+            logger.warning("Teacher AI explanation generation error: %s", e)
+            raw = None
+
+        if raw and (raw.get("why_correct") or raw.get("summary")):
+            quote = teacher_quote or (raw.get("evidence_quote") if isinstance(raw.get("evidence_quote"), str) else None)
+            location = (
+                teacher_location
+                or (raw.get("evidence_location") if isinstance(raw.get("evidence_location"), str) else None)
+                or self._detect_paragraph_location(passage_content, quote)
+            )
+            pairs: list[ParaphrasePairSchema] = []
+            raw_pairs = raw.get("paraphrase_pairs")
+            if isinstance(raw_pairs, list):
+                for item in raw_pairs[:5]:
+                    if isinstance(item, dict) and item.get("in_question") and item.get("in_passage"):
+                        pairs.append(
+                            ParaphrasePairSchema(
+                                in_question=str(item["in_question"]).strip(),
+                                in_passage=str(item["in_passage"]).strip(),
+                                note=str(item["note"]).strip() if isinstance(item.get("note"), str) and item.get("note").strip() else None,
+                            )
+                        )
+            return DetailedQuestionExplanationResponse(
+                summary=str(raw.get("summary") or f"Đáp án đúng: {correct_answer or 'Xem giải thích'}").strip(),
+                evidence_quote=quote or None,
+                evidence_location=location or None,
+                evidence_translation=str(raw["evidence_translation"]).strip() if isinstance(raw.get("evidence_translation"), str) and raw.get("evidence_translation").strip() else None,
+                paraphrase_pairs=pairs,
+                why_correct=str(raw.get("why_correct") or teacher_note or f"Đáp án đúng là {correct_answer}.").strip(),
+                why_wrong=str(raw["why_wrong"]).strip() if isinstance(raw.get("why_wrong"), str) and raw.get("why_wrong").strip() else None,
+                exam_tip=str(raw["exam_tip"]).strip() if isinstance(raw.get("exam_tip"), str) and raw.get("exam_tip").strip() else None,
+                cached=False,
+            )
+
+        fallback_quote = teacher_quote or self._extract_best_fallback_quote(
+            passage_content=passage_content,
+            question_text=q_text,
+            correct_answer=correct_answer,
+        )
+        fallback_location = teacher_location or self._detect_paragraph_location(passage_content, fallback_quote)
+        fallback_why = (
+            teacher_note
+            or (
+                f'Đáp án đúng là "{correct_answer}". Đối chiếu thông tin tại {fallback_location or "đoạn dẫn chứng"}: "{fallback_quote}".'
+                if fallback_quote and correct_answer
+                else f'Đáp án chính xác của câu hỏi này là "{correct_answer}".'
+                if correct_answer
+                else "Chú ý đối chiếu từ khóa chính trong câu hỏi với bài đọc/transcript."
+            )
+        )
+        return DetailedQuestionExplanationResponse(
+            summary=f"Đáp án đúng: {correct_answer}" if correct_answer else "Gợi ý giải thích từ dẫn chứng bài đọc",
+            evidence_quote=fallback_quote,
+            evidence_location=fallback_location,
+            evidence_translation=None,
+            paraphrase_pairs=[],
+            why_correct=fallback_why,
+            why_wrong=None,
+            exam_tip="Gạch chân từ khóa đặc biệt (tên riêng, số liệu, từ phủ định) rồi rà theo paraphrase trong đoạn văn.",
+            cached=False,
+        )
+
+    @staticmethod
+    def _has_saved_structured_explanation(qb: Optional[QuestionBank]) -> bool:
+        if qb is None or not isinstance(qb.extra_metadata, dict):
+            return False
+        candidate = qb.extra_metadata.get("structured_explanation")
+        if not isinstance(candidate, dict):
+            return False
+        return bool(str(candidate.get("why_correct") or "").strip())
+
+    def _build_fallback_explanation_dict(
+        self,
+        *,
+        question_text: str,
+        correct_answer: str,
+        passage_content: Optional[str],
+        teacher_note: str = "",
+        teacher_quote: str = "",
+        teacher_location: str = "",
+    ) -> dict[str, Any]:
+        quote = teacher_quote or self._extract_best_fallback_quote(
+            passage_content=passage_content,
+            question_text=question_text,
+            correct_answer=correct_answer,
+        )
+        location = teacher_location or self._detect_paragraph_location(passage_content, quote)
+        why = (
+            teacher_note
+            or (
+                f'Đáp án đúng là "{correct_answer}". Đối chiếu thông tin tại {location or "đoạn dẫn chứng"}: "{quote}".'
+                if quote and correct_answer
+                else f'Đáp án chính xác của câu hỏi này là "{correct_answer}".'
+                if correct_answer
+                else "Chú ý đối chiếu từ khóa chính trong câu hỏi với bài đọc/transcript."
+            )
+        )
+        return {
+            "summary": f"Đáp án đúng: {correct_answer}" if correct_answer else "Gợi ý giải thích từ dẫn chứng bài đọc",
+            "evidence_quote": quote or None,
+            "evidence_location": location or None,
+            "evidence_translation": None,
+            "paraphrase_pairs": [],
+            "why_correct": why,
+            "why_wrong": None,
+            "exam_tip": "Gạch chân từ khóa đặc biệt (tên riêng, số liệu, từ phủ định) rồi rà theo paraphrase trong đoạn văn.",
+        }
+
+    async def generate_part_explanations_batch(
+        self,
+        *,
+        skill_area: str,
+        passage_title: Optional[str],
+        passage_content: Optional[str],
+        questions: list[dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """Sinh đồng loạt giải thích chi tiết & dẫn chứng nguyên văn cho 1 nhóm câu hỏi cùng Part/Bài đọc."""
+        results: dict[str, dict[str, Any]] = {}
+        if not questions:
+            return results
+
+        trimmed_passage = (passage_content or "").strip()[:12000]
+        prompt_items: list[dict[str, Any]] = []
+        for q in questions:
+            opts_clean: list[str] = []
+            raw_opts = q.get("options")
+            if isinstance(raw_opts, list):
+                for idx, opt in enumerate(raw_opts):
+                    if isinstance(opt, dict):
+                        k = opt.get("key") or opt.get("id") or chr(65 + idx)
+                        t = opt.get("text") or opt.get("content") or opt.get("value") or ""
+                        opts_clean.append(f"{k}: {t}")
+                    elif isinstance(opt, str):
+                        opts_clean.append(opt)
+            prompt_items.append(
+                {
+                    "question_id": str(q["question_id"]),
+                    "number": q.get("order_number"),
+                    "question_type": q.get("question_type"),
+                    "question_text": q.get("question_text") or "",
+                    "options": opts_clean,
+                    "correct_answer": q.get("correct_answer") or "",
+                    "teacher_note": q.get("teacher_note") or "",
+                }
+            )
+
+        prompt = (
+            "Bạn là chuyên gia biên soạn đáp án chi tiết đề thi IELTS 8.5 bằng tiếng Việt.\n"
+            f"- Kỹ năng: {skill_area}\n"
+            + (
+                f"- Nội dung bài đọc / Transcript ({passage_title or 'Passage'}):\n\"\"\"\n{trimmed_passage}\n\"\"\"\n"
+                if trimmed_passage
+                else "- Nội dung bài đọc / Transcript: (không có)\n"
+            )
+            + f"- Danh sách câu hỏi (JSON):\n{json.dumps(prompt_items, ensure_ascii=False)}\n\n"
+            "Yêu cầu TRẢ VỀ DUY NHẤT JSON THUẦN (không markdown code block) dạng dictionary với key là đúng chuỗi `question_id` của từng câu. "
+            "Mỗi value có cấu trúc:\n"
+            "{\n"
+            '  "summary": "1 câu tóm tắt ngắn gọn bằng tiếng Việt",\n'
+            '  "evidence_quote": "Trích NGUYÊN VĂN 1-2 câu tiếng Anh từ bài đọc/transcript chứng minh đáp án đúng (copy đúng từng ký tự; null nếu không có văn bản)",\n'
+            '  "evidence_location": "Vị trí đoạn, ví dụ: Đoạn 2 hoặc Phát ngôn 3 (null nếu không có)",\n'
+            '  "evidence_translation": "Dịch nghĩa tiếng Việt tự nhiên cho evidence_quote",\n'
+            '  "paraphrase_pairs": [{"in_question": "cụm câu hỏi", "in_passage": "cụm trong bài", "note": "giải thích ngắn"}],\n'
+            '  "why_correct": "Phân tích rõ ràng bằng tiếng Việt vì sao đáp án đúng (nếu dạng sơ đồ/bản đồ, chỉ rõ hướng đi trong transcript)",\n'
+            '  "why_wrong": "Chỉ ra phương án nhiễu / bẫy thường gặp trong bài nghe/đọc",\n'
+            '  "exam_tip": "1 mẹo làm bài ngắn gọn bằng tiếng Việt"\n'
+            "}"
+        )
+
+        raw_map: Optional[dict[str, Any]] = None
+        try:
+            parsed = await call_gemini_json(
+                prompt,
+                temperature=0.2,
+                timeout=35.0,
+                max_models=2,
+                thinking_budget=0,
+            )
+            if isinstance(parsed, dict):
+                raw_map = parsed
+        except APIException as e:
+            logger.warning("Batch explanation AI unavailable (%s): falling back to deterministic extraction.", e.code)
+        except Exception as e:
+            logger.warning("Batch explanation unexpected error: %s", e)
+
+        for q in questions:
+            qid = str(q["question_id"])
+            entry = raw_map.get(qid) if isinstance(raw_map, dict) else None
+            correct_ans = str(q.get("correct_answer") or "").strip()
+            q_text = str(q.get("question_text") or "").strip()
+            t_note = str(q.get("teacher_note") or "").strip()
+
+            if isinstance(entry, dict) and (entry.get("why_correct") or entry.get("summary")):
+                quote = (
+                    entry.get("evidence_quote").strip()
+                    if isinstance(entry.get("evidence_quote"), str) and entry.get("evidence_quote").strip()
+                    else None
+                )
+                location = (
+                    entry.get("evidence_location").strip()
+                    if isinstance(entry.get("evidence_location"), str) and entry.get("evidence_location").strip()
+                    else self._detect_paragraph_location(passage_content, quote)
+                )
+                pairs: list[dict[str, Any]] = []
+                raw_pairs = entry.get("paraphrase_pairs")
+                if isinstance(raw_pairs, list):
+                    for item in raw_pairs[:4]:
+                        if isinstance(item, dict) and item.get("in_question") and item.get("in_passage"):
+                            pairs.append(
+                                {
+                                    "in_question": str(item["in_question"]).strip(),
+                                    "in_passage": str(item["in_passage"]).strip(),
+                                    "note": str(item["note"]).strip()
+                                    if isinstance(item.get("note"), str) and item.get("note").strip()
+                                    else None,
+                                }
+                            )
+                results[qid] = {
+                    "summary": str(entry.get("summary") or f"Đáp án đúng: {correct_ans}").strip(),
+                    "evidence_quote": quote,
+                    "evidence_location": location,
+                    "evidence_translation": (
+                        str(entry["evidence_translation"]).strip()
+                        if isinstance(entry.get("evidence_translation"), str) and entry.get("evidence_translation").strip()
+                        else None
+                    ),
+                    "paraphrase_pairs": pairs,
+                    "why_correct": str(entry.get("why_correct") or t_note or f"Đáp án đúng là {correct_ans}.").strip(),
+                    "why_wrong": (
+                        str(entry["why_wrong"]).strip()
+                        if isinstance(entry.get("why_wrong"), str) and entry.get("why_wrong").strip()
+                        else None
+                    ),
+                    "exam_tip": (
+                        str(entry["exam_tip"]).strip()
+                        if isinstance(entry.get("exam_tip"), str) and entry.get("exam_tip").strip()
+                        else None
+                    ),
+                }
+            else:
+                results[qid] = self._build_fallback_explanation_dict(
+                    question_text=q_text,
+                    correct_answer=correct_ans,
+                    passage_content=passage_content,
+                    teacher_note=t_note,
+                )
+
+        return results
+
+    async def pregenerate_missing_explanations_for_test(
+        self,
+        test_id: UUID,
+        force: bool = False,
+    ) -> int:
+        """
+        Tự động sinh & lưu `extra_metadata["structured_explanation"]` cho tất cả câu hỏi
+        Reading/Listening chưa có giải thích chi tiết (chạy nền sau khi Tạo/Sửa đề hoặc backfill DB).
+        """
+        from app.core.database import SessionLocal
+
+        db = SessionLocal()
+        updated_count = 0
+        try:
+            test = (
+                db.query(Test)
+                .filter(Test.id == test_id, Test.deleted_at.is_(None))
+                .first()
+            )
+            if not test:
+                return 0
+
+            ordered_sections = sorted(test.sections or [], key=lambda s: s.order_number or 0)
+            for sec in ordered_sections:
+                sec_skill = sec.skill_area.value if hasattr(sec.skill_area, "value") else str(sec.skill_area or "")
+                ordered_parts = sorted(sec.parts or [], key=lambda p: p.order_number or 0)
+                for part in ordered_parts:
+                    passage_title = part.passage.title if part.passage else part.name
+                    passage_content = part.passage.text_content if part.passage else None
+
+                    pending_items: list[tuple[QuestionBank, dict[str, Any]]] = []
+                    ordered_groups = sorted(part.question_groups or [], key=lambda g: g.order_number or 0)
+                    for grp in ordered_groups:
+                        ordered_tqs = sorted(grp.test_questions or [], key=lambda tq: tq.order_number or 0)
+                        for tq in ordered_tqs:
+                            qb = tq.question
+                            if not qb:
+                                continue
+                            q_type = (
+                                qb.question_type.value
+                                if hasattr(qb.question_type, "value")
+                                else str(qb.question_type or "")
+                            ).lower()
+                            if q_type not in OBJECTIVE_EXPLANATION_TYPES:
+                                continue
+                            if not force and self._has_saved_structured_explanation(qb):
+                                continue
+
+                            q_skill = (
+                                qb.skill_area.value
+                                if qb.skill_area and hasattr(qb.skill_area, "value")
+                                else str(qb.skill_area or sec_skill or "reading")
+                            )
+                            pending_items.append(
+                                (
+                                    qb,
+                                    {
+                                        "question_id": str(qb.id),
+                                        "order_number": tq.order_number,
+                                        "question_type": q_type,
+                                        "skill_area": q_skill,
+                                        "question_text": qb.question_text,
+                                        "options": qb.options,
+                                        "correct_answer": qb.correct_answer,
+                                        "teacher_note": qb.explanation or "",
+                                    },
+                                )
+                            )
+
+                    if not pending_items:
+                        continue
+
+                    batch_size = 8
+                    for offset in range(0, len(pending_items), batch_size):
+                        chunk = pending_items[offset : offset + batch_size]
+                        payload_list = [item[1] for item in chunk]
+                        resolved_skill = sec_skill or payload_list[0].get("skill_area") or "reading"
+                        expl_map = await self.generate_part_explanations_batch(
+                            skill_area=resolved_skill,
+                            passage_title=passage_title,
+                            passage_content=passage_content,
+                            questions=payload_list,
+                        )
+                        for qb, q_meta in chunk:
+                            expl_dict = expl_map.get(str(qb.id))
+                            if not expl_dict:
+                                continue
+                            # Tạo bản sao mới để SQLAlchemy luôn nhận biết thay đổi trên cột JSONB và giữ nguyên group_template
+                            next_meta: Dict[str, Any] = (
+                                dict(qb.extra_metadata)
+                                if isinstance(qb.extra_metadata, dict)
+                                else {}
+                            )
+                            next_meta["structured_explanation"] = expl_dict
+                            qb.extra_metadata = next_meta
+                            if not (qb.explanation or "").strip() and expl_dict.get("why_correct"):
+                                qb.explanation = expl_dict["why_correct"]
+                            updated_count += 1
+                        db.commit()
+
+            return updated_count
+        except Exception as e:
+            db.rollback()
+            logger.error("Failed to pregenerate explanations for test %s: %s", test_id, e)
+            return updated_count
+        finally:
+            db.close()
 
     def publish_test(self, db: Session, test_id: UUID, user_id: UUID):
         """
@@ -916,6 +1449,7 @@ class TestService:
 
                 for group in part.question_groups:
                     questions = []
+                    group_metadata: Dict[str, Any] = {}
 
                     # ================= OPTIONAL SORT =================
                     sorted_questions = sorted(
@@ -925,6 +1459,14 @@ class TestService:
 
                     for tq in sorted_questions:
                         qb = tq.question
+                        extra_meta = qb.extra_metadata if isinstance(qb.extra_metadata, dict) else None
+                        if extra_meta:
+                            raw_group_meta = extra_meta.get("group_metadata")
+                            if isinstance(raw_group_meta, dict):
+                                group_metadata.update(raw_group_meta)
+                            raw_template = extra_meta.get("group_template")
+                            if isinstance(raw_template, str) and raw_template.strip():
+                                group_metadata["template"] = raw_template
 
                         questions.append({
                             "id": qb.id,
@@ -942,7 +1484,15 @@ class TestService:
                             "order_number": tq.order_number,
                             "group_order_number": tq.group_order_number,  # ✅ FIX
                             "status": qb.status.value if hasattr(qb.status, 'value') else str(qb.status),
-                            "visible_metadata": qb.extra_metadata,
+                            "visible_metadata": (
+                                {
+                                    k: v
+                                    for k, v in extra_meta.items()
+                                    if k not in {"structured_explanation", "group_template", "group_metadata"}
+                                }
+                                if extra_meta is not None
+                                else qb.extra_metadata
+                            ),
 
                             "correct_answer": qb.correct_answer,
                             "rubric": qb.rubric,
@@ -957,6 +1507,7 @@ class TestService:
                         "question_type": group.question_type.value if hasattr(group.question_type, "value") else group.question_type,
                         "instructions": group.instructions,
                         "image_url": group.image_url,
+                        "metadata": group_metadata or None,
                         "questions": questions
                     })
 

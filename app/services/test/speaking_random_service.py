@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import APIException
 from app.models.test import QuestionBank, QuestionType, SkillArea, ContentStatus
-from app.schemas.speaking_random import (
+from app.schemas.test.speaking_random import (
     SpeakingPart1Response,
     SpeakingTopicGroup,
     SpeakingQuestionItem,

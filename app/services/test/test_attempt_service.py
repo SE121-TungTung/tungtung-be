@@ -1,7 +1,9 @@
 # app/services/test/test_attempt_service.py
 
+from decimal import Decimal
 import math
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 from fastapi import HTTPException, UploadFile
 from uuid import UUID
@@ -12,8 +14,9 @@ from app.core.exceptions import APIException
 from app.models.user import User, UserRole
 from app.models.academic import Class
 from app.models.test import (
-    Test, TestAttempt, TestQuestion, 
-    TestResponse, QuestionBank, 
+    Test, TestAttempt, TestQuestion,
+    TestResponse, QuestionBank, TestSection,
+    QuestionGroup, TestSectionPart,
     AttemptStatus, QuestionType
 )
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
@@ -29,13 +32,20 @@ from app.schemas.test.test_attempt import (
     TestAttemptSummaryResponse,
     TestAttemptHistoryResponse
 )
-from app.schemas.test.test_read import TestAttemptDetailResponse, QuestionResultResponse
+from app.schemas.test.test_read import (
+    TestAttemptDetailResponse,
+    QuestionResultResponse,
+    ParaphrasePairSchema,
+    DetailedQuestionExplanationResponse,
+)
 
-from app.services.audit_log_service import audit_service
+from app.services.infra.gemini_client import call_gemini_json
+
+from app.services.system.audit_log_service import audit_service
 from app.models.audit_log import AuditAction
 
-from app.services.notification_service import notification_service
-from app.schemas.notification import NotificationCreate
+from app.services.system.notification_service import notification_service
+from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
 from app.services.test.test_grader_service import get_grader
 from app.core.redis import redis_manager
@@ -58,22 +68,14 @@ class AttemptService:
         if test.end_time and now > test.end_time:
             raise HTTPException(status_code=400, detail="Test has ended")
 
-        # Check max attempts
-        count = db.query(TestAttempt).filter(
-            TestAttempt.test_id == test_id,
-            TestAttempt.student_id == student_id
-        ).count()
-        
-        if count >= test.max_attempts:
-            raise HTTPException(status_code=400, detail="Max attempts reached")
-
-        # Check for in-progress attempt
+        # 1. Resume existing IN_PROGRESS attempt even if max_attempts == 1
         existing = db.query(TestAttempt).filter(
             TestAttempt.test_id == test_id,
             TestAttempt.student_id == student_id,
-            TestAttempt.status == AttemptStatus.IN_PROGRESS
+            TestAttempt.status == AttemptStatus.IN_PROGRESS,
+            TestAttempt.deleted_at.is_(None),
         ).first()
-        
+
         if existing:
             return StartAttemptResponse(
                 attempt_id=existing.id,
@@ -82,11 +84,32 @@ class AttemptService:
                 attempt_number=existing.attempt_number
             )
 
-        # Create new attempt
+        # 2. Check max attempts (exclude cancelled drafts so user can restart after cancelling)
+        count = db.query(TestAttempt).filter(
+            TestAttempt.test_id == test_id,
+            TestAttempt.student_id == student_id,
+            TestAttempt.status != AttemptStatus.CANCELLED,
+            TestAttempt.deleted_at.is_(None),
+        ).count()
+
+        if count >= test.max_attempts:
+            raise HTTPException(status_code=400, detail="Max attempts reached")
+
+        raw_max_num = db.query(func.max(TestAttempt.attempt_number)).filter(
+            TestAttempt.test_id == test_id,
+            TestAttempt.student_id == student_id,
+        ).scalar()
+        next_attempt_number = (
+            raw_max_num
+            if isinstance(raw_max_num, int)
+            else (0 if raw_max_num is None else count)
+        ) + 1
+
+        # 3. Create new attempt
         attempt = TestAttempt(
             test_id=test_id,
             student_id=student_id,
-            attempt_number=count + 1,
+            attempt_number=next_attempt_number,
             status=AttemptStatus.IN_PROGRESS,
             started_at=now
         )
@@ -281,7 +304,22 @@ class AttemptService:
                             ai_points_earned = round((ai_band_score / 9.0) * max_points, 2)
                         
                         # NOTE: Points earned tạm thời để 0 chờ Teacher duyệt
-                        points_earned = 0 
+                        points_earned = 0
+
+                        # Persist rich AI writing feedback payload in response_data
+                        merged_data: dict[str, Any] = dict(student_data) if isinstance(student_data, dict) else {}
+                        merged_data["word_count"] = len(student_text.split())
+                        if isinstance(raw.get("shortFeedback"), dict):
+                            merged_data["short_feedback"] = raw.get("shortFeedback")
+                        if isinstance(raw.get("imageDescription"), str):
+                            merged_data["image_description"] = raw.get("imageDescription")
+                        if isinstance(raw.get("corrections"), list):
+                            merged_data["corrections"] = raw.get("corrections")
+                        if isinstance(raw.get("languageUpgrades"), list):
+                            merged_data["language_upgrades"] = raw.get("languageUpgrades")
+                        if isinstance(raw.get("upgradedVersion"), str):
+                            merged_data["upgraded_version"] = raw.get("upgradedVersion")
+                        student_data = merged_data
                         
                     except Exception as e:
                         print(f"AI Grading Error for Q {q_id}: {e}")
@@ -607,7 +645,281 @@ class AttemptService:
         if not attempt:
             raise HTTPException(404, "Attempt not found")
 
-        return self._build_full_attempt_response(db=db, attempt=attempt)
+        return self._build_full_attempt_response(db=db, attempt=attempt, is_teacher_view=True)
+
+    @staticmethod
+    def _coerce_paraphrase_pairs(raw_pairs: Any) -> list[ParaphrasePairSchema]:
+        if not isinstance(raw_pairs, list):
+            return []
+        cleaned: list[ParaphrasePairSchema] = []
+        for item in raw_pairs[:5]:
+            if not isinstance(item, dict):
+                continue
+            in_q = str(item.get("in_question") or "").strip()
+            in_p = str(item.get("in_passage") or "").strip()
+            if not in_q or not in_p:
+                continue
+            note_raw = item.get("note")
+            note = str(note_raw).strip() if isinstance(note_raw, str) and note_raw.strip() else None
+            cleaned.append(ParaphrasePairSchema(in_question=in_q, in_passage=in_p, note=note))
+        return cleaned
+
+    def _extract_structured_explanation(
+        self,
+        qb: Optional[QuestionBank],
+        resp: TestResponse,
+    ) -> Optional[DetailedQuestionExplanationResponse]:
+        """Đọc giải thích có sẵn (do giáo viên lưu khi tạo/sửa đề hoặc AI đã cache trong lượt thi)."""
+        raw_struct: Optional[dict[str, Any]] = None
+        raw_extra = getattr(qb, "extra_metadata", None) if qb is not None else None
+        if isinstance(raw_extra, dict):
+            candidate = raw_extra.get("structured_explanation")
+            if isinstance(candidate, dict):
+                raw_struct = candidate
+
+        if raw_struct is None:
+            resp_data = getattr(resp, "response_data", None)
+            if isinstance(resp_data, dict):
+                candidate = resp_data.get("ai_explanation")
+                if isinstance(candidate, dict):
+                    raw_struct = candidate
+
+        if not raw_struct:
+            return None
+
+        why_correct = self._safe_str(raw_struct.get("why_correct"))
+        summary = self._safe_str(raw_struct.get("summary"))
+        evidence_quote = self._safe_str(raw_struct.get("evidence_quote"))
+        pairs = self._coerce_paraphrase_pairs(raw_struct.get("paraphrase_pairs"))
+
+        if not (why_correct or summary or evidence_quote or pairs):
+            return None
+
+        return DetailedQuestionExplanationResponse(
+            question_id=resp.question_id,
+            summary=summary or "Phân tích đáp án và dẫn chứng chi tiết.",
+            evidence_quote=evidence_quote,
+            evidence_location=self._safe_str(raw_struct.get("evidence_location")),
+            evidence_translation=self._safe_str(raw_struct.get("evidence_translation")),
+            paraphrase_pairs=pairs,
+            why_correct=why_correct or summary or "",
+            why_wrong=self._safe_str(raw_struct.get("why_wrong")),
+            exam_tip=self._safe_str(raw_struct.get("exam_tip")),
+            cached=True,
+        )
+
+    @staticmethod
+    def _format_options_for_prompt(options: Any) -> str:
+        if isinstance(options, list):
+            lines = []
+            for idx, opt in enumerate(options):
+                if isinstance(opt, dict):
+                    key = opt.get("key") or opt.get("id") or opt.get("label") or chr(65 + idx)
+                    text = opt.get("text") or opt.get("content") or opt.get("value") or ""
+                    lines.append(f"- {key}: {text}")
+            return "\n".join(lines)
+        if isinstance(options, dict):
+            return "\n".join(f"- {k}: {v}" for k, v in options.items())
+        return ""
+
+    async def explain_attempt_question(
+        self,
+        db: Session,
+        attempt_id: UUID,
+        question_id: UUID,
+        user_id: UUID,
+        user_role: Optional[UserRole] = None,
+        force_refresh: bool = False,
+    ) -> DetailedQuestionExplanationResponse:
+        attempt = (
+            db.query(TestAttempt)
+            .options(
+                joinedload(TestAttempt.test),
+                joinedload(TestAttempt.responses).joinedload(TestResponse.question),
+            )
+            .filter(TestAttempt.id == attempt_id)
+            .first()
+        )
+        if not attempt:
+            raise HTTPException(404, "Attempt not found")
+
+        staff_roles = (
+            UserRole.TEACHER,
+            UserRole.OFFICE_ADMIN,
+            UserRole.CENTER_ADMIN,
+            UserRole.SYSTEM_ADMIN,
+        )
+        is_staff = user_role in staff_roles
+        if attempt.student_id != user_id and not is_staff:
+            raise HTTPException(403, "Not authorized to view this attempt")
+
+        if attempt.status == AttemptStatus.IN_PROGRESS and not is_staff:
+            raise HTTPException(400, "Cannot view explanation while attempt is in progress")
+
+        test_obj = attempt.test if hasattr(attempt, "test") and attempt.test else None
+        show_results = getattr(test_obj, "show_results_immediately", True) if test_obj else True
+        if attempt.status == AttemptStatus.SUBMITTED and show_results is False and not is_staff:
+            raise HTTPException(403, "Explanations are locked until grading completes")
+
+        resp: Optional[TestResponse] = next(
+            (r for r in (attempt.responses or []) if r.question_id == question_id),
+            None,
+        )
+        if resp is None:
+            resp = (
+                db.query(TestResponse)
+                .options(joinedload(TestResponse.question))
+                .filter(
+                    TestResponse.attempt_id == attempt_id,
+                    TestResponse.question_id == question_id,
+                )
+                .first()
+            )
+        if resp is None:
+            raise HTTPException(404, "Question response not found in this attempt")
+
+        if not force_refresh:
+            pre_saved = self._extract_structured_explanation(
+                resp.question if hasattr(resp, "question") and resp.question else None,
+                resp,
+            )
+            if pre_saved is not None and pre_saved.why_correct:
+                return pre_saved
+
+        existing_data = resp.response_data if isinstance(resp.response_data, dict) else {}
+
+        tq = (
+            db.query(TestQuestion)
+            .options(
+                joinedload(TestQuestion.group)
+                .joinedload(QuestionGroup.part)
+                .joinedload(TestSectionPart.passage),
+                joinedload(TestQuestion.group)
+                .joinedload(QuestionGroup.part)
+                .joinedload(TestSectionPart.test_section),
+            )
+            .filter(
+                TestQuestion.test_id == attempt.test_id,
+                TestQuestion.question_id == question_id,
+            )
+            .first()
+        )
+        qb = resp.question if hasattr(resp, "question") and resp.question else None
+        if qb is None:
+            qb = db.query(QuestionBank).filter(QuestionBank.id == question_id).first()
+
+        group = getattr(tq, "group", None) if tq is not None else None
+        part = getattr(group, "part", None) if group is not None else None
+        passage = getattr(part, "passage", None) if part is not None else None
+
+        question_text = self._safe_str(getattr(qb, "question_text", None)) or ""
+        q_type = self._safe_enum_str(getattr(qb, "question_type", None)) or "question"
+        correct_answer = self._safe_str(getattr(qb, "correct_answer", None)) or ""
+        author_explanation = self._safe_str(getattr(qb, "explanation", None)) or ""
+        passage_title = self._safe_str(getattr(passage, "title", None)) or ""
+        passage_content = (self._safe_str(getattr(passage, "text_content", None)) or "")[:9000]
+        options_text = self._format_options_for_prompt(getattr(qb, "options", None) if qb else None)
+
+        selected_val = existing_data.get("selected")
+        if isinstance(selected_val, list):
+            student_answer = ", ".join(str(x).strip() for x in selected_val if str(x).strip())
+        elif isinstance(selected_val, str) and selected_val.strip():
+            student_answer = selected_val.strip()
+        else:
+            student_answer = (resp.response_text or "").strip()
+
+        status_label = (
+            "ĐÚNG"
+            if resp.is_correct is True
+            else ("BỎ QUA" if not student_answer else "CHƯA ĐÚNG")
+        )
+
+        prompt = (
+            "Bạn là giảng viên IELTS 8.5 đang chữa chi tiết từng câu Reading/Listening cho học viên Việt Nam.\n"
+            f"- Dạng câu hỏi: {q_type}\n"
+            f"- Câu hỏi: {question_text}\n"
+            + (f"- Các phương án:\n{options_text}\n" if options_text else "")
+            + f"- Đáp án đúng: {correct_answer or '(không rõ)'}\n"
+            + f"- Câu trả lời của học viên: {student_answer or '(bỏ trống)'} (Trạng thái: {status_label})\n"
+            + (f"- Ghi chú gốc của tác giả đề: {author_explanation}\n" if author_explanation else "")
+            + (
+                f"- Bài đọc / Transcript ({passage_title or 'Nội dung'}):\n\"\"\"\n{passage_content}\n\"\"\"\n"
+                if passage_content
+                else "- Bài đọc / Transcript: (không có văn bản đi kèm)\n"
+            )
+            + "\nYêu cầu TRẢ VỀ DUY NHẤT JSON THUẦN (không markdown code block) theo schema:\n"
+            "{\n"
+            '  "summary": "1 câu tóm tắt cốt lõi bằng tiếng Việt",\n'
+            '  "evidence_quote": "Trích NGUYÊN VĂN 1 câu hoặc mệnh đề tiếng Anh từ Bài đọc/Transcript ở trên chứng minh đáp án (copy từng ký tự, không sửa chữ, không thêm dấu ...; null nếu không có bài đọc)",\n'
+            '  "evidence_location": "Vị trí đoạn trong bài, ví dụ: Đoạn 2 (null nếu không có bài đọc)",\n'
+            '  "evidence_translation": "Dịch nghĩa tiếng Việt tự nhiên của evidence_quote (null nếu không có)",\n'
+            '  "paraphrase_pairs": [{"in_question": "cụm trong câu hỏi/đáp án", "in_passage": "cụm tương ứng trong bài", "note": "ghi chú ngắn"}],\n'
+            '  "why_correct": "Lập luận chi tiết bằng tiếng Việt vì sao đáp án đúng khớp với dẫn chứng",\n'
+            '  "why_wrong": "Phân tích lỗi/bẫy cụ thể của phương án học viên đã chọn hoặc bẫy thường gặp ở câu này bằng tiếng Việt",\n'
+            '  "exam_tip": "1 mẹo thực chiến ngắn bằng tiếng Việt cho dạng câu hỏi này"\n'
+            "}"
+        )
+
+        ai_payload: Optional[dict[str, Any]] = None
+        try:
+            raw = await call_gemini_json(prompt, temperature=0.2, timeout=25.0)
+            if isinstance(raw, dict) and raw.get("why_correct"):
+                ai_payload = {
+                    "summary": str(raw.get("summary") or f"Đáp án đúng là {correct_answer}.").strip(),
+                    "evidence_quote": self._safe_str(raw.get("evidence_quote")),
+                    "evidence_location": self._safe_str(raw.get("evidence_location")),
+                    "evidence_translation": self._safe_str(raw.get("evidence_translation")),
+                    "paraphrase_pairs": [
+                        p.model_dump()
+                        for p in self._coerce_paraphrase_pairs(raw.get("paraphrase_pairs"))
+                    ],
+                    "why_correct": str(raw.get("why_correct")).strip(),
+                    "why_wrong": self._safe_str(raw.get("why_wrong")),
+                    "exam_tip": self._safe_str(raw.get("exam_tip")),
+                }
+        except Exception:
+            ai_payload = None
+
+        if ai_payload is None:
+            fallback_why = (
+                author_explanation
+                or f"Đáp án chính xác của câu hỏi này là \"{correct_answer}\". Hãy đối chiếu các từ khóa chính với câu chứa thông tin trong bài đọc/transcript."
+            )
+            fallback_wrong = (
+                f"Bạn đã chọn \"{student_answer}\", phương án này khác với thông tin được xác nhận trong bài."
+                if student_answer and resp.is_correct is False
+                else None
+            )
+            return DetailedQuestionExplanationResponse(
+                question_id=question_id,
+                summary=f"Đáp án đúng: {correct_answer}" if correct_answer else "Xem lại đối chiếu đáp án",
+                evidence_quote=None,
+                evidence_location=None,
+                evidence_translation=None,
+                paraphrase_pairs=[],
+                why_correct=fallback_why,
+                why_wrong=fallback_wrong,
+                exam_tip="Gạch chân từ khóa đặc biệt (tên riêng, số liệu, từ phủ định) trước khi dò lại vị trí dẫn chứng.",
+                cached=False,
+            )
+
+        updated_data = dict(existing_data)
+        updated_data["ai_explanation"] = ai_payload
+        resp.response_data = updated_data
+        db.commit()
+
+        return DetailedQuestionExplanationResponse(
+            question_id=question_id,
+            summary=ai_payload["summary"],
+            evidence_quote=ai_payload["evidence_quote"],
+            evidence_location=ai_payload["evidence_location"],
+            evidence_translation=ai_payload["evidence_translation"],
+            paraphrase_pairs=self._coerce_paraphrase_pairs(ai_payload["paraphrase_pairs"]),
+            why_correct=ai_payload["why_correct"],
+            why_wrong=ai_payload["why_wrong"],
+            exam_tip=ai_payload["exam_tip"],
+            cached=False,
+        )
 
     
     def list_attempts_for_teacher(
@@ -744,28 +1056,140 @@ class AttemptService:
         rows = (
             db.query(
                 TestAttempt,
-                Test.title
+                Test.title,
+                Test.time_limit_minutes,
             )
             .join(Test, Test.id == TestAttempt.test_id)
             .filter(
                 TestAttempt.student_id == student_id,
-                TestAttempt.deleted_at.is_(None)
+                TestAttempt.deleted_at.is_(None),
+                Test.deleted_at.is_(None),
             )
             .order_by(TestAttempt.started_at.desc())
             .all()
         )
+        test_ids = list({attempt.test_id for attempt, _, _ in rows})
+        skill_map: dict[UUID, Optional[str]] = {}
+        if test_ids:
+            sections = (
+                db.query(TestSection.test_id, TestSection.skill_area)
+                .filter(
+                    TestSection.test_id.in_(test_ids),
+                    TestSection.deleted_at.is_(None),
+                )
+                .order_by(TestSection.order_number.asc())
+                .all()
+            )
+            for t_id, s_area in sections:
+                if t_id not in skill_map:
+                    skill_map[t_id] = self._safe_enum_str(s_area)
+
         results = []
-        for attempt, test_title in rows:
+        for attempt, test_title, time_limit_minutes in rows:
             results.append(TestAttemptHistoryResponse(
                 id=attempt.id,
                 test_id=attempt.test_id,
                 test_title=test_title,
                 status=attempt.status.value if hasattr(attempt.status, 'value') else attempt.status,
-                score=attempt.band_score,
+                score=float(attempt.band_score) if attempt.band_score is not None else None,
                 started_at=attempt.started_at,
                 submitted_at=attempt.submitted_at,
+                time_limit_minutes=self._safe_int(time_limit_minutes),
+                skill=skill_map.get(attempt.test_id),
             ))
         return results
+
+    def cancel_attempt(
+        self,
+        db: Session,
+        attempt_id: UUID,
+        user_id: UUID,
+    ) -> dict[str, str]:
+        attempt = (
+            db.query(TestAttempt)
+            .filter(TestAttempt.id == attempt_id, TestAttempt.deleted_at.is_(None))
+            .first()
+        )
+        if not attempt:
+            raise HTTPException(404, "Attempt not found")
+        if attempt.student_id != user_id:
+            raise HTTPException(403, "Not authorized to cancel this attempt")
+        if attempt.status != AttemptStatus.IN_PROGRESS:
+            raise HTTPException(400, "Only in-progress attempts can be cancelled")
+
+        attempt.status = AttemptStatus.CANCELLED
+        db.commit()
+        return {
+            "attempt_id": str(attempt.id),
+            "status": AttemptStatus.CANCELLED.value,
+        }
+
+    def get_active_guest_attempt(
+        self,
+        db: Session,
+        guest_session_id: str,
+    ) -> Optional[TestAttemptHistoryResponse]:
+        row = (
+            db.query(TestAttempt, Test.title, Test.time_limit_minutes)
+            .join(Test, Test.id == TestAttempt.test_id)
+            .filter(
+                TestAttempt.guest_session_id == guest_session_id,
+                TestAttempt.status == AttemptStatus.IN_PROGRESS,
+                TestAttempt.deleted_at.is_(None),
+                Test.deleted_at.is_(None),
+            )
+            .order_by(TestAttempt.started_at.desc())
+            .first()
+        )
+        if not row:
+            return None
+        attempt, test_title, time_limit_minutes = row
+        section = (
+            db.query(TestSection.skill_area)
+            .filter(
+                TestSection.test_id == attempt.test_id,
+                TestSection.deleted_at.is_(None),
+            )
+            .order_by(TestSection.order_number.asc())
+            .first()
+        )
+        skill = self._safe_enum_str(section[0]) if section else None
+        return TestAttemptHistoryResponse(
+            id=attempt.id,
+            test_id=attempt.test_id,
+            test_title=test_title,
+            status=AttemptStatus.IN_PROGRESS.value,
+            score=None,
+            started_at=attempt.started_at,
+            submitted_at=attempt.submitted_at,
+            time_limit_minutes=self._safe_int(time_limit_minutes),
+            skill=skill,
+        )
+
+    def cancel_guest_attempt(
+        self,
+        db: Session,
+        attempt_id: UUID,
+        guest_session_id: str,
+    ) -> dict[str, str]:
+        attempt = (
+            db.query(TestAttempt)
+            .filter(TestAttempt.id == attempt_id, TestAttempt.deleted_at.is_(None))
+            .first()
+        )
+        if not attempt:
+            raise HTTPException(404, "Attempt not found")
+        if attempt.guest_session_id != guest_session_id:
+            raise HTTPException(403, "Invalid guest session ID")
+        if attempt.status != AttemptStatus.IN_PROGRESS:
+            raise HTTPException(400, "Only in-progress attempts can be cancelled")
+
+        attempt.status = AttemptStatus.CANCELLED
+        db.commit()
+        return {
+            "attempt_id": str(attempt.id),
+            "status": AttemptStatus.CANCELLED.value,
+        }
     
     async def grade_attempt(
         self,
@@ -933,16 +1357,115 @@ class AttemptService:
         teacher_feedback = attempt.teacher_feedback if isinstance(attempt.teacher_feedback, str) else None
         return ai_feedback,graded_by,teacher_feedback
     
-    def _map_response_to_result_schema(self, resp: TestResponse, max_points: float) -> QuestionResultResponse:
+    @staticmethod
+    def _safe_enum_str(val: Any) -> Optional[str]:
+        if val is None:
+            return None
+        enum_val = getattr(val, 'value', None)
+        if isinstance(enum_val, str):
+            return enum_val
+        if isinstance(val, str):
+            return val
+        return None
+
+    @staticmethod
+    def _safe_str(val: Any) -> Optional[str]:
+        return val if isinstance(val, str) else None
+
+    @staticmethod
+    def _safe_int(val: Any) -> Optional[int]:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        return None
+
+    @staticmethod
+    def _safe_float(val: Any) -> Optional[float]:
+        if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+            return float(val)
+        return None
+
+    @staticmethod
+    def _infer_skill_from_qtype(q_type_str: Optional[str]) -> Optional[str]:
+        if not q_type_str:
+            return None
+        if q_type_str.startswith("writing_"):
+            return "writing"
+        if q_type_str.startswith("speaking_"):
+            return "speaking"
+        return None
+
+    def _map_response_to_result_schema(
+        self,
+        resp: TestResponse,
+        max_points: float,
+        tq: Optional[TestQuestion] = None,
+        can_reveal_answers: bool = False,
+    ) -> QuestionResultResponse:
         """Hàm chuẩn hóa 1 dòng dữ liệu DB thành 1 Model Pydantic"""
-        q_text = resp.question.question_text if hasattr(resp, 'question') and resp.question else None
-        q_type = resp.question.question_type if hasattr(resp, 'question') and resp.question else None
-        q_type_str = q_type.value if hasattr(q_type, 'value') else str(q_type)
+        qb = resp.question if hasattr(resp, 'question') and resp.question else None
+        q_text = self._safe_str(getattr(qb, 'question_text', None)) if qb else None
+        q_type = getattr(qb, 'question_type', None) if qb else None
+        q_type_str = self._safe_enum_str(q_type) or (str(q_type) if q_type is not None else "")
+
+        group = getattr(tq, 'group', None) if tq is not None else None
+        part = getattr(group, 'part', None) if group is not None else None
+        section = getattr(part, 'test_section', None) if part is not None else None
+        passage = getattr(part, 'passage', None) if part is not None else None
+
+        section_skill = self._safe_enum_str(getattr(section, 'skill_area', None)) if section else None
+        qb_skill = self._safe_enum_str(getattr(qb, 'skill_area', None)) if qb else None
+        resolved_skill = section_skill or qb_skill or self._infer_skill_from_qtype(q_type_str)
+
+        raw_options = getattr(qb, 'options', None) if qb else None
+        safe_options = raw_options if isinstance(raw_options, (list, dict)) else None
+
+        safe_correct_answer: Optional[str] = None
+        safe_explanation: Optional[str] = None
+        safe_structured_explanation: Optional[DetailedQuestionExplanationResponse] = None
+        if can_reveal_answers and qb is not None:
+            raw_correct = getattr(qb, 'correct_answer', None)
+            if isinstance(raw_correct, str):
+                safe_correct_answer = raw_correct
+            raw_expl = getattr(qb, 'explanation', None)
+            if isinstance(raw_expl, str):
+                safe_explanation = raw_expl
+            safe_structured_explanation = self._extract_structured_explanation(qb, resp)
+        elif can_reveal_answers:
+            safe_structured_explanation = self._extract_structured_explanation(None, resp)
+
+        image_url = (
+            (self._safe_str(getattr(qb, 'image_url', None)) if qb else None)
+            or (self._safe_str(getattr(group, 'image_url', None)) if group else None)
+            or (self._safe_str(getattr(part, 'image_url', None)) if part else None)
+            or (self._safe_str(getattr(passage, 'image_url', None)) if passage else None)
+        )
+        audio_url = (
+            (self._safe_str(getattr(qb, 'audio_url', None)) if qb else None)
+            or (self._safe_str(getattr(part, 'audio_url', None)) if part else None)
+        )
+        passage_audio_url = self._safe_str(getattr(passage, 'audio_url', None)) if passage else None
 
         return QuestionResultResponse(
             question_id=resp.question_id,
             question_text=q_text,
             question_type=q_type_str,
+            order_number=self._safe_int(getattr(tq, 'order_number', None)) if tq else None,
+            skill_area=resolved_skill,
+            section_name=self._safe_str(getattr(section, 'name', None)) if section else None,
+            part_name=self._safe_str(getattr(part, 'name', None)) if part else None,
+            part_order=self._safe_int(getattr(part, 'order_number', None)) if part else None,
+            group_name=self._safe_str(getattr(group, 'name', None)) if group else None,
+            group_instructions=self._safe_str(getattr(group, 'instructions', None)) if group else None,
+            options=safe_options,
+            correct_answer=safe_correct_answer,
+            explanation=safe_explanation,
+            structured_explanation=safe_structured_explanation,
+            image_url=image_url,
+            audio_url=audio_url,
+            passage_title=self._safe_str(getattr(passage, 'title', None)) if passage else None,
+            passage_content=self._safe_str(getattr(passage, 'text_content', None)) if passage else None,
+            passage_audio_url=passage_audio_url,
+
             user_answer=resp.response_text,
             response_data=resp.response_data,
             audio_response_url=resp.audio_response_url,
@@ -968,7 +1491,12 @@ class AttemptService:
             flagged_for_review=resp.flagged_for_review
         )
 
-    def _build_full_attempt_response(self, db: Session, attempt: TestAttempt) -> TestAttemptDetailResponse:
+    def _build_full_attempt_response(
+        self,
+        db: Session,
+        attempt: TestAttempt,
+        is_teacher_view: bool = False,
+    ) -> TestAttemptDetailResponse:
         """Hàm duy nhất để build toàn bộ Response cho API Get Detail (O(1) memory lookup)"""
         # Get student user details
         student_name = "N/A"
@@ -979,20 +1507,74 @@ class AttemptService:
                 last = getattr(user, 'last_name', '') or ''
                 student_name = f"{first} {last}".strip() or "N/A"
 
-        # 1. Lấy bản đồ điểm cực nhanh (Bulk Query)
-        test_questions = db.query(TestQuestion).filter(TestQuestion.test_id == attempt.test_id).all()
+        # 1. Lấy bản đồ câu hỏi kèm hierarchy context (Section -> Part -> Passage / Group)
+        test_questions = (
+            db.query(TestQuestion)
+            .options(
+                joinedload(TestQuestion.group)
+                .joinedload(QuestionGroup.part)
+                .joinedload(TestSectionPart.test_section),
+                joinedload(TestQuestion.group)
+                .joinedload(QuestionGroup.part)
+                .joinedload(TestSectionPart.passage),
+            )
+            .filter(TestQuestion.test_id == attempt.test_id)
+            .all()
+        )
+        tq_map = {tq.question_id: tq for tq in test_questions}
         points_map = {tq.question_id: float(tq.points) for tq in test_questions}
-        
-        # 2. Map dữ liệu
+
+        # Determine whether answers/explanations can be revealed
+        test_obj = attempt.test if hasattr(attempt, 'test') and attempt.test else None
+        raw_show_results = getattr(test_obj, 'show_results_immediately', None) if test_obj else None
+        show_results_immediately = raw_show_results if isinstance(raw_show_results, bool) else None
+
+        can_reveal_answers = False
+        if is_teacher_view:
+            can_reveal_answers = True
+        elif attempt.status == AttemptStatus.GRADED:
+            can_reveal_answers = True
+        elif attempt.status == AttemptStatus.SUBMITTED and show_results_immediately is not False:
+            can_reveal_answers = True
+
+        # 2. Sort responses by TestQuestion.order_number so questions follow exam sequence
+        def _sort_key(resp: TestResponse) -> int:
+            tq = tq_map.get(resp.question_id)
+            order = self._safe_int(getattr(tq, 'order_number', None)) if tq else None
+            return order if order is not None else 10**9
+
+        sorted_responses = sorted(list(attempt.responses or []), key=_sort_key)
+
         details_list = [
-            self._map_response_to_result_schema(resp, points_map.get(resp.question_id, 0.0))
-            for resp in attempt.responses
+            self._map_response_to_result_schema(
+                resp=resp,
+                max_points=points_map.get(resp.question_id, 0.0),
+                tq=tq_map.get(resp.question_id),
+                can_reveal_answers=can_reveal_answers,
+            )
+            for resp in sorted_responses
         ]
+
+        skills: list[str] = []
+        for item in details_list:
+            if item.skill_area and item.skill_area not in skills:
+                skills.append(item.skill_area)
+        primary_skill: Optional[str] = (
+            skills[0] if len(skills) == 1 else ("mixed" if len(skills) > 1 else None)
+        )
+
+        raw_graded_at = getattr(attempt, 'graded_at', None)
+        safe_graded_at = raw_graded_at if isinstance(raw_graded_at, datetime) else None
 
         return TestAttemptDetailResponse(
             id=attempt.id,
             test_id=attempt.test_id,
-            test_title=attempt.test.title if attempt.test else None,
+            test_title=self._safe_str(getattr(test_obj, 'title', None)) if test_obj else None,
+            test_type=self._safe_enum_str(getattr(test_obj, 'test_type', None)) if test_obj else None,
+            passing_score=self._safe_float(getattr(test_obj, 'passing_score', None)) if test_obj else None,
+            show_results_immediately=show_results_immediately,
+            primary_skill=primary_skill,
+            skills=skills,
             student_id=attempt.student_id,
             student_name=student_name,
             attempt_number=attempt.attempt_number, 
@@ -1009,6 +1591,7 @@ class AttemptService:
             ai_feedback=attempt.ai_feedback,
             teacher_feedback=attempt.teacher_feedback,
             graded_by=attempt.graded_by,
+            graded_at=safe_graded_at,
             ip_address=str(attempt.ip_address) if attempt.ip_address else None,
             user_agent=attempt.user_agent,
             

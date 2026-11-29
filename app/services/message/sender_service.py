@@ -9,8 +9,8 @@ from app.core.exceptions import APIException
 from app.models.message import Message, ChatRoom, ChatRoomMember, MessageType, MessageStatus
 from app.models.user import User
 from app.models.notification import NotificationType, NotificationPriority
-from app.schemas.message import MessageCreate, MessageResponse
-from app.schemas.notification import NotificationCreate
+from app.schemas.message.message import MessageCreate, MessageResponse
+from app.schemas.system.notification import NotificationCreate
 
 from app.repositories.message import (
     message_repository, 
@@ -35,8 +35,8 @@ class MessageSenderService:
         Handle new message with WebSocket support for both Direct and Group chats
         """
         # (Import bên trong hàm để tránh Circular Import - Tốt)
-        from app.services.websocket import websocket_manager as manager
-        from app.services.notification_service import notification_service
+        from app.services.infra.websocket import websocket_manager as manager
+        from app.services.system.notification_service import notification_service
         # Giả định có import NotificationCreate, NotificationType, NotificationPriority
 
         # ============================================================

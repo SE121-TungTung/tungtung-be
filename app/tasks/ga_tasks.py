@@ -1,7 +1,7 @@
 import logging
 from uuid import UUID
 from app.core.celery_app import celery_app
-from app.schemas.ga_schedule import GAScheduleRequest
+from app.schemas.schedule.ga_schedule import GAScheduleRequest
 from app.services.schedule.ga_service import ga_schedule_service
 
 logger = logging.getLogger(__name__)

@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from app.dependencies import CommonQueryParams, get_current_admin_user
 from app.core.database import get_db
 from app.schemas.base_schema import PaginationResponse
-from app.services.audit_log_service import audit_service
+from app.services.system.audit_log_service import audit_service
 from uuid import UUID
 from app.models.user import User
 

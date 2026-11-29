@@ -26,7 +26,7 @@ from app.models.test import (
     ContentPassage,
     SkillArea,
 )
-from app.schemas.dictation import DictationSegment, DictationPartResponse, DictationResponse
+from app.schemas.test.dictation import DictationSegment, DictationPartResponse, DictationResponse
 
 
 # ---------------------------------------------------------------------------

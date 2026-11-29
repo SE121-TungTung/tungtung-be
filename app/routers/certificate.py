@@ -6,8 +6,8 @@ from uuid import UUID
 from app.core.database import get_db
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse
-from app.schemas.certificate import CertificateCreate, CertificateResponse
-from app.services.certificate_service import certificate_service
+from app.schemas.academic.certificate import CertificateCreate, CertificateResponse
+from app.services.academic.certificate_service import certificate_service
 from app.models.user import User, UserRole
 from app.dependencies import get_current_active_user, get_current_admin_user, get_current_teacher_or_admin
 

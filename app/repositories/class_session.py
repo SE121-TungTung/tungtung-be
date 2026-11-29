@@ -10,7 +10,7 @@ from sqlalchemy.orm import joinedload
 from uuid import UUID
 
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
-from app.schemas.classes import ClassResponse
+from app.schemas.academic.classes import ClassResponse
 
 class ClassRepository(CRUDBase):
     def __init__(self):

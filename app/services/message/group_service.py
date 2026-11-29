@@ -5,9 +5,9 @@ from fastapi import HTTPException, UploadFile
 from app.models.message import ChatRoom, ChatRoomMember, Message, MessageType, MemberRole, MessageStatus, MessagePriority
 from app.models.user import User
 from app.models.audit_log import AuditAction
-from app.schemas.message import GroupCreateRequest, GroupUpdateRequest, GroupDetailResponse, MemberResponse
-from app.services.cloudinary import upload_and_save_metadata
-from app.services.audit_log_service import audit_service
+from app.schemas.message.message import GroupCreateRequest, GroupUpdateRequest, GroupDetailResponse, MemberResponse
+from app.services.infra.cloudinary import upload_and_save_metadata
+from app.services.system.audit_log_service import audit_service
 import logging
 
 logger = logging.getLogger(__name__)
@@ -120,7 +120,7 @@ class GroupService:
         user_ids: List[UUID]
     ):
         """Add members to group chat"""
-        from app.services.websocket import websocket_manager as manager
+        from app.services.infra.websocket import websocket_manager as manager
 
         # Get room
         room = db.query(ChatRoom).filter(ChatRoom.id == room_id).first()
@@ -190,7 +190,7 @@ class GroupService:
         Remove a member from group.
         If Admin leaves, they MUST provide `new_admin_id` if they are the last admin.
         """
-        from app.services.websocket import websocket_manager as manager
+        from app.services.infra.websocket import websocket_manager as manager
 
         room = db.query(ChatRoom).filter(ChatRoom.id == room_id).first()
         if not room:
@@ -278,7 +278,7 @@ class GroupService:
         avatar: Optional[UploadFile] = None
     ):
         """Update group information (title, description, avatar)"""
-        from app.services.websocket import websocket_manager as manager
+        from app.services.infra.websocket import websocket_manager as manager
 
         # --- Get room (KHÔNG lấy room đã bị delete) ---
         room = db.query(ChatRoom).filter(
@@ -362,7 +362,7 @@ class GroupService:
         user_id: UUID
     ):
         """Get all members of a chat room (DIRECT or GROUP)"""
-        from app.services.websocket import websocket_manager as manager
+        from app.services.infra.websocket import websocket_manager as manager
 
         # 1️⃣ Validate room
         room = db.query(ChatRoom).filter(

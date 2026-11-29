@@ -13,7 +13,7 @@ from app.models.kpi import (
 )
 from app.models.user import User, UserRole
 from app.models.session_attendance import ClassSession, SessionStatus
-from app.schemas.kpi import SalaryAdjustmentCreate, TeacherPayrollConfigUpdate, PayrollRunCreate
+from app.schemas.kpi.kpi import SalaryAdjustmentCreate, TeacherPayrollConfigUpdate, PayrollRunCreate
 
 class SalaryService:
     def get_salary(self, db: Session, salary_id: UUID, current_user: User) -> Salary:
@@ -35,7 +35,7 @@ class SalaryService:
         name_map = {t.id: f"{t.last_name} {t.first_name}" for t in teachers}
         results = []
         for s in salaries:
-            from app.schemas.kpi import SalaryResponse
+            from app.schemas.kpi.kpi import SalaryResponse
             data = SalaryResponse.model_validate(s)
             data.teacher_name = name_map.get(s.teacher_id)
             results.append(data)
@@ -271,7 +271,7 @@ class PayrollRunService:
                         Salary.period == period
                     ).first()
 
-                    from app.services.system_setting_service import system_setting_service
+                    from app.services.system.system_setting_service import system_setting_service
                     native_mult = Decimal(str(system_setting_service.get_setting_float(db, "salary.native_multiplier", 1.0)))
                     
                     hours_or_lessons = Decimal(str(kpi.teaching_hours or 0))

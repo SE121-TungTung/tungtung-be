@@ -22,14 +22,14 @@ from app.models.academic import Class, EnrollmentStatus
 from app.models.class_post import ClassPostType, MaterialCategory
 from app.repositories.class_post import class_post_repo
 from app.repositories.class_post_reaction import class_post_reaction_repo
-from app.schemas.class_post import ClassPostResponse, ClassPostUpdate, ClassPostPinRequest
-from app.schemas.class_post_reaction import ReactionToggleRequest, ReactionToggleResponse, ReactionsSummary
-from app.schemas.class_post_view import RecordViewResponse, ViewersSummaryResponse, RecordDownloadRequest, RecordDownloadResponse, PostEngagementSummaryResponse
+from app.schemas.class_post.class_post import ClassPostResponse, ClassPostUpdate, ClassPostPinRequest
+from app.schemas.class_post.class_post_reaction import ReactionToggleRequest, ReactionToggleResponse, ReactionsSummary
+from app.schemas.class_post.class_post_view import RecordViewResponse, ViewersSummaryResponse, RecordDownloadRequest, RecordDownloadResponse, PostEngagementSummaryResponse
 from app.repositories.class_post_view import class_post_view_repo
 from app.repositories.class_post_download import class_post_download_repo
-from app.services import class_post_service
-from app.services import class_post_reaction_service
-from app.services.notification_service import run_broadcast_task
+from app.services.class_post import class_post_service
+from app.services.class_post import class_post_reaction_service
+from app.services.system.notification_service import run_broadcast_task
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse, PaginationResponse
 from app.core.exceptions import APIException

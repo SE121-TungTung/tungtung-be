@@ -25,7 +25,7 @@ from app.schemas.test.speaking import (
     QuestionGradingResult,
     OverallSpeakingScores
 )
-from app.services.audit_log_service import audit_service
+from app.services.system.audit_log_service import audit_service
 from app.models.audit_log import AuditAction
 
 class SpeakingService:
@@ -405,6 +405,10 @@ class SpeakingService:
                 refined_transcript = raw.get("refinedTranscript")
                 better_version = raw.get("betterVersion")
                 pronunciation_breakdown = raw.get("pronunciationBreakdown", [])
+                short_feedback = raw.get("shortFeedback")
+                speech_metrics = raw.get("speechMetrics")
+                expected_ipa = raw.get("expectedIpa")
+                actual_ipa = raw.get("actualIpa")
                 
                 # Convert band score to points
                 ai_points = 0.0
@@ -426,7 +430,11 @@ class SpeakingService:
                     flagged=flagged,
                     refined_transcript=refined_transcript,
                     better_version=better_version,
-                    pronunciation_breakdown=pronunciation_breakdown
+                    pronunciation_breakdown=pronunciation_breakdown,
+                    short_feedback=short_feedback,
+                    speech_metrics=speech_metrics,
+                    expected_ipa=expected_ipa,
+                    actual_ipa=actual_ipa,
                 )
             
             db.commit()
@@ -534,7 +542,11 @@ class SpeakingService:
         flagged: bool = False,
         refined_transcript: str = None,
         better_version: str = None,
-        pronunciation_breakdown: List = None
+        pronunciation_breakdown: List = None,
+        short_feedback: Dict = None,
+        speech_metrics: Dict = None,
+        expected_ipa: str = None,
+        actual_ipa: str = None,
     ):
         """Save or update TestResponse"""
         
@@ -553,6 +565,14 @@ class SpeakingService:
             response_data["better_version"] = better_version
         if pronunciation_breakdown is not None:
             response_data["pronunciation_breakdown"] = pronunciation_breakdown
+        if isinstance(short_feedback, dict):
+            response_data["short_feedback"] = short_feedback
+        if isinstance(speech_metrics, dict):
+            response_data["speech_metrics"] = speech_metrics
+        if isinstance(expected_ipa, str):
+            response_data["expected_ipa"] = expected_ipa
+        if isinstance(actual_ipa, str):
+            response_data["actual_ipa"] = actual_ipa
         
         if response:
             # Update existing

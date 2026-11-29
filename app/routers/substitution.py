@@ -6,8 +6,8 @@ from uuid import UUID
 from app.core.database import get_db
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse
-from app.schemas.substitution import SubstitutionRequestCreate, SubstitutionRequestResponse
-from app.services.substitution_service import substitution_service
+from app.schemas.academic.substitution import SubstitutionRequestCreate, SubstitutionRequestResponse
+from app.services.academic.substitution_service import substitution_service
 from app.models.user import User, UserRole
 from app.dependencies import get_current_active_user, get_current_teacher_or_admin, get_current_admin_user
 

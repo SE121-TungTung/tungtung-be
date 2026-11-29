@@ -6,9 +6,9 @@ from app.dependencies import CommonQueryParams, get_current_admin_user, require_
 from app.models.user import UserRole
 from app.models.academic import Room
 from app.schemas.base_schema import PaginationResponse
-from app.services.room_service import room_service
+from app.services.academic.room_service import room_service
 from app.routers.generator import create_crud_router
-from app.schemas.room import RoomResponse
+from app.schemas.academic.room import RoomResponse
 
 base_router = create_crud_router(
     model=Room,

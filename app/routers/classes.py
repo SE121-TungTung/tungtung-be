@@ -7,7 +7,7 @@ from app.core.database import get_db
 from app.dependencies import get_current_admin_user, get_current_active_user, get_current_user, CommonQueryParams, require_non_guest, require_any_role
 from app.models.academic import Class
 from app.routers.generator import create_crud_router
-from app.schemas.classes import ClassResponse
+from app.schemas.academic.classes import ClassResponse
 from app.models.user import UserRole, User
 from app.repositories.class_session import class_repository
 

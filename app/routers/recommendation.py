@@ -6,7 +6,7 @@ from app.dependencies import get_current_active_user, get_current_admin_user, Co
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse, PaginationResponse
 from app.models.user import User, UserStatus, UserRole
-from app.services.recommendation_service import recommendation_service
+from app.services.ai.recommendation_service import recommendation_service
 from app.models.recommendation import RecommendationLog
 from sqlalchemy import desc
 

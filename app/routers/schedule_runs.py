@@ -22,7 +22,7 @@ from app.core.database import get_db
 from app.core.route import ResponseWrapperRoute
 from app.dependencies import get_current_admin_user, CommonQueryParams
 from app.schemas.base_schema import ApiResponse
-from app.schemas.ga_schedule import (
+from app.schemas.schedule.ga_schedule import (
     GAApplyResponse,
     GARunDetailResponse,
     GARunResponse,

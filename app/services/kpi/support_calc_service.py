@@ -11,7 +11,7 @@ from app.models.kpi import (
     SupportCalcEntry, KPIRecord, KPIMetricResult, KPITemplateMetric,
     ApprovalStatus, DataSource,
 )
-from app.schemas.kpi import SupportCalcRequest
+from app.schemas.kpi.kpi import SupportCalcRequest
 
 logger = logging.getLogger(__name__)
 

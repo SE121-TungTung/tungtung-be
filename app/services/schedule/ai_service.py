@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.exceptions import AIConfigurationException, AIRequestException
-from app.schemas.ai_schedule import AIAnalyzeRequest, AIAnalyzeResponse
+from app.schemas.schedule.ai_schedule import AIAnalyzeRequest, AIAnalyzeResponse
 from app.services.schedule.ai_prompts import get_system_prompt
 from app.repositories.class_repository import class_repository
 

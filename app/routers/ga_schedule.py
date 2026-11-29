@@ -14,7 +14,7 @@ from app.core.database import get_db
 from app.core.route import ResponseWrapperRoute
 from app.dependencies import get_current_admin_user, CommonQueryParams
 from app.schemas.base_schema import ApiResponse, PaginationResponse
-from app.schemas.ga_schedule import (
+from app.schemas.schedule.ga_schedule import (
     GAApplyResponse,
     GARunDetailResponse,
     GARunResponse,
@@ -22,7 +22,7 @@ from app.schemas.ga_schedule import (
     TeacherUnavailabilityCreate,
     TeacherUnavailabilityResponse,
 )
-from app.schemas.ai_schedule import AIAnalyzeRequest, AIAnalyzeResponse
+from app.schemas.schedule.ai_schedule import AIAnalyzeRequest, AIAnalyzeResponse
 from app.services.schedule.ga_service import ga_schedule_service
 from app.services.schedule.ai_service import ai_schedule_service
 from app.tasks.ga_tasks import execute_ga_task

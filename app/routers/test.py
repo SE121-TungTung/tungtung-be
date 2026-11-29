@@ -14,13 +14,18 @@ from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse, PaginationResponse
 from app.core.exceptions import APIException # Đã cập nhật path core.exceptions
 
-from app.schemas.test.test_create import TestCreate, TestUpdate
+from app.schemas.test.test_create import (
+    TestCreate,
+    TestUpdate,
+    TeacherGenerateExplanationRequest,
+)
 from app.schemas.test.test_read import (
     TeacherTestListResponse,
     StudentTestListResponse,
     TestDetailResponse,
     TeacherTestDetailResponse,
-    TestAttemptDetailResponse
+    TestAttemptDetailResponse,
+    DetailedQuestionExplanationResponse,
 )
 from app.schemas.test.test_attempt import (
     StartAttemptResponse,
@@ -42,12 +47,12 @@ from app.schemas.test.speaking import (
     BatchSubmitSpeakingResponse
 )
 from app.services.test.speaking_service import speaking_service
-from app.services.cloudinary import upload_and_save_metadata
+from app.services.infra.cloudinary import upload_and_save_metadata
 
-from app.schemas.dictation import DictationResponse
+from app.schemas.test.dictation import DictationResponse
 from app.services.test.dictation_service import dictation_service
 
-from app.schemas.speaking_random import SpeakingPart1Response
+from app.schemas.test.speaking_random import SpeakingPart1Response
 from app.services.test.speaking_random_service import speaking_random_service
 
 router = APIRouter(tags=["Tests"], prefix="/tests", route_class=ResponseWrapperRoute)
@@ -154,10 +159,33 @@ def get_random_speaking_part1(
 
 
 # ============================================================
+# TEACHER AI EXPLANATION HELPER
+# ============================================================
+@router.post(
+    "/ai/generate-explanation",
+    response_model=ApiResponse[DetailedQuestionExplanationResponse],
+)
+async def generate_teacher_question_explanation(
+    payload: TeacherGenerateExplanationRequest,
+    current_user=Depends(get_current_user),
+):
+    if current_user.role not in (
+        UserRole.TEACHER,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    ):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    data = await test_service.generate_question_explanation(payload)
+    return ApiResponse(data=data)
+
+
+# ============================================================
 # CREATE / UPDATE / DELETE / PUBLISH
 # ============================================================
 @router.post("/create", response_model=ApiResponse[TeacherTestDetailResponse])
 async def create_test(
+    background_tasks: BackgroundTasks,
     test_data_str: str = Form(..., description="JSON string of TestCreate schema"),
     files: List[UploadFile] = File(None),
     db: Session = Depends(get_db),
@@ -178,11 +206,13 @@ async def create_test(
         files=files,
         created_by=current_user.id
     )
+    background_tasks.add_task(test_service.pregenerate_missing_explanations_for_test, test.id)
     return ApiResponse(data=test_service.get_test_for_teacher(db, test.id))
 
 @router.patch("/{test_id}", response_model=ApiResponse[TeacherTestDetailResponse])
 async def update_test(
     test_id: UUID,
+    background_tasks: BackgroundTasks,
     test_data_str: str = Form(...),
     files: list[UploadFile] | None = File(None),
     db: Session = Depends(get_db),
@@ -204,6 +234,8 @@ async def update_test(
         user_id=current_user.id,
         files=files
     )
+    if payload.sections is not None:
+        background_tasks.add_task(test_service.pregenerate_missing_explanations_for_test, updated_test.id)
     return ApiResponse(data=test_service.get_test_for_teacher(db, updated_test.id))
 
 @router.post("/{test_id}/publish", response_model=ApiResponse[TeacherTestDetailResponse])
@@ -323,6 +355,25 @@ async def submit_guest_test_attempt(
     )
     return ApiResponse(data=result)
 
+@router.get("/attempts/guest/active", response_model=ApiResponse[Optional[TestAttemptHistoryResponse]])
+def get_active_guest_attempt(
+    guest_session_id: str = Query(..., description="Unique session ID from localStorage"),
+    db: Session = Depends(get_db)
+):
+    """Lấy lượt thi đang làm (IN_PROGRESS) gần nhất của Guest."""
+    result = attempt_service.get_active_guest_attempt(db=db, guest_session_id=guest_session_id)
+    return ApiResponse(data=result)
+
+@router.post("/attempts/guest/{attempt_id}/cancel", response_model=ApiResponse[dict])
+def cancel_guest_attempt(
+    attempt_id: UUID,
+    guest_session_id: str = Query(..., description="Unique session ID from localStorage"),
+    db: Session = Depends(get_db)
+):
+    """Hủy lượt thi đang làm (IN_PROGRESS) của Guest để bắt đầu bài khác."""
+    result = attempt_service.cancel_guest_attempt(db=db, attempt_id=attempt_id, guest_session_id=guest_session_id)
+    return ApiResponse(data=result)
+
 @router.get("/attempts/guest/{attempt_id}", response_model=ApiResponse[GuestSubmitAttemptResponse])
 def get_guest_test_attempt(
     attempt_id: UUID,
@@ -389,6 +440,20 @@ def get_student_attempts_history(
     )
     return ApiResponse(data=attempts)
 
+@router.post("/attempts/{attempt_id}/cancel", response_model=ApiResponse[dict])
+def cancel_test_attempt(
+    attempt_id: UUID,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user)
+):
+    """Hủy một lượt thi đang ở trạng thái in_progress của học viên."""
+    result = attempt_service.cancel_attempt(
+        db=db,
+        attempt_id=attempt_id,
+        user_id=current_user.id,
+    )
+    return ApiResponse(data=result)
+
 @router.get("/{test_id}/my-attempts", response_model=ApiResponse[List[TestAttemptSummaryResponse]])
 def list_my_attempts(
     test_id: UUID,
@@ -431,6 +496,28 @@ def get_attempt_detail(
     current_user=Depends(get_current_user)
 ):
     return ApiResponse(data=attempt_service.get_attempt_detail(db=db, attempt_id=attempt_id, user_id=current_user.id))
+
+
+@router.post(
+    "/attempts/{attempt_id}/questions/{question_id}/explain",
+    response_model=ApiResponse[DetailedQuestionExplanationResponse],
+)
+async def explain_attempt_question(
+    attempt_id: UUID,
+    question_id: UUID,
+    force_refresh: bool = Query(False, description="Bỏ qua cache để phân tích lại bằng AI"),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    data = await attempt_service.explain_attempt_question(
+        db=db,
+        attempt_id=attempt_id,
+        question_id=question_id,
+        user_id=current_user.id,
+        user_role=current_user.role,
+        force_refresh=force_refresh,
+    )
+    return ApiResponse(data=data)
 
 @router.get("/attempts/{attempt_id}/teacher", response_model=ApiResponse[TestAttemptDetailResponse])
 def teacher_view_attempt(

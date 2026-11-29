@@ -15,6 +15,7 @@ class QuestionCreate(BaseModel):
     
     options: Optional[List[dict]] = None  # [{"key":"A","text":"...","is_correct":true}]
     correct_answer: Optional[str] = None
+    explanation: Optional[str] = None
     rubric: Optional[dict] = None  # e.g., {"criteria": "...", "points": ...}
 
     audio_url: Optional[str] = None
@@ -121,5 +122,22 @@ class TestUpdate(BaseModel):
     show_results_immediately: Optional[bool] = None
     ai_grading_enabled: Optional[bool] = None
 
+    test_type: Optional[TestType] = None
+    status: Optional[TestStatus] = None
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
+
+    sections: Optional[List[TestSectionCreate]] = None
+
+
+class TeacherGenerateExplanationRequest(BaseModel):
+    question_text: str
+    question_type: str = "multiple_choice"
+    skill_area: Optional[str] = "reading"
+    options: Optional[Any] = None
+    correct_answer: Optional[str] = None
+    passage_title: Optional[str] = None
+    passage_content: Optional[str] = None
+    evidence_quote: Optional[str] = None
+    evidence_location: Optional[str] = None
+    explanation: Optional[str] = None

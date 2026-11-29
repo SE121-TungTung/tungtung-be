@@ -1,5 +1,5 @@
 from pydantic import BaseModel, UUID4
-from typing import List, Optional, Any
+from typing import List, Optional, Any, Dict
 from datetime import datetime
 from app.models.test import SkillArea, DifficultyLevel
 
@@ -33,6 +33,7 @@ class QuestionGroupResponse(BaseModel):
     instructions: Optional[str]
 
     image_url: Optional[str]
+    metadata: Optional[Dict[str, Any]] = None
 
     questions: List[QuestionResponse]
 
@@ -194,10 +195,46 @@ class StudentTestListResponse(TestListBase):
 #  Schema for Attempt Detail
 #---------------------------
 
+class ParaphrasePairSchema(BaseModel):
+    in_question: str
+    in_passage: str
+    note: Optional[str] = None
+
+
+class DetailedQuestionExplanationResponse(BaseModel):
+    question_id: Optional[UUID4] = None
+    summary: str
+    evidence_quote: Optional[str] = None
+    evidence_location: Optional[str] = None
+    evidence_translation: Optional[str] = None
+    paraphrase_pairs: List[ParaphrasePairSchema] = []
+    why_correct: str
+    why_wrong: Optional[str] = None
+    exam_tip: Optional[str] = None
+    cached: bool = False
+
+
 class QuestionResultResponse(BaseModel):
     question_id: UUID4
-    question_text: str
+    question_text: Optional[str] = None
     question_type: str
+    order_number: Optional[int] = None
+    skill_area: Optional[str] = None
+    section_name: Optional[str] = None
+    part_name: Optional[str] = None
+    part_order: Optional[int] = None
+    group_name: Optional[str] = None
+    group_instructions: Optional[str] = None
+
+    options: Optional[Any] = None
+    correct_answer: Optional[str] = None
+    explanation: Optional[str] = None
+    structured_explanation: Optional[DetailedQuestionExplanationResponse] = None
+    image_url: Optional[str] = None
+    audio_url: Optional[str] = None
+    passage_title: Optional[str] = None
+    passage_content: Optional[str] = None
+    passage_audio_url: Optional[str] = None
 
     user_answer: Optional[str]
     response_data: Optional[Any] = None
@@ -235,8 +272,14 @@ class QuestionResultResponse(BaseModel):
 class TestAttemptDetailResponse(BaseModel):
     id: UUID4
     test_id: UUID4
-    test_title: str
-    student_id: UUID4
+    test_title: Optional[str] = None
+    test_type: Optional[str] = None
+    passing_score: Optional[float] = None
+    show_results_immediately: Optional[bool] = None
+    primary_skill: Optional[str] = None
+    skills: List[str] = []
+
+    student_id: Optional[UUID4] = None
     student_name: Optional[str] = None
 
     attempt_number: int

@@ -14,7 +14,7 @@ from app.models.kpi import (
     ApprovalStatus, TeacherPayrollConfig, DataSource,
 )
 from app.models.user import User, UserRole
-from app.schemas.kpi import KPIPeriodCreate
+from app.schemas.kpi.kpi import KPIPeriodCreate
 
 logger = logging.getLogger(__name__)
 

@@ -26,7 +26,7 @@ from app.schemas.base_schema import ApiResponse, PaginationResponse, PaginationM
 from app.models.user import User, UserRole
 from app.models.kpi import ApprovalStatus, DisputeStatus
 
-from app.schemas.kpi import (
+from app.schemas.kpi.kpi import (
     # Template
     KPITemplateCreate, KPITemplateUpdate, KPITemplateResponse,
     KPITemplateListResponse, KPITemplateMetricResponse,
