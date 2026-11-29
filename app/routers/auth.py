@@ -1,5 +1,5 @@
 from typing import Optional
-from datetime import timedelta, datetime
+from datetime import timedelta, datetime, timezone
 from fastapi import APIRouter, Depends, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
@@ -80,6 +80,17 @@ async def login_json(
             code="AUTH_FAILED",
             message="Incorrect email or password"
         )
+
+    is_active_login = (
+        user.status == UserStatus.ACTIVE
+        or getattr(user.status, "value", None) == UserStatus.ACTIVE.value
+    )
+    if not is_active_login:
+        raise APIException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            code="ACCOUNT_INACTIVE",
+            message="Account is not active"
+        )
     
     access_token = create_access_token(
         subject=user.email, 
@@ -88,7 +99,7 @@ async def login_json(
     refresh_token = create_refresh_token(subject=user.email)
     
     # Update last login
-    user.last_login = datetime.utcnow()
+    user.last_login = datetime.now(timezone.utc)
     user.failed_login_attempts = 0
     db.commit()
 
@@ -124,7 +135,11 @@ async def refresh_token(
             raise APIException(status_code=401, code="INVALID_TOKEN", message="Invalid token")
         
         user = user_repository.get_by_email(db, email)
-        if not user or user.status != "active":
+        is_active = user is not None and (
+            user.status == UserStatus.ACTIVE
+            or getattr(user.status, "value", None) == UserStatus.ACTIVE.value
+        )
+        if not is_active:
             raise APIException(status_code=401, code="USER_INACTIVE", message="User not found or inactive")
         
         access_token = create_access_token(
