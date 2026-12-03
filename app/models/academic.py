@@ -84,6 +84,7 @@ class Room(BaseModel):
         native_enum=True, name='room_type'), default=RoomType.CLASSROOM, nullable=False)
     status = Column(Enum(RoomStatus, values_callable=lambda obj: [e.value for e in obj], 
         native_enum=True, name='room_status'), default=RoomStatus.AVAILABLE, nullable=False)
+    changeover_buffer_minutes = Column(Integer, nullable=False, default=0)  # θ_room (HC6)
     notes = Column(Text)
 
 # Course Model (Đã sửa ENUM sang Native)
@@ -98,6 +99,10 @@ class Course(BaseModel):
         native_enum=True, name='course_type'), default=CourseType.GENERAL_ENGLISH, nullable=False)
     
     duration_hours = Column(Integer, nullable=False)
+    session_duration_minutes = Column(Integer, nullable=False, default=120)  # L_s per session (HC2)
+    required_room_type = Column(String(50), nullable=True)  # HC7: room type constraint
+    required_equipment = Column(JSONB, nullable=False, default=list)  # HC7: equipment list
+    teacher_quota = Column(JSONB, nullable=False, default=dict)  # HC9: {"native":{"min":0,"max":99},"local":{"min":0,"max":99}}
     max_students = Column(Integer, default=25)
     min_students = Column(Integer, default=8)
     
@@ -143,6 +148,10 @@ class Class(BaseModel):
     
     fee_amount = Column(DECIMAL(10, 2), nullable=False)
     sessions_per_week = Column(Integer, nullable=False)
+    weekly_pattern = Column(String(32), nullable=True)  # HC2: 'mon_wed_fri'|'tue_thu_sat'|'sat_sun'|'custom'
+    enforce_same_start_time = Column(Boolean, nullable=False, default=False)  # HC2: uniform start time
+    eligible_teacher_ids = Column(ARRAY(UUID(as_uuid=True)), nullable=True)  # HC4: qualified teachers
+    shared_student_group_id = Column(String(64), nullable=True)  # HC3: student group overlap
     
     is_online = Column(Boolean, default=False, nullable=False)
     online_meeting_url = Column(String(500), nullable=True)

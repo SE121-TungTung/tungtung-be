@@ -1,442 +1,662 @@
 """
-Google OR-Tools CP-SAT Timetable Solver (CSOP Modeling)
-======================================================
-Mô hình hóa bài toán Xếp lịch Giảng dạy & Thời khóa biểu thành bài toán 
-Tối ưu hóa Thỏa mãn Ràng buộc (Constraint Satisfaction & Optimization Problem - CSOP).
-
-I. BIẾN QUYẾT ĐỊNH (Decision Variables)
-----------------------------------------
-Gọi:
-    - S: Tập tất cả các buổi học cần xếp lịch (mỗi buổi s = (c, s_idx) thuộc lớp c, buổi thứ s_idx).
-    - D: Tập các ngày khả dụng trong khoảng thời gian xếp lịch.
-    - T: Tập các ca học / nhóm slot trong ngày (Slot groups g_idx ∈ CONSECUTIVE_SLOT_GROUPS).
-    - R: Tập các phòng học sẵn có r ∈ R.
-
-Biến quyết định nhị phân:
-    X[s, d, t, r] ∈ {0, 1}
-    X[s, d, t, r] = 1  <=>  Buổi học s được xếp vào ngày d, ca học t, tại phòng r.
-
-II. 5 RÀNG BUỘC CỨNG (Hard Constraints - 100% Khả thi, Vi phạm = 0)
--------------------------------------------------------------------
-1. HC1 (Session Completeness): Mỗi buổi học s ∈ S được xếp chính xác 1 lần.
-       ∀ s ∈ S:  ∑_{d ∈ D} ∑_{t ∈ T} ∑_{r ∈ R} X[s, d, t, r] = 1
-
-2. HC2 (Teacher Clash Avoidance): Không xung đột Giáo viên.
-       Một giáo viên không thể dạy 2 lớp khác nhau tại cùng 1 ngày và cùng 1 ca học (hoặc trùng slot con):
-       ∀ g ∈ G, ∀ d ∈ D, ∀ slot:  ∑_{s ∈ S | Teacher(s)=g} ∑_{t | slot ∈ t} ∑_{r ∈ R} X[s, d, t, r] ≤ 1
-
-3. HC3 (Room Clash Avoidance): Không xung đột Phòng học.
-       Một phòng học không thể chứa 2 lớp khác nhau tại cùng 1 ngày và cùng 1 ca học:
-       ∀ r ∈ R, ∀ d ∈ D, ∀ slot:  ∑_{s ∈ S} ∑_{t | slot ∈ t} X[s, d, t, r] ≤ 1
-
-4. HC4 (Teacher & Class Unavailability): Tuân thủ lịch báo bận.
-       Nếu giáo viên g báo bận vào (d, slot) hoặc lớp c có slot không khả dụng:
-       ∀ s ∈ S | Teacher(s)=g bận tại (d, t)  ==>  ∑_{r ∈ R} X[s, d, t, r] = 0
-
-5. HC5 (Room Capacity Strict Enforcement): Đúng sức chứa phòng học.
-       Phòng học r bắt buộc phải có sức chứa Capacity(r) ≥ ClassSize(c(s)):
-       ∀ s ∈ S, ∀ r ∈ R | Capacity(r) < ClassSize(c(s))  ==>  ∑_{d ∈ D} ∑_{t ∈ T} X[s, d, t, r] = 0
-
-III. 4 RÀNG BUỘC MỀM & HÀM MỤC TIÊU (Soft Constraints & Objective Function)
----------------------------------------------------------------------------
-Hàm mục tiêu tối thiểu hóa tổng điểm phạt:
-    min Z = w1 * Pen_Consecutive + w2 * Pen_CompactSpread + w3 * Pen_Preference + w4 * Pen_RoomWaste
-
-1. SC1 (Compact & Daily Spread):
-       - Tối đa 1 buổi/ngày cho mỗi lớp: Phạt nếu 1 lớp bị xếp ≥ 2 buổi trong cùng 1 ngày.
-       - Phân bổ đều các ngày trong tuần (tránh dồn lịch cuối tuần / Chủ Nhật nếu không yêu cầu).
-2. SC2 (Teacher Consecutive Limit):
-       - Phạt nếu giáo viên phải dạy liên tiếp quá nhiều ca trong ngày (> max_consecutive_slots).
-3. SC3 (Time Preference):
-       - Phạt nếu buổi học xếp lệch khỏi khung giờ ưu tiên của lớp/giáo viên (preferred_time_period / preferred_slots).
-4. SC4 (Room Capacity Utilization & Waste):
-       - Phạt lãng phí sức chứa (xếp lớp ít học viên vào phòng quá lớn, tỷ lệ lấp đầy < 60%).
-       - Cảnh báo phòng có Capacity < max_students (ảnh hưởng tuyển sinh bổ sung).
+Google OR-Tools CP-SAT Schedule Solver (5D CSOP with Interval Variables)
+========================================================================
+Rebuilt to match the Mathematical Modeling Report:
+- 5D decision space (s, q, d, h, r)
+- NewOptionalIntervalVar + AddNoOverlap for HC3, HC4, HC6 (with changeover buffer θ_room)
+- Full HC1-HC9 enforcement (weekly patterns, uniform start time, daily/weekly caps,
+  unavailability, equipment/room type, operating hours/breaks, native/local quotas)
+- Normalized Z_core objective + exact post-solve evaluator verification
+- SolutionCallback for time_to_first_feasible
+- Distinct solver statuses: OPTIMAL | FEASIBLE | INFEASIBLE | UNKNOWN (never raises on UNKNOWN)
+- Supports warm-start hints (HYBRID_SEQ) and LNS Fix-and-Optimize subproblems (HYBRID_SEL)
+- Preserves legacy CPSATScheduleSolver(classes, rooms, constraints, config, ts, date_range) API.
 """
-
 from __future__ import annotations
 
 import logging
-import time as time_lib
+import time as _time
+from collections import defaultdict
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from uuid import UUID
 
 from ortools.sat.python import cp_model
 
+from app.services.schedule.evaluator import (
+    PERIOD_MINUTE_RANGES,
+    _window_blocks_assignment,
+    evaluate_soft_objective,
+    validate_hard_constraints,
+)
 from app.services.schedule.genetic_algorithm import (
-    CONSECUTIVE_SLOT_GROUPS,
     DAYS,
-    DAY_TO_INDEX,
     GAClassInput,
     GAConfig,
     GAConstraintInput,
     GAResult,
     GARoomInput,
     Gene,
-    Individual,
     TimeSlotConfig,
-    _Lookups,
-    _build_lookups,
-    _get_time_period,
-    evaluate_fitness,
+)
+from app.services.schedule.models import (
+    ClassInput,
+    OperatingHoursConfig,
+    PenaltyBreakdown,
+    RoomInput,
+    ScheduleConfig,
+    SessionAssignment,
+    SolverResult,
+    TeacherInput,
+    UnavailabilityWindow,
+    WEEKLY_PATTERN_DAYS,
+    intervals_overlap,
+    tau,
+    time_to_minutes,
 )
 
 logger = logging.getLogger(__name__)
 
+OBJ_SCALE = 1000
+
+
+class _FirstSolutionCallback(cp_model.CpSolverSolutionCallback):
+    """Captures wall-clock time to first feasible CP-SAT solution."""
+
+    def __init__(self, start_time: float):
+        super().__init__()
+        self._start_time = start_time
+        self.time_to_first_feasible: Optional[float] = None
+        self.solution_count = 0
+
+    def on_solution_callback(self) -> None:
+        self.solution_count += 1
+        if self.time_to_first_feasible is None:
+            self.time_to_first_feasible = _time.perf_counter() - self._start_time
+
+
+def _legacy_to_csop(
+    classes: List[GAClassInput],
+    rooms: List[GARoomInput],
+    constraints: GAConstraintInput,
+    config: GAConfig,
+    time_slots_config: List[TimeSlotConfig],
+    date_range: Tuple[date, date],
+) -> Tuple[
+    List[ClassInput],
+    List[RoomInput],
+    List[TeacherInput],
+    OperatingHoursConfig,
+    ScheduleConfig,
+]:
+    """Adapter converting legacy GA inputs into unified CSOP dataclasses."""
+    fixed_slots = {
+        ts.slot_number: (time_to_minutes(ts.start_time), time_to_minutes(ts.end_time))
+        for ts in time_slots_config
+    }
+    op_hours = OperatingHoursConfig(
+        open_minute=min((s[0] for s in fixed_slots.values()), default=8 * 60),
+        close_minute=max((s[1] for s in fixed_slots.values()), default=21 * 60 + 30),
+        break_windows=[],  # Legacy slots already exclude breaks
+        scheduling_mode="fixed_slot",
+        fixed_slots=fixed_slots,
+    )
+
+    teacher_ids: Set[UUID] = {c.teacher_id for c in classes}
+    teachers: List[TeacherInput] = []
+    for tid in teacher_ids:
+        wins: List[UnavailabilityWindow] = []
+        for u_date, u_slots in constraints.teacher_unavailability.get(tid, []):
+            wins.append(UnavailabilityWindow(
+                specific_date=u_date,
+                blocked_slots=u_slots if u_slots else None,
+            ))
+        teachers.append(TeacherInput(
+            teacher_id=tid,
+            max_daily_minutes=600,
+            max_weekly_minutes=3000,
+            unavailability_windows=wins,
+        ))
+
+    csop_rooms = [
+        RoomInput(room_id=r.room_id, name=r.name, capacity=r.capacity)
+        for r in rooms
+    ]
+
+    csop_classes = [
+        ClassInput(
+            class_id=c.class_id,
+            class_name=c.class_name,
+            eligible_teacher_ids=[c.teacher_id],
+            default_teacher_id=c.teacher_id,
+            preferred_room_id=c.room_id,
+            current_students=c.current_students,
+            max_students=c.max_students,
+            sessions_per_week=c.sessions_per_week,
+            session_duration_minutes=90,
+            preferred_time_period=c.preferred_time_period,
+            preferred_slots=c.preferred_slots,
+            unavailable_slots=c.unavailable_slots,
+        )
+        for c in classes
+    ]
+
+    sched_config = ScheduleConfig(
+        time_limit_seconds=getattr(config, "time_limit_seconds", 60.0),
+    )
+    return csop_classes, csop_rooms, teachers, op_hours, sched_config
+
 
 class CPSATScheduleSolver:
     """
-    Google OR-Tools CP-SAT Timetable Solver.
-    Implements exact mathematical constraint programming with complete HC1-HC5 and SC1-SC4.
+    Exact CP-SAT solver for the 5D CSOP scheduling model.
+    Supports both:
+    - Legacy constructor: CPSATScheduleSolver(classes, rooms, constraints, config, time_slots_config, date_range)
+    - CSOP constructor: CPSATScheduleSolver.from_csop(classes, rooms, teachers, op_hours, config, date_range)
     """
 
     def __init__(
         self,
-        classes: List[GAClassInput],
-        rooms: List[GARoomInput],
-        constraints: GAConstraintInput,
-        config: GAConfig,
-        time_slots_config: List[TimeSlotConfig],
-        date_range: Tuple[date, date],
+        classes: Optional[List[GAClassInput]] = None,
+        rooms: Optional[List[GARoomInput]] = None,
+        constraints: Optional[GAConstraintInput] = None,
+        config: Optional[GAConfig] = None,
+        time_slots_config: Optional[List[TimeSlotConfig]] = None,
+        date_range: Optional[Tuple[date, date]] = None,
     ):
-        self.classes = classes
-        self.rooms = rooms
-        self.constraints = constraints
-        self.config = config
-        self.time_slots_config = time_slots_config
-        self.date_range = date_range
+        self._legacy_mode = True
+        self._legacy_classes = classes or []
+        self._legacy_rooms = rooms or []
+        self._legacy_constraints = constraints or GAConstraintInput()
+        self._legacy_config = config or GAConfig()
+        self._legacy_ts = time_slots_config or []
+        self.date_range = date_range or (date.today(), date.today() + timedelta(days=6))
 
-        self.lookups: _Lookups = _build_lookups(
-            classes, rooms, constraints, time_slots_config, date_range
-        )
-        self.model = cp_model.CpModel()
-
-        # Decision variables: X[(class_id, session_index, date, group_index, room_id)] -> BoolVar
-        self.X: Dict[Tuple[UUID, int, date, int, UUID], cp_model.IntVar] = {}
-        self.penalty_vars: List[Any] = []
-
-        # Group dates by ISO calendar week for weekly session quotas
-        self.weeks: Dict[Tuple[int, int], List[date]] = {}
-        for d in self.lookups.schedule_dates:
-            wk = (d.isocalendar()[0], d.isocalendar()[1])
-            self.weeks.setdefault(wk, []).append(d)
-        self.sorted_weeks = sorted(self.weeks.items())
-
-        self._is_built = False
-
-    def build_model(self) -> None:
-        """Construct variables, hard constraints (HC1-HC5), and soft objective penalties (SC1-SC4)."""
-        if self._is_built:
-            return
-
-        # =====================================================================
-        # 1. TẠO BIẾN QUYẾT ĐỊNH X[s, d, t, r] VÀ RÀNG BUỘC SỨC CHỨA (HC5)
-        # =====================================================================
-        for c in self.classes:
-            cid = c.class_id
-            required_capacity = c.current_students if c.current_students > 0 else c.max_students
-
-            # HC5: Room Capacity Strict Enforcement
-            # Chỉ cho phép các phòng có capacity >= required_capacity
-            eligible_rooms = [
-                r.room_id for r in self.rooms if r.capacity >= required_capacity
-            ]
-            if not eligible_rooms and self.rooms:
-                # Nếu không phòng nào đủ chỗ cho current_students, bài toán vi phạm HC5 ngay từ đầu
-                logger.warning(
-                    f"Class {c.class_name} requires capacity {required_capacity}, but no eligible room exists!"
-                )
-                eligible_rooms = []
-
-            s_idx = 0
-            for wk_num, week_dates in self.sorted_weeks:
-                sessions_needed = c.sessions_per_week
-                for _ in range(sessions_needed):
-                    for d in week_dates:
-                        day_name = DAYS[d.weekday()]
-
-                        # HC4: Teacher full day unavailable check
-                        if (c.teacher_id, d) in self.lookups.unavail_full_day:
-                            continue
-
-                        for g_idx, g_slots in enumerate(CONSECUTIVE_SLOT_GROUPS):
-                            # HC4: Teacher slot unavailability check
-                            if any((c.teacher_id, d, s) in self.lookups.unavail_set for s in g_slots):
-                                continue
-
-                            # HC4: Class unavailable slots check
-                            unavail_day = False
-                            for rule in c.unavailable_slots:
-                                if isinstance(rule, dict) and rule.get("day") == day_name:
-                                    if set(g_slots) & set(rule.get("slots", [])):
-                                        unavail_day = True
-                                        break
-                            if unavail_day:
-                                continue
-
-                            # Khởi tạo biến quyết định X[c, s_idx, d, g_idx, rid]
-                            for rid in eligible_rooms:
-                                var_name = f"X_{cid}_{s_idx}_{d}_{g_idx}_{rid}"
-                                var = self.model.NewBoolVar(var_name)
-                                self.X[(cid, s_idx, d, g_idx, rid)] = var
-
-                    s_idx += 1
-
-        # =====================================================================
-        # 2. HC1: MỖI BUỔI HỌC DIỄN RA ĐÚNG 1 LẦN (Session Completeness)
-        # =====================================================================
-        for c in self.classes:
-            cid = c.class_id
-            total_sessions = c.sessions_per_week * len(self.sorted_weeks)
-            for s_idx in range(total_sessions):
-                vars_for_session = [
-                    var for (k_cid, k_sidx, _, _, _), var in self.X.items()
-                    if k_cid == cid and k_sidx == s_idx
-                ]
-                if vars_for_session:
-                    self.model.AddExactlyOne(vars_for_session)
-                else:
-                    # Không thể sinh biến hợp lệ cho buổi này do ràng buộc quá ngặt
-                    logger.error(f"No feasible assignment for class {c.class_name} session {s_idx}")
-                    # Thêm biến giả để solver báo INFEASIBLE rõ ràng
-                    dummy_infeasible = self.model.NewBoolVar(f"infeasible_{cid}_{s_idx}")
-                    self.model.Add(dummy_infeasible == 1)
-                    self.model.Add(dummy_infeasible == 0)
-
-        # =====================================================================
-        # 3. HC2: KHÔNG XUNG ĐỘT GIÁO VIÊN & HC3: KHÔNG XUNG ĐỘT PHÒNG HỌC
-        # =====================================================================
-        teacher_slot_vars: Dict[Tuple[UUID, date, int], List[cp_model.IntVar]] = {}
-        room_slot_vars: Dict[Tuple[UUID, date, int], List[cp_model.IntVar]] = {}
-
-        for (cid, s_idx, d, g_idx, rid), var in self.X.items():
-            c = self.lookups.class_map[cid]
-            tid = c.teacher_id
-            slots = CONSECUTIVE_SLOT_GROUPS[g_idx]
-
-            for slot in slots:
-                teacher_slot_vars.setdefault((tid, d, slot), []).append(var)
-                if rid:
-                    room_slot_vars.setdefault((rid, d, slot), []).append(var)
-
-        # HC2: Mỗi giáo viên dạy tối đa 1 buổi tại mỗi (d, slot)
-        for t_key, vars_list in teacher_slot_vars.items():
-            if len(vars_list) > 1:
-                self.model.AddAtMostOne(vars_list)
-
-        # HC3: Mỗi phòng học chứa tối đa 1 lớp tại mỗi (d, slot)
-        for r_key, vars_list in room_slot_vars.items():
-            if len(vars_list) > 1:
-                self.model.AddAtMostOne(vars_list)
-
-        # =====================================================================
-        # 4. RÀNG BUỘC MỀM (Soft Constraints SC1 - SC4)
-        # =====================================================================
-
-        # --- SC1: Dồn lịch / Giới hạn số buổi của 1 lớp trong 1 ngày (Compact Schedule) ---
-        # Một lớp học KHÔNG nên học >= 2 buổi trong cùng 1 ngày
-        compact_weight = 30  # Fixed 3-point penalty per extra same-day session.
-        for c in self.classes:
-            cid = c.class_id
-            for d in self.lookups.schedule_dates:
-                class_day_vars = [
-                    var for (k_cid, _, k_d, _, _), var in self.X.items()
-                    if k_cid == cid and k_d == d
-                ]
-                if len(class_day_vars) > 1:
-                    over_day_var = self.model.NewBoolVar(f"over_day_{cid}_{d}")
-                    # Nếu sum(class_day_vars) > 1 thì over_day_var = 1
-                    self.model.Add(sum(class_day_vars) <= 1 + len(class_day_vars) * over_day_var)
-                    self.penalty_vars.append(over_day_var * compact_weight)
-
-                # Phạt nhẹ nếu xếp vào Chủ Nhật (nếu lớp không yêu cầu học cuối tuần)
-                if d.weekday() == 6 and class_day_vars:
-                    for var in class_day_vars:
-                        self.penalty_vars.append(var * 5)
-
-        # --- SC2: Phạt chuỗi ca liên tiếp dài hơn 3 slot của giáo viên ---
-        consecutive_weight = int(self.config.penalty_consecutive_limit * 10)
-        if consecutive_weight > 0:
-            for tid in set(c.teacher_id for c in self.classes):
-                for d in self.lookups.schedule_dates:
-                    slot_vars: Dict[int, List[cp_model.IntVar]] = {}
-                    for (cid, _, var_date, g_idx, _), var in self.X.items():
-                        if var_date != d or self.lookups.class_map[cid].teacher_id != tid:
-                            continue
-                        for slot in CONSECUTIVE_SLOT_GROUPS[g_idx]:
-                            slot_vars.setdefault(slot, []).append(var)
-
-                    # A selected lesson occupies each slot in its group. Add a
-                    # penalty when any four-slot window is fully occupied.
-                    for window_start in range(1, 4):
-                        window = range(window_start, window_start + 4)
-                        occupied = [var for slot in window for var in slot_vars.get(slot, [])]
-                        if len(occupied) > 3:
-                            over_limit = self.model.NewBoolVar(
-                                f"consecutive_over_{tid}_{d}_{window_start}"
-                            )
-                            self.model.Add(
-                                sum(occupied) <= 3 + len(occupied) * over_limit
-                            )
-                            self.penalty_vars.append(over_limit * consecutive_weight)
-
-        # --- SC3: Ưu tiên ca học của Giáo viên & Lớp học (Time Preference) ---
-        time_pref_weight = int(self.config.penalty_time_preference * 10)
-        if time_pref_weight > 0:
-            for (cid, s_idx, d, g_idx, rid), var in self.X.items():
-                c = self.lookups.class_map[cid]
-                slots = CONSECUTIVE_SLOT_GROUPS[g_idx]
-
-                # Ưu tiên khung thời gian (morning, afternoon, evening)
-                if c.preferred_time_period:
-                    period = _get_time_period(slots)
-                    if period != c.preferred_time_period:
-                        self.penalty_vars.append(var * time_pref_weight)
-
-                # Ưu tiên khung slots chi tiết (nếu có trong preferred_slots)
-                if c.preferred_slots:
-                    day_name = DAYS[d.weekday()]
-                    matches_pref = False
-                    for rule in c.preferred_slots:
-                        if isinstance(rule, dict) and rule.get("day") == day_name:
-                            pref_slots = rule.get("slots", [])
-                            if set(slots).issubset(set(pref_slots)) or set(slots) == set(pref_slots):
-                                matches_pref = True
-                                break
-                    if not matches_pref:
-                        self.penalty_vars.append(var * (time_pref_weight // 2 or 1))
-
-        # --- SC4: Tối ưu hóa Sức chứa Phòng học & Tránh lãng phí (Room Utilization) ---
-        room_util_weight = int(self.config.penalty_room_utilization * 10)
-        room_cap_warning_weight = int(self.config.penalty_room_capacity_warning * 10)
-        for (cid, s_idx, d, g_idx, rid), var in self.X.items():
-            c = self.lookups.class_map[cid]
-            r = self.lookups.room_map[rid]
-            if r.capacity > 0:
-                ratio = c.current_students / r.capacity
-                # Lãng phí phòng khi sĩ số quá nhỏ so với sức chứa (< 60%)
-                if ratio < 0.6 and room_util_weight > 0:
-                    self.penalty_vars.append(var * room_util_weight)
-
-            # Cảnh báo phòng nhỏ hơn max_students (ảnh hưởng mở rộng lớp)
-            if r.capacity < c.max_students and room_cap_warning_weight > 0:
-                self.penalty_vars.append(var * room_cap_warning_weight)
-
-        # Tránh ngày thi (Exam Avoidance)
-        exam_penalty_weight = int(self.config.penalty_exam_avoidance * 10)
-        if exam_penalty_weight > 0:
-            for (cid, s_idx, d, g_idx, rid), var in self.X.items():
-                if (cid, d) in self.lookups.exam_set:
-                    self.penalty_vars.append(var * exam_penalty_weight)
-
-        # Giữ nguyên lịch hiện có (Preserve Existing)
-        preserve_weight = int(self.config.penalty_preserve_existing * 10)
-        if preserve_weight > 0:
-            for (cid, s_idx, d, g_idx, rid), var in self.X.items():
-                existing_slots = self.lookups.existing_map.get((cid, d))
-                if existing_slots:
-                    slots = CONSECUTIVE_SLOT_GROUPS[g_idx]
-                    if sorted(slots) != sorted(existing_slots):
-                        self.penalty_vars.append(var * preserve_weight)
-
-        # =====================================================================
-        # 5. THIẾT LẬP HÀM MỤC TIÊU TỐI THIỂU HÓA (Objective Minimization)
-        # =====================================================================
-        if self.penalty_vars:
-            self.model.Minimize(sum(self.penalty_vars))
-
-        self._is_built = True
-
-    def add_hint(self, individual: Individual) -> None:
-        """
-        Inject warm-start hints from a chromosome (e.g., best individual from GA).
-        Used by the Hybrid GA-CP-SAT pipeline.
-        """
-        if not self._is_built:
-            self.build_model()
-
-        for (cid, s_idx, d, g_idx, rid), var in self.X.items():
-            match = False
-            for gene in individual:
-                if (
-                    gene.class_id == cid
-                    and gene.session_index == s_idx
-                    and gene.session_date == d
-                    and gene.room_id == rid
-                    and set(gene.time_slots) == set(CONSECUTIVE_SLOT_GROUPS[g_idx])
-                ):
-                    match = True
-                    break
-            self.model.AddHint(var, 1 if match else 0)
-
-    def extract_individual(self, solver: cp_model.CpSolver) -> Individual:
-        """Extract optimized timetable solution from solved CP-SAT model into Individual format."""
-        genes: List[Gene] = []
-        for (cid, s_idx, d, g_idx, rid), var in self.X.items():
-            if solver.Value(var) == 1:
-                slots = CONSECUTIVE_SLOT_GROUPS[g_idx]
-                day_name = DAYS[d.weekday()]
-                genes.append(
-                    Gene(
-                        class_id=cid,
-                        session_date=d,
-                        day=day_name,
-                        time_slots=list(slots),
-                        room_id=rid,
-                        session_index=s_idx,
-                    )
-                )
-        return genes
-
-    def solve(self, max_time_in_seconds: int = 30) -> GAResult:
-        """
-        Execute CP-SAT solver to find optimal or feasible schedule.
-
-        Returns:
-            GAResult with best_individual, fitness, hard_violations (=0), soft_score.
-
-        Raises:
-            RuntimeError if no feasible solution exists.
-        """
-        self.build_model()
-
-        solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = max_time_in_seconds
-        solver.parameters.num_search_workers = 4  # Tận dụng đa nhân CPU
-
-        start_time = time_lib.time()
-        status = solver.Solve(self.model)
-        elapsed = time_lib.time() - start_time
-
-        logger.info(
-            f"CP-SAT solver finished in {elapsed:.3f}s with status: {solver.StatusName(status)}"
-        )
-
-        if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            individual = self.extract_individual(solver)
-            _, hard_violations, _ = evaluate_fitness(individual, self.lookups, self.config)
-            # The CP-SAT model scales all configured point weights by 10 to
-            # keep integer coefficients. Return the normalized model objective
-            # so the review modal reports the score the solver actually minimized.
-            soft_score = solver.ObjectiveValue() / 10.0
-            return GAResult(
-                best_individual=individual,
-                fitness=-soft_score,
-                hard_violations=hard_violations,
-                soft_score=soft_score,
-                generations_run=0,
+        if classes is not None and rooms is not None:
+            c_cls, c_rooms, c_teachers, op_h, s_cfg = _legacy_to_csop(
+                self._legacy_classes,
+                self._legacy_rooms,
+                self._legacy_constraints,
+                self._legacy_config,
+                self._legacy_ts,
+                self.date_range,
             )
-        elif status == cp_model.INFEASIBLE:
-            raise RuntimeError(
-                "CP-SAT: Bài toán không có nghiệm khả thi (INFEASIBLE). "
-                "Vui lòng kiểm tra xung đột tài nguyên: sức chứa phòng hoặc lịch bận giáo viên."
-            )
+            self.classes = {c.class_id: c for c in c_cls}
+            self.rooms = {r.room_id: r for r in c_rooms}
+            self.teachers = {t.teacher_id: t for t in c_teachers}
+            self.op_hours = op_h
+            self.config = s_cfg
         else:
-            raise RuntimeError(
-                f"CP-SAT không tìm thấy nghiệm khả thi trong thời gian giới hạn ({max_time_in_seconds}s). "
-                f"Trạng thái: {solver.StatusName(status)}"
+            self.classes = {}
+            self.rooms = {}
+            self.teachers = {}
+            self.op_hours = OperatingHoursConfig()
+            self.config = ScheduleConfig()
+
+    @classmethod
+    def from_csop(
+        cls,
+        classes: List[ClassInput],
+        rooms: List[RoomInput],
+        teachers: List[TeacherInput],
+        op_hours: OperatingHoursConfig,
+        config: ScheduleConfig,
+        date_range: Tuple[date, date],
+    ) -> "CPSATScheduleSolver":
+        """Construct solver directly from unified 5D CSOP dataclasses."""
+        inst = cls.__new__(cls)
+        inst._legacy_mode = False
+        inst.classes = {c.class_id: c for c in classes}
+        inst.rooms = {r.room_id: r for r in rooms}
+        inst.teachers = {t.teacher_id: t for t in teachers}
+        inst.op_hours = op_hours
+        inst.config = config
+        inst.date_range = date_range
+        return inst
+
+    def _all_dates(self) -> List[date]:
+        d, end = self.date_range
+        out: List[date] = []
+        while d <= end:
+            out.append(d)
+            d += timedelta(days=1)
+        return out
+
+    def _candidate_time_options(self, cls: ClassInput) -> List[Tuple[int, int, List[int]]]:
+        """Valid (start_minute, end_minute, time_slots) respecting HC8."""
+        opts: List[Tuple[int, int, List[int]]] = []
+        if self.op_hours.scheduling_mode == "flexible":
+            dur = cls.session_duration_minutes
+            step = max(5, self.op_hours.grid_step_minutes)
+            h = self.op_hours.open_minute
+            while h + dur <= self.op_hours.close_minute:
+                e = h + dur
+                if not any(intervals_overlap(h, e, bs, be) for bs, be in self.op_hours.break_windows):
+                    opts.append((h, e, []))
+                h += step
+        else:
+            for s_num, (s_min, e_min) in sorted(self.op_hours.fixed_slots.items()):
+                if s_min >= self.op_hours.open_minute and e_min <= self.op_hours.close_minute:
+                    if not any(intervals_overlap(s_min, e_min, bs, be) for bs, be in self.op_hours.break_windows):
+                        opts.append((s_min, e_min, [s_num]))
+        return opts
+
+    def solve_csop(
+        self,
+        max_time_in_seconds: Optional[float] = None,
+        warm_start: Optional[List[SessionAssignment]] = None,
+        fixed_assignments: Optional[List[SessionAssignment]] = None,
+        free_session_keys: Optional[Set[Tuple[UUID, int]]] = None,
+    ) -> SolverResult:
+        """
+        Build and solve the 5D CSOP CP-SAT model.
+
+        Args:
+            max_time_in_seconds: Wall-clock time limit.
+            warm_start: Optional initial solution hints (HYBRID_SEQ).
+            fixed_assignments: Optional locked sessions for LNS Fix-and-Optimize (HYBRID_SEL).
+            free_session_keys: Set of (class_id, session_index) allowed to move in LNS.
+        """
+        t_start = _time.perf_counter()
+        time_limit = float(max_time_in_seconds or self.config.time_limit_seconds or 30.0)
+        all_dates = self._all_dates()
+        if not self.classes or not self.rooms or not self.teachers or not all_dates:
+            return SolverResult(solver_status="INFEASIBLE", runtime_total=0.0)
+
+        ref_date = all_dates[0]
+        num_weeks = max(1, (len(all_dates) + 6) // 7)
+
+        # Build session requirements (s = (class_id, session_index))
+        session_keys: List[Tuple[UUID, int]] = []
+        for cid, cls in self.classes.items():
+            total = max(1, cls.sessions_per_week * num_weeks)
+            for idx in range(total):
+                session_keys.append((cid, idx))
+
+        # Fixed assignment lookup for LNS
+        fixed_map: Dict[Tuple[UUID, int], SessionAssignment] = {}
+        if fixed_assignments and free_session_keys is not None:
+            for a in fixed_assignments:
+                key = (a.class_id, a.session_index)
+                if key not in free_session_keys:
+                    fixed_map[key] = a
+
+        # Warm-start lookup
+        hint_map: Dict[Tuple[UUID, int], SessionAssignment] = {}
+        if warm_start:
+            for a in warm_start:
+                hint_map[(a.class_id, a.session_index)] = a
+
+        model = cp_model.CpModel()
+
+        # Interval collectors for AddNoOverlap
+        teacher_intervals: Dict[UUID, List[cp_model.IntervalVar]] = defaultdict(list)
+        room_intervals: Dict[UUID, List[cp_model.IntervalVar]] = defaultdict(list)
+        group_intervals: Dict[str, List[cp_model.IntervalVar]] = defaultdict(list)
+
+        # Workload & quota collectors
+        teacher_day_terms: Dict[Tuple[UUID, date], List[Tuple[cp_model.IntVar, int]]] = defaultdict(list)
+        teacher_week_terms: Dict[Tuple[UUID, Tuple[int, int]], List[Tuple[cp_model.IntVar, int]]] = defaultdict(list)
+        class_week_type_terms: Dict[Tuple[UUID, Tuple[int, int], str], List[cp_model.IntVar]] = defaultdict(list)
+        class_day_vars: Dict[Tuple[UUID, date], List[cp_model.IntVar]] = defaultdict(list)
+        class_start_vars: Dict[Tuple[UUID, int], List[cp_model.IntVar]] = defaultdict(list)
+        teacher_day_active_vars: Dict[Tuple[UUID, date], List[cp_model.IntVar]] = defaultdict(list)
+
+        # Decision tuples: (x_var, SessionAssignment_template, soft_cost_int)
+        candidates: List[Tuple[cp_model.IntVar, SessionAssignment, int]] = []
+        session_vars: Dict[Tuple[UUID, int], List[cp_model.IntVar]] = defaultdict(list)
+
+        # Precompute baseline lookup for P_stab
+        baseline_map: Dict[Tuple[str, str], Tuple[int, str]] = {}
+        if self.config.w_stab > 0 and self.config.baseline_assignments:
+            for b in self.config.baseline_assignments:
+                baseline_map[(str(b.get("class_id")), str(b.get("session_date")))] = (
+                    int(b.get("start_minute", 0)),
+                    str(b.get("room_id", "")),
+                )
+
+        n_sessions = max(1, len(session_keys))
+
+        for skey in session_keys:
+            cid, s_idx = skey
+            cls = self.classes[cid]
+
+            # If locked by LNS, create a single fixed option
+            if skey in fixed_map:
+                fa = fixed_map[skey]
+                x = model.NewConstant(1)
+                abs_s = tau(fa.session_date, fa.start_minute, ref_date)
+                dur = fa.end_minute - fa.start_minute
+                r_obj = self.rooms.get(fa.room_id)
+                buf = r_obj.changeover_buffer_minutes if r_obj else 0
+
+                t_iv = model.NewFixedSizeIntervalVar(abs_s, dur, f"fix_t_{cid}_{s_idx}")
+                teacher_intervals[fa.teacher_id].append(t_iv)
+                r_iv = model.NewFixedSizeIntervalVar(abs_s, dur + buf, f"fix_r_{cid}_{s_idx}")
+                room_intervals[fa.room_id].append(r_iv)
+                g_iv = model.NewFixedSizeIntervalVar(abs_s, dur, f"fix_g_{cid}_{s_idx}")
+                group_intervals[f"class:{cid}"].append(g_iv)
+                for gid in cls.shared_student_group_ids:
+                    group_intervals[f"group:{gid}"].append(g_iv)
+
+                teacher_day_terms[(fa.teacher_id, fa.session_date)].append((x, dur))
+                iso = fa.session_date.isocalendar()
+                teacher_week_terms[(fa.teacher_id, (iso[0], iso[1]))].append((x, dur))
+                t_obj = self.teachers.get(fa.teacher_id)
+                t_type = t_obj.teacher_type if t_obj else "local"
+                class_week_type_terms[(cid, (iso[0], iso[1]), t_type)].append(x)
+                class_day_vars[(cid, fa.session_date)].append(x)
+                teacher_day_active_vars[(fa.teacher_id, fa.session_date)].append(x)
+                candidates.append((x, fa, 0))
+                session_vars[skey].append(x)
+                continue
+
+            # Eligible dates (HC2 weekly_pattern)
+            if cls.weekly_pattern and cls.weekly_pattern in WEEKLY_PATTERN_DAYS:
+                allowed_wd = set(WEEKLY_PATTERN_DAYS[cls.weekly_pattern])
+                cand_dates = [d for d in all_dates if d.weekday() in allowed_wd]
+            else:
+                cand_dates = all_dates
+
+            # Eligible rooms (HC5 status + HC7 capacity, room_type, equipment)
+            req_eq = set(cls.required_equipment)
+            cand_rooms = [
+                r for r in self.rooms.values()
+                if r.status == "available"
+                and r.capacity >= cls.current_students
+                and (not cls.required_room_type or r.room_type == cls.required_room_type)
+                and (not req_eq or req_eq.issubset(set(r.equipment)))
+            ]
+
+            # Eligible teachers (HC4)
+            cand_teachers = [
+                self.teachers[tid] for tid in cls.eligible_teacher_ids if tid in self.teachers
+            ]
+
+            # Eligible time windows (HC8)
+            cand_times = self._candidate_time_options(cls)
+
+            for d in cand_dates:
+                d_name = DAYS[d.weekday()]
+                for s_min, e_min, t_slots in cand_times:
+                    class_blocked = False
+                    for u in cls.unavailable_slots:
+                        if str(u.get("day", "")).lower() == d_name:
+                            win = UnavailabilityWindow(
+                                day_of_week=d.weekday(),
+                                blocked_slots=u.get("slots") or None,
+                            )
+                            dummy_c = SessionAssignment(cid, s_idx, cid, d, s_min, e_min, cid, t_slots)
+                            if _window_blocks_assignment(win, dummy_c, self.op_hours):
+                                class_blocked = True
+                                break
+                    if class_blocked:
+                        continue
+
+                    abs_s = tau(d, s_min, ref_date)
+                    dur = e_min - s_min
+
+                    for t_obj in cand_teachers:
+                        dummy_t = SessionAssignment(cid, s_idx, t_obj.teacher_id, d, s_min, e_min, cid, t_slots)
+                        if any(_window_blocks_assignment(w, dummy_t, self.op_hours) for w in t_obj.unavailability_windows):
+                            continue
+
+                        for r_obj in cand_rooms:
+                            dummy_r = SessionAssignment(cid, s_idx, t_obj.teacher_id, d, s_min, e_min, r_obj.room_id, t_slots)
+                            if any(_window_blocks_assignment(w, dummy_r, self.op_hours) for w in r_obj.unavailability_windows):
+                                continue
+
+                            var_name = f"x_{cid}_{s_idx}_{t_obj.teacher_id}_{d.isoformat()}_{s_min}_{r_obj.room_id}"
+                            x = model.NewBoolVar(var_name)
+
+                            # Warm-start hint
+                            if skey in hint_map:
+                                ha = hint_map[skey]
+                                is_match = (
+                                    ha.teacher_id == t_obj.teacher_id
+                                    and ha.session_date == d
+                                    and ha.start_minute == s_min
+                                    and ha.room_id == r_obj.room_id
+                                )
+                                model.AddHint(x, 1 if is_match else 0)
+
+                            # Optional interval vars for HC3, HC4, HC6
+                            t_iv = model.NewOptionalIntervalVar(abs_s, dur, abs_s + dur, x, f"ti_{var_name}")
+                            teacher_intervals[t_obj.teacher_id].append(t_iv)
+
+                            buf = r_obj.changeover_buffer_minutes
+                            r_iv = model.NewOptionalIntervalVar(abs_s, dur + buf, abs_s + dur + buf, x, f"ri_{var_name}")
+                            room_intervals[r_obj.room_id].append(r_iv)
+
+                            g_iv = model.NewOptionalIntervalVar(abs_s, dur, abs_s + dur, x, f"gi_{var_name}")
+                            group_intervals[f"class:{cid}"].append(g_iv)
+                            for gid in cls.shared_student_group_ids:
+                                group_intervals[f"group:{gid}"].append(g_iv)
+
+                            teacher_day_terms[(t_obj.teacher_id, d)].append((x, dur))
+                            iso = d.isocalendar()
+                            teacher_week_terms[(t_obj.teacher_id, (iso[0], iso[1]))].append((x, dur))
+                            class_week_type_terms[(cid, (iso[0], iso[1]), t_obj.teacher_type)].append(x)
+                            class_day_vars[(cid, d)].append(x)
+                            class_start_vars[(cid, s_min)].append(x)
+                            teacher_day_active_vars[(t_obj.teacher_id, d)].append(x)
+
+                            # Precompute linear soft cost for (P_pref, P_cap, P_stab)
+                            mid = (s_min + e_min) / 2.0
+                            pref_mm = 0.0
+                            if cls.preferred_time_period and cls.preferred_time_period in PERIOD_MINUTE_RANGES:
+                                lo, hi = PERIOD_MINUTE_RANGES[cls.preferred_time_period]
+                                if not (lo <= mid <= hi):
+                                    pref_mm += 0.5
+                            if cls.preferred_slots:
+                                matched = any(
+                                    str(ps.get("day", "")).lower() == d_name
+                                    and (not ps.get("slots") or any(sl in ps["slots"] for sl in t_slots))
+                                    for ps in cls.preferred_slots
+                                )
+                                if not matched:
+                                    pref_mm += 0.5
+                            if t_obj.preferred_time_period and t_obj.preferred_time_period in PERIOD_MINUTE_RANGES:
+                                lo, hi = PERIOD_MINUTE_RANGES[t_obj.preferred_time_period]
+                                if not (lo <= mid <= hi):
+                                    pref_mm += 0.5
+                            pref_mm = min(1.0, pref_mm)
+
+                            cap_waste = max(0, r_obj.capacity - cls.current_students) / max(1, r_obj.capacity)
+                            stab_diff = 0.0
+                            if baseline_map:
+                                bkey = (str(cid), d.isoformat())
+                                if bkey not in baseline_map or baseline_map[bkey] != (s_min, str(r_obj.room_id)):
+                                    stab_diff = 1.0
+
+                            lin_cost = (
+                                self.config.w_pref * (pref_mm / n_sessions)
+                                + self.config.w_cap * (cap_waste / n_sessions)
+                                + self.config.w_stab * (stab_diff / n_sessions)
+                            )
+                            cost_int = int(round(lin_cost * OBJ_SCALE))
+
+                            assign_tpl = SessionAssignment(
+                                class_id=cid,
+                                session_index=s_idx,
+                                teacher_id=t_obj.teacher_id,
+                                session_date=d,
+                                start_minute=s_min,
+                                end_minute=e_min,
+                                room_id=r_obj.room_id,
+                                time_slots=list(t_slots),
+                            )
+                            candidates.append((x, assign_tpl, cost_int))
+                            session_vars[skey].append(x)
+
+        # HC1: Each session scheduled exactly once
+        for skey in session_keys:
+            svars = session_vars.get(skey, [])
+            if not svars:
+                return SolverResult(
+                    solver_status="INFEASIBLE",
+                    runtime_total=_time.perf_counter() - t_start,
+                )
+            model.AddExactlyOne(svars)
+
+        # HC2: Max 1 session per class per day (when sessions_per_week <= 7)
+        for (cid, d), dvars in class_day_vars.items():
+            if self.classes[cid].sessions_per_week <= 7 and len(dvars) > 1:
+                model.Add(sum(dvars) <= 1)
+
+        # HC2: enforce_same_start_time
+        for cid, cls in self.classes.items():
+            if not cls.enforce_same_start_time:
+                continue
+            starts_for_cls = [sm for (c_id, sm) in class_start_vars if c_id == cid]
+            if len(starts_for_cls) > 1:
+                chosen_start_bools = []
+                for sm in starts_for_cls:
+                    b = model.NewBoolVar(f"same_start_{cid}_{sm}")
+                    svars = class_start_vars[(cid, sm)]
+                    for xv in svars:
+                        model.AddImplication(xv, b)
+                    chosen_start_bools.append(b)
+                model.AddExactlyOne(chosen_start_bools)
+
+        # HC3, HC4, HC6: AddNoOverlap on all resource interval lists
+        for ivs in group_intervals.values():
+            if len(ivs) > 1:
+                model.AddNoOverlap(ivs)
+        for ivs in teacher_intervals.values():
+            if len(ivs) > 1:
+                model.AddNoOverlap(ivs)
+        for ivs in room_intervals.values():
+            if len(ivs) > 1:
+                model.AddNoOverlap(ivs)
+
+        # HC4: Teacher daily & weekly workload caps
+        for (tid, d), terms in teacher_day_terms.items():
+            t_obj = self.teachers.get(tid)
+            if t_obj:
+                model.Add(sum(x * dur for x, dur in terms) <= t_obj.max_daily_minutes)
+        for (tid, wk), terms in teacher_week_terms.items():
+            t_obj = self.teachers.get(tid)
+            if t_obj:
+                model.Add(sum(x * dur for x, dur in terms) <= t_obj.max_weekly_minutes)
+
+        # HC9: Native / Local teacher quotas per class per week
+        active_weeks = {(d.isocalendar()[0], d.isocalendar()[1]) for d in all_dates}
+        for cid, cls in self.classes.items():
+            if not cls.teacher_quota:
+                continue
+            for wk in active_weeks:
+                for t_type, bounds in cls.teacher_quota.items():
+                    qvars = class_week_type_terms.get((cid, wk, t_type), [])
+                    min_q = bounds.get("min", 0)
+                    max_q = bounds.get("max", 999)
+                    if qvars:
+                        model.Add(sum(qvars) >= min_q)
+                        model.Add(sum(qvars) <= max_q)
+                    elif min_q > 0:
+                        return SolverResult(
+                            solver_status="INFEASIBLE",
+                            runtime_total=_time.perf_counter() - t_start,
+                        )
+
+        # Objective: linear soft costs + P_spread (active teacher-days)
+        obj_terms = [x * cost for x, _, cost in candidates if cost > 0]
+
+        if self.config.w_compact > 0 and teacher_day_active_vars:
+            spread_weight = int(round(0.5 * self.config.w_compact * OBJ_SCALE / (7.0 * max(1, len(self.teachers) * num_weeks))))
+            if spread_weight > 0:
+                for (tid, d), td_vars in teacher_day_active_vars.items():
+                    active_d = model.NewBoolVar(f"t_active_{tid}_{d.isoformat()}")
+                    model.AddMaxEquality(active_d, td_vars)
+                    obj_terms.append(active_d * spread_weight)
+
+        if obj_terms:
+            model.Minimize(sum(obj_terms))
+
+        # Solve
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = max(0.5, time_limit - (_time.perf_counter() - t_start) - 0.5)
+        solver.parameters.num_search_workers = 4
+        cb = _FirstSolutionCallback(t_start)
+        status_code = solver.Solve(model, cb)
+        runtime_cpsat = _time.perf_counter() - t_start
+
+        status_map = {
+            cp_model.OPTIMAL: "OPTIMAL",
+            cp_model.FEASIBLE: "FEASIBLE",
+            cp_model.INFEASIBLE: "INFEASIBLE",
+            cp_model.UNKNOWN: "UNKNOWN",
+            cp_model.MODEL_INVALID: "UNKNOWN",
+        }
+        solver_status = status_map.get(status_code, "UNKNOWN")
+
+        if status_code not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            return SolverResult(
+                solver_status=solver_status,
+                runtime_total=runtime_cpsat,
+                runtime_cpsat=runtime_cpsat,
+                time_to_first_feasible=cb.time_to_first_feasible,
+                cpsat_call_count=1,
             )
+
+        assignments: List[SessionAssignment] = [
+            tpl for x, tpl, _ in candidates if solver.Value(x) == 1
+        ]
+        h_count, h_details = validate_hard_constraints(
+            assignments, self.teachers, self.rooms, self.classes, self.op_hours, self.date_range
+        )
+        bd = evaluate_soft_objective(
+            assignments, self.teachers, self.rooms, self.classes, self.config, self.op_hours
+        )
+
+        obj_val = solver.ObjectiveValue()
+        best_bound = solver.BestObjectiveBound()
+        opt_gap: Optional[float] = None
+        if status_code == cp_model.OPTIMAL:
+            opt_gap = 0.0
+        elif obj_val > 0:
+            opt_gap = abs(obj_val - best_bound) / max(1e-9, abs(obj_val))
+
+        return SolverResult(
+            assignments=assignments,
+            solver_status=solver_status,
+            hard_violations=h_count,
+            hard_violation_details=h_details,
+            objective_z=bd.z_total,
+            objective_z_core=bd.z_core,
+            penalty_breakdown=bd,
+            runtime_total=runtime_cpsat,
+            runtime_cpsat=runtime_cpsat,
+            time_to_first_feasible=cb.time_to_first_feasible,
+            optimality_gap=opt_gap,
+            cpsat_call_count=1,
+        )
+
+    def solve(self, max_time_in_seconds: float = 30.0) -> GAResult:
+        """Legacy solve() returning GAResult for backward compatibility."""
+        res = self.solve_csop(max_time_in_seconds=max_time_in_seconds)
+        genes: List[Gene] = [
+            Gene(
+                class_id=a.class_id,
+                session_date=a.session_date,
+                day=a.day_name,
+                time_slots=list(a.time_slots) if a.time_slots else [1],
+                room_id=a.room_id,
+                session_index=a.session_index,
+            )
+            for a in res.assignments
+        ]
+        return GAResult(
+            best_individual=genes,
+            fitness=-res.objective_z if res.hard_violations == 0 else -(res.hard_violations * 10000 + res.objective_z),
+            hard_violations=res.hard_violations,
+            soft_score=-res.objective_z,
+            generations_run=1,
+            fitness_history=[],
+            solver_status=res.solver_status,
+            time_to_first_feasible=res.time_to_first_feasible,
+            runtime_seconds=res.runtime_total,
+        )
 
 
 def run_cp_sat(
@@ -446,15 +666,8 @@ def run_cp_sat(
     config: GAConfig,
     time_slots_config: List[TimeSlotConfig],
     date_range: Tuple[date, date],
-    max_time_in_seconds: int = 30,
+    max_time_in_seconds: float = 30.0,
 ) -> GAResult:
-    """Convenience function to instantiate and run CPSATScheduleSolver."""
-    solver = CPSATScheduleSolver(
-        classes=classes,
-        rooms=rooms,
-        constraints=constraints,
-        config=config,
-        time_slots_config=time_slots_config,
-        date_range=date_range,
-    )
+    """Legacy wrapper for CPSATScheduleSolver.solve()."""
+    solver = CPSATScheduleSolver(classes, rooms, constraints, config, time_slots_config, date_range)
     return solver.solve(max_time_in_seconds=max_time_in_seconds)

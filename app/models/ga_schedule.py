@@ -26,6 +26,7 @@ class GARunStatus(enum.Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     APPLIED = "applied"
+    NO_FEASIBLE = "no_feasible"
 
 
 # --- MODELS ---
@@ -52,6 +53,30 @@ class GARun(BaseModel):
 
     # Classes to schedule (null = all active classes)
     class_ids = Column(ARRAY(UUID(as_uuid=True)), nullable=True)
+
+    # CSOP input snapshot for STALE_INPUT detection (Section VI)
+    input_snapshot = Column(JSONB, nullable=True)   # Full input state at run creation
+    input_version = Column(String(64), nullable=True)  # SHA-256 hash
+
+    # Algorithm used
+    algorithm = Column(String(32), nullable=True, default="GA")  # GA|CP_SAT|HYBRID_SEQ|HYBRID_SEL
+
+    # Solver status (OPTIMAL|FEASIBLE|INFEASIBLE|UNKNOWN|NO_FEASIBLE)
+    solver_status = Column(String(32), nullable=True)
+
+    # Penalty breakdown (Z_core components)
+    penalty_breakdown = Column(JSONB, nullable=True)
+    # {p_consec, p_gap, p_spread, p_compact, p_pref, p_cap, p_stab, p_load, z_core, z_total}
+
+    # Split runtimes (seconds)
+    runtime_total = Column(Float, nullable=True)
+    runtime_ga = Column(Float, nullable=True)
+    runtime_cpsat = Column(Float, nullable=True)
+    time_to_first_feasible = Column(Float, nullable=True)
+
+    # Optimality metrics
+    optimality_gap = Column(Float, nullable=True)
+    cpsat_call_count = Column(Integer, nullable=True)
 
     # GA Hyperparameters
     config = Column(JSONB, nullable=False, default=dict)

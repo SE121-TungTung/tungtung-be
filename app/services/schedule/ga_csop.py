@@ -1,0 +1,398 @@
+"""
+5D CSOP Genetic Algorithm Solver
+================================
+Implements the revised Mathematical Modeling Report GA on the full 5D
+decision space (s, q, d, h, r):
+- Teacher `q` is a decision variable drawn from `cls.eligible_teacher_ids` (HC4)
+- Supports both `fixed_slot` and `flexible` (15-min grid) modes (HC2, HC8)
+- Greedy repair operator for HC1-HC9
+- Adaptive mutation rate p_m(t)
+- Unified normalized objective Z_core + w_stab*P_stab + w_load*P_load
+- Wall-clock time budget & NO_FEASIBLE status if hard_violations > 0
+"""
+from __future__ import annotations
+
+import copy
+import random
+import time as _time
+from collections import defaultdict
+from datetime import date, timedelta
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from uuid import UUID
+
+from app.services.schedule.evaluator import (
+    _window_blocks_assignment,
+    evaluate_soft_objective,
+    validate_hard_constraints,
+)
+from app.services.schedule.models import (
+    ClassInput,
+    OperatingHoursConfig,
+    PenaltyBreakdown,
+    RoomInput,
+    ScheduleConfig,
+    SessionAssignment,
+    SolverResult,
+    TeacherInput,
+    WEEKLY_PATTERN_DAYS,
+    intervals_overlap,
+)
+
+HARD_WEIGHT = 10_000.0
+
+
+def _build_date_list(date_range: Tuple[date, date]) -> List[date]:
+    d, end = date_range
+    out: List[date] = []
+    while d <= end:
+        out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def _generate_candidate_starts(
+    cls: ClassInput,
+    op_hours: OperatingHoursConfig,
+) -> List[Tuple[int, int, List[int]]]:
+    """
+    Generate valid (start_minute, end_minute, time_slots) options respecting HC8
+    (operating hours & break windows) and scheduling_mode.
+    """
+    candidates: List[Tuple[int, int, List[int]]] = []
+    if op_hours.scheduling_mode == "flexible":
+        dur = cls.session_duration_minutes
+        step = max(5, op_hours.grid_step_minutes)
+        h = op_hours.open_minute
+        while h + dur <= op_hours.close_minute:
+            e = h + dur
+            if not any(intervals_overlap(h, e, bs, be) for bs, be in op_hours.break_windows):
+                candidates.append((h, e, []))
+            h += step
+    else:
+        for slot_num, (s_min, e_min) in sorted(op_hours.fixed_slots.items()):
+            if s_min >= op_hours.open_minute and e_min <= op_hours.close_minute:
+                if not any(intervals_overlap(s_min, e_min, bs, be) for bs, be in op_hours.break_windows):
+                    candidates.append((s_min, e_min, [slot_num]))
+    return candidates
+
+
+def _eligible_rooms_for_class(
+    cls: ClassInput,
+    rooms: Dict[UUID, RoomInput],
+) -> List[UUID]:
+    """Filter rooms satisfying HC7 (capacity, room_type, equipment) and HC5 (available)."""
+    valid: List[UUID] = []
+    req_eq = set(cls.required_equipment)
+    for rid, r in rooms.items():
+        if r.status != "available":
+            continue
+        if r.capacity < cls.current_students:
+            continue
+        if cls.required_room_type and r.room_type != cls.required_room_type:
+            continue
+        if req_eq and not req_eq.issubset(set(r.equipment)):
+            continue
+        valid.append(rid)
+    return valid if valid else list(rooms.keys())
+
+
+def _eligible_dates_for_class(
+    cls: ClassInput,
+    all_dates: List[date],
+) -> List[date]:
+    if cls.weekly_pattern and cls.weekly_pattern in WEEKLY_PATTERN_DAYS:
+        allowed = set(WEEKLY_PATTERN_DAYS[cls.weekly_pattern])
+        filtered = [d for d in all_dates if d.weekday() in allowed]
+        if filtered:
+            return filtered
+    return all_dates
+
+
+def _session_requirements(
+    classes: Dict[UUID, ClassInput],
+    all_dates: List[date],
+) -> List[Tuple[UUID, int]]:
+    """Expand each class into (class_id, session_index) slots across weeks."""
+    num_weeks = max(1, (len(all_dates) + 6) // 7)
+    reqs: List[Tuple[UUID, int]] = []
+    for cid, cls in classes.items():
+        total = max(1, cls.sessions_per_week * num_weeks)
+        for idx in range(total):
+            reqs.append((cid, idx))
+    return reqs
+
+
+def _create_csop_individual(
+    reqs: List[Tuple[UUID, int]],
+    classes: Dict[UUID, ClassInput],
+    teachers: Dict[UUID, TeacherInput],
+    rooms: Dict[UUID, RoomInput],
+    op_hours: OperatingHoursConfig,
+    all_dates: List[date],
+) -> List[SessionAssignment]:
+    ind: List[SessionAssignment] = []
+    class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in classes.items()}
+    class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in classes.items()}
+    class_rooms = {cid: _eligible_rooms_for_class(c, rooms) for cid, c in classes.items()}
+
+    # If enforce_same_start_time, pick one start time per class
+    fixed_start_by_class: Dict[UUID, Tuple[int, int, List[int]]] = {}
+    for cid, c in classes.items():
+        if c.enforce_same_start_time and class_starts[cid]:
+            fixed_start_by_class[cid] = random.choice(class_starts[cid])
+
+    for cid, idx in reqs:
+        cls = classes[cid]
+        d = random.choice(class_dates[cid])
+        if cid in fixed_start_by_class:
+            s_min, e_min, t_slots = fixed_start_by_class[cid]
+        else:
+            s_min, e_min, t_slots = random.choice(class_starts[cid])
+        tid = random.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else next(iter(teachers))
+        rid = random.choice(class_rooms[cid])
+        ind.append(SessionAssignment(
+            class_id=cid,
+            session_index=idx,
+            teacher_id=tid,
+            session_date=d,
+            start_minute=s_min,
+            end_minute=e_min,
+            room_id=rid,
+            time_slots=list(t_slots),
+        ))
+    return ind
+
+
+def _repair_csop_individual(
+    ind: List[SessionAssignment],
+    classes: Dict[UUID, ClassInput],
+    teachers: Dict[UUID, TeacherInput],
+    rooms: Dict[UUID, RoomInput],
+    op_hours: OperatingHoursConfig,
+    all_dates: List[date],
+) -> None:
+    """Greedy repair for HC2-HC9 on a 5D CSOP individual."""
+    class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in classes.items()}
+    class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in classes.items()}
+    class_rooms = {cid: _eligible_rooms_for_class(c, rooms) for cid, c in classes.items()}
+
+    teacher_intervals: Dict[UUID, List[Tuple[int, int]]] = defaultdict(list)
+    teacher_day_mins: Dict[Tuple[UUID, date], int] = defaultdict(int)
+    room_intervals: Dict[UUID, List[Tuple[int, int, int]]] = defaultdict(list)
+    group_intervals: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+
+    for a in ind:
+        cls = classes[a.class_id]
+        dur = a.end_minute - a.start_minute
+        t_obj = teachers.get(a.teacher_id)
+        r_obj = rooms.get(a.room_id)
+        buf = r_obj.changeover_buffer_minutes if r_obj else 0
+
+        def _is_valid(cand_t: UUID, cand_d: date, s_m: int, e_m: int, cand_r: UUID) -> bool:
+            abs_s = cand_d.toordinal() * 1440 + s_m
+            abs_e = cand_d.toordinal() * 1440 + e_m
+            # HC3: class / shared groups
+            if any(intervals_overlap(abs_s, abs_e, xs, xe) for xs, xe in group_intervals[f"class:{a.class_id}"]):
+                return False
+            for gid in cls.shared_student_group_ids:
+                if any(intervals_overlap(abs_s, abs_e, xs, xe) for xs, xe in group_intervals[f"group:{gid}"]):
+                    return False
+            # HC4: teacher overlap & daily cap
+            if any(intervals_overlap(abs_s, abs_e, xs, xe) for xs, xe in teacher_intervals[cand_t]):
+                return False
+            ct = teachers.get(cand_t)
+            if ct and teacher_day_mins[(cand_t, cand_d)] + (e_m - s_m) > ct.max_daily_minutes:
+                return False
+            # HC6: room overlap + buffer
+            cr = rooms.get(cand_r)
+            cbuf = cr.changeover_buffer_minutes if cr else 0
+            if any(intervals_overlap(abs_s, abs_e, xs, xe, buffer=max(cbuf, xbuf)) for xs, xe, xbuf in room_intervals[cand_r]):
+                return False
+            # HC5: unavailability
+            dummy = SessionAssignment(a.class_id, a.session_index, cand_t, cand_d, s_m, e_m, cand_r)
+            if ct and any(_window_blocks_assignment(w, dummy, op_hours) for w in ct.unavailability_windows):
+                return False
+            if cr and (cr.status != "available" or any(_window_blocks_assignment(w, dummy, op_hours) for w in cr.unavailability_windows)):
+                return False
+            return True
+
+        if not _is_valid(a.teacher_id, a.session_date, a.start_minute, a.end_minute, a.room_id):
+            c_teachers = cls.eligible_teacher_ids or list(teachers.keys())
+            c_dates = class_dates[a.class_id]
+            c_starts = class_starts[a.class_id]
+            c_rooms = class_rooms[a.class_id]
+            for _ in range(30):
+                ct_id = random.choice(c_teachers)
+                cd = random.choice(c_dates)
+                cs, ce, cslots = random.choice(c_starts)
+                cr_id = random.choice(c_rooms)
+                if _is_valid(ct_id, cd, cs, ce, cr_id):
+                    a.teacher_id = ct_id
+                    a.session_date = cd
+                    a.start_minute = cs
+                    a.end_minute = ce
+                    a.time_slots = list(cslots)
+                    a.room_id = cr_id
+                    break
+
+        abs_s, abs_e = a.abs_start, a.abs_end
+        group_intervals[f"class:{a.class_id}"].append((abs_s, abs_e))
+        for gid in cls.shared_student_group_ids:
+            group_intervals[f"group:{gid}"].append((abs_s, abs_e))
+        teacher_intervals[a.teacher_id].append((abs_s, abs_e))
+        teacher_day_mins[(a.teacher_id, a.session_date)] += (a.end_minute - a.start_minute)
+        r_cur = rooms.get(a.room_id)
+        room_intervals[a.room_id].append((abs_s, abs_e, r_cur.changeover_buffer_minutes if r_cur else 0))
+
+
+def _evaluate_csop_individual(
+    ind: List[SessionAssignment],
+    teachers: Dict[UUID, TeacherInput],
+    rooms: Dict[UUID, RoomInput],
+    classes: Dict[UUID, ClassInput],
+    config: ScheduleConfig,
+    op_hours: OperatingHoursConfig,
+    date_range: Tuple[date, date],
+) -> Tuple[float, int, PenaltyBreakdown]:
+    h_count, _ = validate_hard_constraints(ind, teachers, rooms, classes, op_hours, date_range)
+    bd = evaluate_soft_objective(ind, teachers, rooms, classes, config, op_hours)
+    fitness = -(h_count * HARD_WEIGHT + bd.z_total)
+    return fitness, h_count, bd
+
+
+def run_ga_csop(
+    classes: List[ClassInput],
+    rooms: List[RoomInput],
+    teachers: List[TeacherInput],
+    op_hours: OperatingHoursConfig,
+    config: ScheduleConfig,
+    date_range: Tuple[date, date],
+    progress_callback: Optional[Callable[[int, float, int], None]] = None,
+) -> SolverResult:
+    """Run the 5D CSOP Genetic Algorithm returning unified SolverResult."""
+    t_start = _time.perf_counter()
+    class_map = {c.class_id: c for c in classes}
+    room_map = {r.room_id: r for r in rooms}
+    teacher_map = {t.teacher_id: t for t in teachers}
+    all_dates = _build_date_list(date_range)
+    reqs = _session_requirements(class_map, all_dates)
+
+    if not classes or not rooms or not teachers or not all_dates:
+        return SolverResult(solver_status="NO_FEASIBLE", runtime_total=0.0)
+
+    class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in class_map.items()}
+    class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in class_map.items()}
+    class_rooms = {cid: _eligible_rooms_for_class(c, room_map) for cid, c in class_map.items()}
+
+    population = [
+        _create_csop_individual(reqs, class_map, teacher_map, room_map, op_hours, all_dates)
+        for _ in range(config.population_size)
+    ]
+
+    best_ind: Optional[List[SessionAssignment]] = None
+    best_fit = float("-inf")
+    best_hard = 999999
+    best_bd = PenaltyBreakdown()
+    z_history: List[float] = []
+    stagnation = 0
+    time_to_first_feasible: Optional[float] = None
+    gen = 0
+
+    for gen in range(config.generations):
+        if config.time_limit_seconds > 0 and (_time.perf_counter() - t_start) >= config.time_limit_seconds:
+            break
+
+        evals = [
+            _evaluate_csop_individual(ind, teacher_map, room_map, class_map, config, op_hours, date_range)
+            for ind in population
+        ]
+        fits = [e[0] for e in evals]
+        gen_best_i = max(range(len(population)), key=lambda i: fits[i])
+        g_fit, g_hard, g_bd = evals[gen_best_i]
+
+        if g_fit > best_fit:
+            best_fit = g_fit
+            best_hard = g_hard
+            best_bd = g_bd
+            best_ind = copy.deepcopy(population[gen_best_i])
+            stagnation = 0
+        else:
+            stagnation += 1
+
+        if best_hard == 0 and time_to_first_feasible is None:
+            time_to_first_feasible = _time.perf_counter() - t_start
+
+        z_history.append(best_bd.z_total)
+        if progress_callback:
+            try:
+                progress_callback(gen, best_fit, best_hard)
+            except Exception:
+                pass
+
+        # Convergence check on Z (only when feasible)
+        if best_hard == 0 and len(z_history) >= config.convergence_window:
+            recent = z_history[-config.convergence_window:]
+            if abs(recent[-1] - recent[0]) / max(1.0, abs(recent[-1])) < 0.001:
+                break
+
+        # Adaptive mutation rate
+        sigs = {
+            tuple((a.class_id, a.teacher_id, a.session_date, a.start_minute, a.room_id) for a in ind)
+            for ind in population
+        }
+        diversity = len(sigs) / max(1, len(population))
+        stag_ratio = min(1.0, stagnation / max(1, config.convergence_window))
+        p_m = max(config.p_min, min(config.p_max, config.mutation_rate + config.beta1 * stag_ratio + config.beta2 * (1.0 - diversity)))
+
+        # Elitism
+        ranked = sorted(range(len(population)), key=lambda i: fits[i], reverse=True)
+        next_gen = [copy.deepcopy(population[i]) for i in ranked[:config.elitism_count]]
+
+        while len(next_gen) < config.population_size:
+            t1 = random.sample(range(len(population)), min(config.tournament_size, len(population)))
+            p1 = population[max(t1, key=lambda i: fits[i])]
+            t2 = random.sample(range(len(population)), min(config.tournament_size, len(population)))
+            p2 = population[max(t2, key=lambda i: fits[i])]
+
+            if random.random() < config.crossover_rate and len(p1) > 1:
+                pt = random.randint(1, len(p1) - 1)
+                c1 = copy.deepcopy(p1[:pt]) + copy.deepcopy(p2[pt:])
+                c2 = copy.deepcopy(p2[:pt]) + copy.deepcopy(p1[pt:])
+            else:
+                c1, c2 = copy.deepcopy(p1), copy.deepcopy(p2)
+
+            for child in (c1, c2):
+                for a in child:
+                    if random.random() < p_m:
+                        cls = class_map[a.class_id]
+                        a.session_date = random.choice(class_dates[a.class_id])
+                        s_m, e_m, slots = random.choice(class_starts[a.class_id])
+                        a.start_minute, a.end_minute, a.time_slots = s_m, e_m, list(slots)
+                        a.teacher_id = random.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else a.teacher_id
+                        a.room_id = random.choice(class_rooms[a.class_id])
+                _repair_csop_individual(child, class_map, teacher_map, room_map, op_hours, all_dates)
+                next_gen.append(child)
+                if len(next_gen) >= config.population_size:
+                    break
+
+        population = next_gen[:config.population_size]
+
+    runtime_total = _time.perf_counter() - t_start
+    best_ind = best_ind or population[0]
+    h_count, h_details = validate_hard_constraints(best_ind, teacher_map, room_map, class_map, op_hours, date_range)
+    bd = evaluate_soft_objective(best_ind, teacher_map, room_map, class_map, config, op_hours)
+    status = "FEASIBLE" if h_count == 0 else "NO_FEASIBLE"
+
+    return SolverResult(
+        assignments=best_ind,
+        solver_status=status,
+        hard_violations=h_count,
+        hard_violation_details=h_details,
+        objective_z=bd.z_total,
+        objective_z_core=bd.z_core,
+        penalty_breakdown=bd,
+        runtime_total=runtime_total,
+        runtime_ga=runtime_total,
+        time_to_first_feasible=time_to_first_feasible,
+        generations_run=gen + 1 if z_history else 0,
+    )

@@ -29,7 +29,7 @@ from app.schemas.schedule.ga_schedule import (
     GAScheduleRequest,
 )
 from app.services.schedule.ga_service import ga_schedule_service
-from app.tasks.ga_tasks import execute_ga_task
+from app.tasks.ga_tasks import dispatch_ga_task
 
 logger = logging.getLogger(__name__)
 
@@ -63,16 +63,7 @@ async def create_schedule_run(
     """
     result = ga_schedule_service.run_ga_schedule(db, request)
 
-    # Trigger Celery background task with FastAPI BackgroundTasks fallback
-    try:
-        execute_ga_task.delay(str(result.run_id), request.model_dump(mode="json"))
-    except Exception as exc:
-        logger.warning(
-            f"Celery task dispatch failed ({exc}), falling back to FastAPI BackgroundTasks for run_id {result.run_id}"
-        )
-        background_tasks.add_task(
-            ga_schedule_service.execute_ga_background, result.run_id, request
-        )
+    dispatch_ga_task(background_tasks, result.run_id, request)
 
     return ApiResponse(
         data=result,

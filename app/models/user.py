@@ -45,6 +45,17 @@ class User(BaseModel):
     # Additional data
     emergency_contact = Column(JSONB)  # {name, phone, relationship}
     preferences = Column(JSONB, default={})
+    # Teacher scheduling attributes (CSOP HC4, HC5, HC9, P_load)
+    teacher_type = Column(String(20), nullable=True, default="local")  # 'native' | 'local'
+    contract_type = Column(String(20), nullable=True, default="full_time")  # 'full_time' | 'part_time'
+    scheduling_profile = Column(JSONB, nullable=True, default=dict)
+    # scheduling_profile structure:
+    # {
+    #   "max_daily_minutes": 240, "max_weekly_minutes": 1200, "min_weekly_minutes": 0,
+    #   "qualified_course_types": ["ielts", "toeic"], "qualified_levels": ["intermediate"],
+    #   "preferred_time_period": "morning"  # "morning" | "afternoon" | "evening"
+    # }
+
     
     # Security
     last_login = Column(TIMESTAMP(timezone=True))

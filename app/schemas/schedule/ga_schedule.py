@@ -35,7 +35,7 @@ class GAScheduleRequest(BaseModel):
 
     algorithm_type: str = Field(
         "CP_SAT",
-        pattern="^(GA|CP_SAT|HYBRID)$",
+        pattern="^(GA|CP_SAT|HYBRID|HYBRID_SEQ|HYBRID_SEL)$",
         description="Thuật toán lập lịch: GA, CP_SAT, hoặc HYBRID"
     )
 
@@ -44,6 +44,10 @@ class GAScheduleRequest(BaseModel):
     generations: int = Field(300, ge=10, le=2000, description="Số thế hệ tối đa")
     crossover_rate: float = Field(0.70, ge=0.0, le=1.0, description="Tỷ lệ lai ghép")
     mutation_rate: float = Field(0.15, ge=0.0, le=1.0, description="Tỷ lệ đột biến")
+    time_limit_seconds: float = Field(60.0, ge=5.0, le=600.0, description="Giới hạn thời gian (giây)")
+    scheduling_mode: str = Field("fixed_slot", pattern="^(fixed_slot|flexible)$", description="Chế độ lưới thời gian")
+    w_stab: float = Field(0.0, ge=0.0, description="Trọng số ổn định lịch cũ P_stab")
+    w_load: float = Field(0.0, ge=0.0, description="Trọng số cân bằng tải GV P_load")
 
     # Soft constraint penalties (optional override)
     penalty_consecutive_limit: float = Field(5.0, ge=0.0, description="Penalty: giáo viên dạy > N tiết liên tiếp")
@@ -142,6 +146,13 @@ class GARunResponse(BaseModel):
     created_at: datetime
     error_message: Optional[str] = None
     runtime: Optional[float] = None
+    solver_status: Optional[str] = None
+    penalty_breakdown: Optional[Dict[str, float]] = None
+    runtime_ga: Optional[float] = None
+    runtime_cpsat: Optional[float] = None
+    time_to_first_feasible: Optional[float] = None
+    optimality_gap: Optional[float] = None
+    cpsat_call_count: Optional[int] = None
 
     class Config:
         from_attributes = True
