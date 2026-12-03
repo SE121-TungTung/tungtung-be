@@ -168,7 +168,7 @@ class ScheduleConfig:
     """Unified solver hyperparameters and normalized weights (Section III-V)."""
     # GA parameters
     population_size: int = 100
-    generations: int = 300
+    generations: int = 500
     crossover_rate: float = 0.70
     mutation_rate: float = 0.15
     elitism_count: int = 5
@@ -196,7 +196,7 @@ class ScheduleConfig:
     max_consecutive_gap_minutes: int = 30 # Max gap between two sessions to count as consecutive
 
     # Time & Hybrid parameters
-    time_limit_seconds: float = 60.0
+    time_limit_seconds: float = 30.0
     elite_k: int = 5                      # HYBRID_SEL: number of elite individuals to refine
     elite_repair_period: int = 20         # HYBRID_SEL: run LNS every N generations
     lns_time_limit_seconds: float = 3.0   # HYBRID_SEL: time limit per CP-SAT subproblem

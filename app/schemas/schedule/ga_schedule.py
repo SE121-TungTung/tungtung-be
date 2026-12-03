@@ -41,10 +41,10 @@ class GAScheduleRequest(BaseModel):
 
     # GA Hyperparameters (with sensible defaults)
     population_size: int = Field(100, ge=10, le=500, description="Kích thước quần thể")
-    generations: int = Field(300, ge=10, le=2000, description="Số thế hệ tối đa")
+    generations: int = Field(500, ge=10, le=2000, description="Số thế hệ tối đa")
     crossover_rate: float = Field(0.70, ge=0.0, le=1.0, description="Tỷ lệ lai ghép")
     mutation_rate: float = Field(0.15, ge=0.0, le=1.0, description="Tỷ lệ đột biến")
-    time_limit_seconds: float = Field(60.0, ge=5.0, le=600.0, description="Giới hạn thời gian (giây)")
+    time_limit_seconds: float = Field(30.0, ge=5.0, le=600.0, description="Giới hạn thời gian (giây)")
     scheduling_mode: str = Field("fixed_slot", pattern="^(fixed_slot|flexible)$", description="Chế độ lưới thời gian")
     w_stab: float = Field(0.0, ge=0.0, description="Trọng số ổn định lịch cũ P_stab")
     w_load: float = Field(0.0, ge=0.0, description="Trọng số cân bằng tải GV P_load")
