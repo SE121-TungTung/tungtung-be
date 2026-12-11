@@ -67,6 +67,39 @@ _LEVEL_FOCUS: Dict[int, Dict[str, str]] = {
 
 _SAFE_TOPIC_RE = re.compile(r"[^a-zA-Z0-9\u00C0-\u1EF9 ,'\-]")
 
+# Các biến thể ký hiệu IPA tương đương giữa các chuẩn phiên âm (VD: g vs ɡ, oʊ vs əʊ)
+_PHONEME_IPA_ALIASES: Dict[str, tuple[str, ...]] = {
+    "g": ("g", "ɡ"),
+    "ɡ": ("ɡ", "g"),
+    "r": ("r", "ɹ"),
+    "ɹ": ("ɹ", "r"),
+    "e": ("e", "ɛ"),
+    "ɛ": ("ɛ", "e"),
+    "oʊ": ("oʊ", "əʊ", "o"),
+    "eə": ("eə", "ɛə", "er", "ɛr"),
+    "ɪə": ("ɪə", "ɪr", "iə"),
+    "ʊə": ("ʊə", "ʊr"),
+    "ɜː": ("ɜː", "ɜ", "ɝ", "ɜr"),
+    "ɑː": ("ɑː", "ɑ"),
+    "ɔː": ("ɔː", "ɔ"),
+    "iː": ("iː", "i"),
+    "uː": ("uː", "u"),
+    "ɒ": ("ɒ", "ɑ", "ɔ"),
+    "tʃ": ("tʃ", "t͡ʃ"),
+    "dʒ": ("dʒ", "d͡ʒ"),
+    "ʔ": ("ʔ", "t"),
+}
+
+
+def _ipa_matches_phoneme(sym: Optional[str], ipa_us: Optional[str], ipa_uk: Optional[str]) -> bool:
+    if not sym:
+        return True
+    candidates = _PHONEME_IPA_ALIASES.get(sym, (sym,))
+    haystacks = [h for h in (ipa_us, ipa_uk) if h]
+    if not haystacks:
+        return False
+    return any(alias in h for alias in candidates for h in haystacks)
+
 
 def _norm(text: str) -> str:
     return " ".join(text.strip().lower().split())
@@ -93,19 +126,25 @@ class PronunciationPracticeSetService:
         unseen = [p for p in pool if p.text_key not in exclude_keys]
 
         new_items = []
-        # Kho chưa đủ phong phú -> nhờ AI sinh thêm
+        # Kho chưa đủ phong phú -> nhờ AI sinh thêm, có fallback cục bộ tránh 503
         if len(unseen) < count * 2:
             known_keys = {p.text_key for p in pool} | exclude_keys
+            ai_exc: Optional[APIException] = None
             try:
                 raw = await self._ask_ai(payload, context_desc, known_keys)
                 rows = self._sanitize(raw, payload, context_key, known_keys, user_id)
                 new_items = repo.create_many(db, rows)
-            except APIException:
-                if len(unseen) < 3:
-                    raise
-                logger.warning("AI failed, falling back to practice pool for %s", context_key)
-            else:
-                if not new_items and len(unseen) < 3:
+            except APIException as exc:
+                ai_exc = exc
+                logger.warning("AI failed for practice set %s: %s", context_key, exc.message)
+
+            if not new_items and len(unseen) < 3:
+                fallback_rows = self._build_fallback_rows(payload, context_key, known_keys, user_id)
+                if fallback_rows:
+                    new_items = repo.create_many(db, fallback_rows)
+                elif ai_exc is not None:
+                    raise ai_exc
+                elif len(unseen) == 0:
                     raise _ai_error()
 
         chosen = list(new_items[:count])
@@ -134,6 +173,79 @@ class PronunciationPracticeSetService:
         )
 
     # ------------------------------------------------------------------
+    def _build_fallback_rows(
+        self,
+        payload: PracticeSetGenerateRequest,
+        context_key: str,
+        known_keys: Set[str],
+        user_id: UUID,
+    ) -> List[dict]:
+        """Kho dự phòng nội bộ cho 44 âm IPA, 4 cấp roadmap và 14 chủ đề drill."""
+        rows: List[dict] = []
+        seen: Set[str] = set(known_keys)
+
+        def _append_row(
+            text: str,
+            target_type: str,
+            ipa_us: Optional[str],
+            ipa_uk: Optional[str],
+            hint: Optional[str],
+        ) -> None:
+            tk = _norm(text)
+            if not text or tk in seen:
+                return
+            seen.add(tk)
+            rows.append({
+                "kind": payload.kind,
+                "context_key": context_key,
+                "text": text[:500],
+                "text_key": tk,
+                "target_type": target_type,
+                "ipa_us": ipa_us[:500] if ipa_us else None,
+                "ipa_uk": ipa_uk[:500] if ipa_uk else None,
+                "hint": hint[:300] if hint else None,
+                "usage_count": 0,
+                "created_by": user_id,
+                "updated_by": user_id,
+            })
+
+        if payload.kind == "phoneme":
+            from app.services.pronunciation.pronunciation_service import PronunciationService
+            bank = PronunciationService.PHONEME_WORD_BANK
+            sym = payload.phoneme or ""
+            words = None
+            for cand in _PHONEME_IPA_ALIASES.get(sym, (sym,)):
+                if cand in bank:
+                    words = bank[cand]
+                    break
+            if words:
+                for w in words:
+                    _append_row(
+                        w,
+                        "word",
+                        None,
+                        None,
+                        f"Chú ý phát âm rõ âm /{sym}/ trong từ '{w}'.",
+                    )
+            return rows[: payload.count]
+
+        try:
+            from scripts.seed_pronunciation_practice_items import DRILL_SEED, ROADMAP_SEED
+        except ImportError:
+            DRILL_SEED, ROADMAP_SEED = {}, {}
+
+        if payload.kind == "roadmap":
+            seed_items = ROADMAP_SEED.get(context_key, [])
+            for text_val, ttype, ipa_us, ipa_uk, hint in seed_items:
+                _append_row(text_val, ttype, ipa_us, ipa_uk, hint)
+        elif payload.kind == "drill":
+            topic_key = context_key.removeprefix("topic:")
+            seed_items = DRILL_SEED.get(topic_key, [])
+            for text_val, ttype, ipa_us, ipa_uk, hint in seed_items:
+                _append_row(text_val, ttype, ipa_us, ipa_uk, hint)
+
+        return rows[: payload.count]
+
     def _context(self, payload: PracticeSetGenerateRequest):
         if payload.kind == "roadmap":
             focus = _LEVEL_FOCUS[payload.level]
@@ -198,7 +310,8 @@ class PronunciationPracticeSetService:
         self, raw: list, payload: PracticeSetGenerateRequest, context_key: str,
         known_keys: Set[str], user_id: UUID,
     ) -> List[dict]:
-        rows: List[dict] = []
+        strict_rows: List[dict] = []
+        relaxed_rows: List[dict] = []
         seen: Set[str] = set(known_keys)
         sym = payload.phoneme if payload.kind == "phoneme" else None
         for item in raw:
@@ -213,10 +326,7 @@ class PronunciationPracticeSetService:
                 target_type = "sentence" if len(text.split()) > 3 else "word"
             ipa_us = (str(item.get("ipa_us") or "").strip().strip("/").strip() or None)
             ipa_uk = (str(item.get("ipa_uk") or "").strip().strip("/").strip() or None)
-            if sym and not ((ipa_us and sym in ipa_us) or (ipa_uk and sym in ipa_uk)):
-                continue  # từ không chứa đúng âm mục tiêu
-            seen.add(key)
-            rows.append({
+            row = {
                 "kind": payload.kind,
                 "context_key": context_key,
                 "text": text,
@@ -228,8 +338,15 @@ class PronunciationPracticeSetService:
                 "usage_count": 0,
                 "created_by": user_id,
                 "updated_by": user_id,
-            })
-        return rows[: payload.count]
+            }
+            seen.add(key)
+            relaxed_rows.append(row)
+            if _ipa_matches_phoneme(sym, ipa_us, ipa_uk):
+                strict_rows.append(row)
+
+        if strict_rows:
+            return strict_rows[: payload.count]
+        return relaxed_rows[: payload.count]
 
 
 pronunciation_practice_set_service = PronunciationPracticeSetService()

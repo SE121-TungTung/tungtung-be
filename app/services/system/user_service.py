@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, or_
 
 from app.services.base import BaseService
+from app.core.exceptions import APIException
 from app.core.security import (
     verify_password,
     get_password_hash,
@@ -221,59 +222,136 @@ class UserService(BaseService):
             "preferences": {"guest_expires_at": expires_at},
         }
 
-        new_user = self.repository.create_user(db, user_data)
+        new_user = self.repository.create_user(db, user_data, default_class_id=None)
         db.commit()
         db.refresh(new_user)
         return new_user
 
-    async def handle_dual_hook(self, db: Session, full_name: str, email: str, phone: str, guest_session_id: str):
+    async def handle_dual_hook(
+        self,
+        db: Session,
+        full_name: str,
+        email: str,
+        phone: Optional[str],
+        guest_session_id: str,
+        password: Optional[str] = None,
+    ):
         from app.models.lead import Lead, LeadStatus
-        
+
+        normalized_email = email.strip().lower()
+        normalized_phone = phone.strip() if phone and phone.strip() else None
+
+        # 1. Prevent Account Takeover: NEVER issue tokens for an already-registered email without password auth
+        existing_user = self.repository.get_by_email(db, normalized_email)
+        if existing_user:
+            raise APIException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="EMAIL_ALREADY_REGISTERED",
+                message="Email này đã được đăng ký. Vui lòng đăng nhập để lưu và xem chi tiết kết quả bài thi.",
+            )
+
         # Split full_name into first_name and last_name for User model
         parts = full_name.strip().split(' ', 1)
         if len(parts) > 1:
             first_name = parts[1]
             last_name = parts[0]
         else:
-            first_name = full_name
+            first_name = full_name.strip()
             last_name = ""
 
-        # 1. Check if email exists
-        user = self.repository.get_by_email(db, email)
-        if not user:
-            raw_password = generate_strong_password(10)
-            user_data = {
-                "email": email,
-                "first_name": first_name,
-                "last_name": last_name,
-                "phone": phone,
-                "password_hash": get_password_hash(raw_password),
-                "role": UserRole.GUEST_STUDENT, # Assign guest_student role
-                "status": UserStatus.ACTIVE,
-                "is_first_login": False,
-                "must_change_password": False,
-            }
-            user = self.repository.create_user(db, user_data)
-        
-        # 2. Create Lead
-        lead = Lead(
-            full_name=full_name,
-            email=email,
-            phone=phone,
-            guest_session_id=guest_session_id,
-            status=LeadStatus.NEW
+        chosen_password = password if password else generate_strong_password(12)
+        user_data = {
+            "email": normalized_email,
+            "first_name": first_name,
+            "last_name": last_name,
+            "phone": normalized_phone,
+            "password_hash": get_password_hash(chosen_password),
+            "role": UserRole.GUEST_STUDENT,  # Assign guest_student role
+            "status": UserStatus.ACTIVE,
+            "is_first_login": False,
+            "must_change_password": password is None,
+        }
+        user = self.repository.create_user(db, user_data, default_class_id=None)
+
+        # 2. Create Lead only if not already recorded for this email + guest_session_id
+        existing_lead = (
+            db.query(Lead)
+            .filter(
+                Lead.email == normalized_email,
+                Lead.guest_session_id == guest_session_id,
+                Lead.deleted_at.is_(None),
+            )
+            .first()
         )
-        db.add(lead)
-        
-        # 3. Update Attempt with user.id
-        db.query(TestAttempt).filter(
-            TestAttempt.guest_session_id == guest_session_id,
-            TestAttempt.student_id.is_(None)
-        ).update({"student_id": user.id})
-        
+        if not existing_lead:
+            lead = Lead(
+                full_name=full_name.strip(),
+                email=normalized_email,
+                phone=normalized_phone,
+                guest_session_id=guest_session_id,
+                source="dual_hook_exam",
+                status=LeadStatus.NEW,
+            )
+            db.add(lead)
+
+        # 3. Link orphan guest TestAttempts to the new user
+        self.claim_guest_attempts(db, user.id, guest_session_id, commit=False)
+
         db.commit()
         db.refresh(user)
         return user
+
+    def claim_guest_attempts(
+        self,
+        db: Session,
+        user_id: uuid.UUID,
+        guest_session_id: Optional[str],
+        commit: bool = True,
+    ) -> int:
+        """Link anonymous guest TestAttempt records to an authenticated user."""
+        if not guest_session_id:
+            return 0
+
+        guest_attempts = (
+            db.query(TestAttempt)
+            .filter(
+                TestAttempt.guest_session_id == guest_session_id,
+                TestAttempt.student_id.is_(None),
+            )
+            .order_by(TestAttempt.started_at.asc(), TestAttempt.created_at.asc())
+            .all()
+        )
+        if not guest_attempts:
+            return 0
+
+        test_ids = list({attempt.test_id for attempt in guest_attempts})
+        max_rows = (
+            db.query(
+                TestAttempt.test_id,
+                func.max(TestAttempt.attempt_number),
+            )
+            .filter(
+                TestAttempt.student_id == user_id,
+                TestAttempt.test_id.in_(test_ids),
+            )
+            .group_by(TestAttempt.test_id)
+            .all()
+        )
+        next_attempt_by_test = {
+            test_id: int(max_num or 0) + 1
+            for test_id, max_num in max_rows
+        }
+
+        for attempt in guest_attempts:
+            next_num = next_attempt_by_test.get(attempt.test_id, 1)
+            attempt.student_id = user_id
+            attempt.attempt_number = next_num
+            next_attempt_by_test[attempt.test_id] = next_num + 1
+
+        db.flush()
+        if commit:
+            db.commit()
+        return len(guest_attempts)
 
     async def authenticate_user(self, db: Session, email: str, password: str) -> Optional[User]:
         user = self.repository.authenticate(db, email, password)

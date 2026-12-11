@@ -940,6 +940,28 @@ class TestService:
         test = self._load_test_structure(db, test_id, for_student=True)
         return TestDetailResponse.model_validate(self.build_test_response(test))
 
+    def get_public_test_for_guest(self, db: Session, test_id: UUID):
+        now = datetime.now(timezone.utc)
+        test = (
+            db.query(Test)
+            .filter(
+                Test.id == test_id,
+                Test.deleted_at.is_(None),
+                Test.status == TestStatus.PUBLISHED,
+                Test.class_id.is_(None),
+                (Test.start_time.is_(None)) | (Test.start_time <= now),
+                (Test.end_time.is_(None)) | (Test.end_time >= now),
+            )
+            .first()
+        )
+        if not test:
+            raise APIException(
+                status_code=404,
+                code="TEST_NOT_FOUND",
+                message="Đề thi công khai không tồn tại hoặc chưa được phát hành.",
+            )
+        return self.get_test_for_student(db, test_id)
+
     def get_test_for_teacher(self, db: Session, test_id: UUID):
         test = self._load_test_structure(db, test_id, for_student=False)
         return TeacherTestDetailResponse.model_validate(self.build_test_response(test))

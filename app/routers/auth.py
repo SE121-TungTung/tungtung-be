@@ -101,6 +101,10 @@ async def login_json(
     # Update last login
     user.last_login = datetime.now(timezone.utc)
     user.failed_login_attempts = 0
+    if login_data.guest_session_id:
+        user_service.claim_guest_attempts(
+            db, user.id, login_data.guest_session_id, commit=False
+        )
     db.commit()
 
     return ApiResponse(data={
@@ -250,7 +254,8 @@ async def dual_hook(
         full_name=data.full_name,
         email=data.email,
         phone=data.phone,
-        guest_session_id=data.guest_session_id
+        guest_session_id=data.guest_session_id,
+        password=data.password,
     )
 
     access_token = create_access_token(

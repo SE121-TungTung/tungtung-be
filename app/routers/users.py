@@ -36,6 +36,54 @@ async def read_user_me(
     """Get current user profile"""
     return ApiResponse(data=UserResponse.model_validate(current_user, from_attributes=True))
 
+
+@router.get("/me/quotas", response_model=ApiResponse[dict])
+async def read_my_quotas(
+    current_user: User = Depends(get_current_active_user),
+):
+    """Get daily free/freemium quota usage for the authenticated user."""
+    from app.core.rate_limit import guest_chatbot_user_limiter
+    from app.services.pronunciation.pronunciation_service import pronunciation_rate_limiter
+
+    is_freemium = current_user.role in (UserRole.GUEST, UserRole.GUEST_STUDENT)
+    pronunciation_usage = await pronunciation_rate_limiter.get_usage(
+        identifier=current_user.id,
+        role=current_user.role,
+    )
+
+    if is_freemium:
+        chatbot_usage = await guest_chatbot_user_limiter.get_usage(
+            identifier=current_user.id,
+            role=current_user.role,
+        )
+        chatbot_info = {
+            "used": chatbot_usage["used"],
+            "limit": chatbot_usage["limit"],
+            "remaining": chatbot_usage["remaining"],
+            "unlimited": False,
+        }
+    else:
+        chatbot_info = {
+            "used": 0,
+            "limit": None,
+            "remaining": None,
+            "unlimited": True,
+        }
+
+    return ApiResponse(
+        data={
+            "role": current_user.role.value,
+            "is_freemium": is_freemium,
+            "chatbot": chatbot_info,
+            "pronunciation": {
+                "used": pronunciation_usage["used"],
+                "limit": pronunciation_usage["limit"],
+                "remaining": pronunciation_usage["remaining"],
+                "unlimited": False,
+            },
+        }
+    )
+
 @router.put("/me", response_model=ApiResponse[UserResponse])
 async def update_me(
     first_name: str | None = Form(None),

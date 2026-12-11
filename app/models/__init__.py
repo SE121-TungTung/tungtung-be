@@ -34,3 +34,4 @@ from .self_study import UserCustomDeck, UserCustomCard, StudentMistake, StudentD
 from .pronunciation_word_list import PronunciationWordListItem, WordListSource
 from .adaptive_quiz import AdaptiveQuizSession, AdaptiveQuizResponse, AdaptiveSessionStatus, AdaptiveStopReason
 from .pronunciation_practice_item import PronunciationPracticeItem
+from .streak import StreakActivityType, StreakTier, UserDailyActivity, UserStreak

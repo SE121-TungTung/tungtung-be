@@ -17,7 +17,7 @@ from app.models.test import (
     Test, TestAttempt, TestQuestion,
     TestResponse, QuestionBank, TestSection,
     QuestionGroup, TestSectionPart,
-    AttemptStatus, QuestionType
+    AttemptStatus, QuestionType, TestStatus
 )
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
 from app.schemas.base_schema import PaginationResponse
@@ -49,6 +49,7 @@ from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
 from app.services.test.test_grader_service import get_grader
 from app.core.redis import redis_manager
+from app.core.rate_limit import guest_ai_grader_ip_limiter
 
 class AttemptService:
     
@@ -125,9 +126,18 @@ class AttemptService:
         )
 
     def start_guest_attempt(self, db: Session, test_id: UUID, guest_session_id: str) -> StartAttemptResponse:
-        test = db.query(Test).filter(Test.id == test_id, Test.deleted_at.is_(None)).first()
+        test = (
+            db.query(Test)
+            .filter(
+                Test.id == test_id,
+                Test.deleted_at.is_(None),
+                Test.status == TestStatus.PUBLISHED,
+                Test.class_id.is_(None),
+            )
+            .first()
+        )
         if not test:
-            raise HTTPException(status_code=404, detail="Test not found")
+            raise HTTPException(status_code=404, detail="Public test not found")
 
         now = datetime.now(timezone.utc)
         if test.start_time and now < test.start_time:
@@ -443,19 +453,6 @@ class AttemptService:
         if attempt.status != AttemptStatus.IN_PROGRESS:
             raise HTTPException(400, "Attempt already submitted or expired")
 
-        # Quota Check for AI Grader (10 submissions/day/IP)
-        quota_key = f"grader_quota:ip:{ip_address}"
-        if redis_manager.redis_client:
-            current_count = await redis_manager.redis_client.get(quota_key)
-            if current_count and int(current_count) >= 10:
-                raise HTTPException(status_code=429, detail="AI_GRADER_QUOTA_EXCEEDED")
-                
-            pipe = redis_manager.redis_client.pipeline()
-            pipe.incr(quota_key)
-            if not current_count:
-                pipe.expire(quota_key, 86400) # 24 hours
-            await pipe.execute()
-
         attempt.submitted_at = datetime.now(timezone.utc)
         attempt.time_taken_seconds = int((attempt.submitted_at - attempt.started_at).total_seconds())
         
@@ -555,9 +552,12 @@ class AttemptService:
                 db.add(new_resp)
                 db.flush()
 
-        # Thực thi AI grading cho Guest
+        # Thực thi AI grading cho Guest (chỉ tiêu thụ quota khi có câu Writing/Speaking cần AI chấm)
         if grading_tasks:
+            await guest_ai_grader_ip_limiter.check_and_consume(identifier=ip_address, role=None)
             results = await asyncio.gather(*grading_tasks, return_exceptions=True)
+            if all(isinstance(r, Exception) for r in results):
+                await guest_ai_grader_ip_limiter.rollback(ip_address)
             for i, result in enumerate(results):
                 q_id, max_pts = grading_context[i]
                 resp = db.query(TestResponse).filter(TestResponse.attempt_id == attempt.id, TestResponse.question_id == q_id).first()
@@ -568,12 +568,47 @@ class AttemptService:
                     else:
                         resp.ai_feedback = json.dumps(result)
                         resp.auto_graded = True
-                        # Parse score from AI
+                        # Parse score and rubric from AI
                         raw_data = result.get("raw", {})
                         if "overallScore" in raw_data:
                             band = float(raw_data["overallScore"])
-                            resp.points_earned = (band / 9.0) * max_pts
+                            resp.ai_band_score = band
+                            resp.ai_points_earned = round((band / 9.0) * max_pts, 2)
+                            resp.points_earned = resp.ai_points_earned
                             total_points_earned += resp.points_earned
+
+                        criteria = raw_data.get("criteriaScores") or raw_data.get("rubricScores") or {}
+                        if isinstance(criteria, dict) and criteria:
+                            val_tr = float(criteria.get("taskResponse") or criteria.get("task_response") or 0.0)
+                            val_cc = float(criteria.get("coherenceCohesion") or criteria.get("coherence_cohesion") or 0.0)
+                            val_lr = float(criteria.get("lexicalResource") or criteria.get("lexical_resource") or 0.0)
+                            val_gr = float(criteria.get("grammaticalRange") or criteria.get("grammatical_range") or 0.0)
+                            resp.ai_rubric_scores = {
+                                "task_response": val_tr,
+                                "taskResponse": val_tr,
+                                "coherence_cohesion": val_cc,
+                                "coherenceCohesion": val_cc,
+                                "lexical_resource": val_lr,
+                                "lexicalResource": val_lr,
+                                "grammatical_range": val_gr,
+                                "grammaticalRange": val_gr,
+                            }
+
+                        if isinstance(raw_data, dict) and raw_data:
+                            merged_data = dict(resp.response_data) if isinstance(resp.response_data, dict) else {}
+                            if resp.response_text:
+                                merged_data["word_count"] = len(resp.response_text.split())
+                            if isinstance(raw_data.get("shortFeedback"), dict):
+                                merged_data["short_feedback"] = raw_data.get("shortFeedback")
+                            if isinstance(raw_data.get("imageDescription"), str):
+                                merged_data["image_description"] = raw_data.get("imageDescription")
+                            if isinstance(raw_data.get("corrections"), list):
+                                merged_data["corrections"] = raw_data.get("corrections")
+                            if isinstance(raw_data.get("languageUpgrades"), list):
+                                merged_data["language_upgrades"] = raw_data.get("languageUpgrades")
+                            if isinstance(raw_data.get("upgradedVersion"), str):
+                                merged_data["upgraded_version"] = raw_data.get("upgradedVersion")
+                            resp.response_data = merged_data
 
         # Finalize Attempt Status & Score
         self.finalize_score(attempt, total_points_earned, max_total_points, any_manual_grading_required)
@@ -581,15 +616,77 @@ class AttemptService:
         db.commit()
         db.refresh(attempt)
 
+        return self._build_guest_attempt_summary(db, attempt)
+
+    def _build_guest_attempt_summary(
+        self,
+        db: Session,
+        attempt: TestAttempt,
+    ) -> GuestSubmitAttemptResponse:
+        test_obj = (
+            db.query(Test)
+            .options(joinedload(Test.sections))
+            .filter(Test.id == attempt.test_id)
+            .first()
+        )
+        responses = (
+            db.query(TestResponse)
+            .filter(TestResponse.attempt_id == attempt.id)
+            .all()
+        )
+
+        primary_skill: Optional[str] = None
+        if test_obj and test_obj.sections:
+            sorted_sections = sorted(
+                test_obj.sections,
+                key=lambda sec: getattr(sec, "order_number", 0) or 0,
+            )
+            if sorted_sections:
+                primary_skill = self._safe_enum_str(
+                    getattr(sorted_sections[0], "skill_area", None)
+                )
+
+        total_questions = len(responses)
+        correct_count = 0
+        incorrect_count = 0
+        unanswered_count = 0
+        for resp in responses:
+            has_text = bool(resp.response_text and str(resp.response_text).strip())
+            has_data = bool(resp.response_data)
+            is_answered = has_text or has_data
+            if not is_answered:
+                unanswered_count += 1
+            elif resp.is_correct is True:
+                correct_count += 1
+            elif resp.is_correct is False:
+                incorrect_count += 1
+
+        submitted_at = attempt.submitted_at or attempt.started_at
+        time_taken = (
+            attempt.time_taken_seconds
+            if attempt.time_taken_seconds is not None
+            else (
+                int((submitted_at - attempt.started_at).total_seconds())
+                if submitted_at and attempt.started_at
+                else 0
+            )
+        )
+
         return GuestSubmitAttemptResponse(
             attempt_id=attempt.id,
-            submitted_at=attempt.submitted_at,
-            time_taken_seconds=int((attempt.submitted_at - attempt.started_at).total_seconds()),
+            submitted_at=submitted_at,
+            time_taken_seconds=max(0, int(time_taken)),
             status=attempt.status.value,
             total_score=float(attempt.total_score or 0),
             percentage_score=float(attempt.percentage_score or 0),
             band_score=float(attempt.band_score) if attempt.band_score else None,
-            passed=attempt.passed
+            passed=attempt.passed,
+            test_title=self._safe_str(getattr(test_obj, "title", None)) if test_obj else None,
+            primary_skill=primary_skill,
+            total_questions=total_questions,
+            correct_count=correct_count,
+            incorrect_count=incorrect_count,
+            unanswered_count=unanswered_count,
         )
 
     def get_guest_attempt_summary(self, db: Session, attempt_id: UUID, guest_session_id: str) -> GuestSubmitAttemptResponse:
@@ -598,22 +695,19 @@ class AttemptService:
             raise HTTPException(404, "Attempt not found")
         if attempt.guest_session_id != guest_session_id:
             raise HTTPException(403, "Not authorized to view this attempt")
-        
-        return GuestSubmitAttemptResponse(
-            attempt_id=attempt.id,
-            submitted_at=attempt.submitted_at or attempt.started_at,
-            time_taken_seconds=attempt.time_taken_seconds or 0,
-            status=attempt.status.value,
-            total_score=float(attempt.total_score or 0),
-            percentage_score=float(attempt.percentage_score or 0),
-            band_score=float(attempt.band_score) if attempt.band_score else None,
-            passed=attempt.passed
-        )
+
+        return self._build_guest_attempt_summary(db, attempt)
 
     # ============================================================
     # 4. GET ATTEMPT DETAIL
     # ============================================================
-    def get_attempt_detail(self, db: Session, attempt_id: UUID, user_id: UUID) -> TestAttemptDetailResponse:
+    def get_attempt_detail(
+        self,
+        db: Session,
+        attempt_id: UUID,
+        user_id: UUID,
+        viewer_role: Optional[UserRole] = None,
+    ) -> TestAttemptDetailResponse:
         """
         Get detailed attempt information including all responses
         """
@@ -630,7 +724,12 @@ class AttemptService:
         if attempt.student_id != user_id:
             raise HTTPException(403, "Not authorized to view this attempt")
 
-        return self._build_full_attempt_response(db=db, attempt=attempt)
+        mask_freemium_details = viewer_role in (UserRole.GUEST, UserRole.GUEST_STUDENT)
+        return self._build_full_attempt_response(
+            db=db,
+            attempt=attempt,
+            mask_freemium_details=mask_freemium_details,
+        )
     
     def get_attempt_detail_for_teacher(
         self,
@@ -1394,12 +1493,27 @@ class AttemptService:
             return "speaking"
         return None
 
+    _FREEMIUM_MASKED_RESPONSE_KEYS = (
+        "corrections",
+        "language_upgrades",
+        "upgraded_version",
+        "better_version",
+        "short_feedback",
+        "image_description",
+        "pronunciation_breakdown",
+        "speech_metrics",
+        "refined_transcript",
+        "expected_ipa",
+        "actual_ipa",
+    )
+
     def _map_response_to_result_schema(
         self,
         resp: TestResponse,
         max_points: float,
         tq: Optional[TestQuestion] = None,
         can_reveal_answers: bool = False,
+        mask_freemium_details: bool = False,
     ) -> QuestionResultResponse:
         """Hàm chuẩn hóa 1 dòng dữ liệu DB thành 1 Model Pydantic"""
         qb = resp.question if hasattr(resp, 'question') and resp.question else None
@@ -1445,6 +1559,21 @@ class AttemptService:
         )
         passage_audio_url = self._safe_str(getattr(passage, 'audio_url', None)) if passage else None
 
+        safe_response_data = resp.response_data
+        safe_ai_feedback = resp.ai_feedback
+        if mask_freemium_details and resolved_skill in ("writing", "speaking"):
+            safe_ai_feedback = None
+            if isinstance(resp.response_data, dict):
+                cleaned_data = {
+                    k: v
+                    for k, v in resp.response_data.items()
+                    if k not in self._FREEMIUM_MASKED_RESPONSE_KEYS
+                }
+                cleaned_data["freemium_locked"] = True
+                safe_response_data = cleaned_data
+            else:
+                safe_response_data = {"freemium_locked": True}
+
         return QuestionResultResponse(
             question_id=resp.question_id,
             question_text=q_text,
@@ -1467,7 +1596,7 @@ class AttemptService:
             passage_audio_url=passage_audio_url,
 
             user_answer=resp.response_text,
-            response_data=resp.response_data,
+            response_data=safe_response_data,
             audio_response_url=resp.audio_response_url,
             is_correct=resp.is_correct,
             auto_graded=resp.auto_graded,
@@ -1480,7 +1609,7 @@ class AttemptService:
             ai_points_earned=float(resp.ai_points_earned) if resp.ai_points_earned is not None else None,
             ai_band_score=float(resp.ai_band_score) if resp.ai_band_score is not None else None,
             ai_rubric_scores=resp.ai_rubric_scores,
-            ai_feedback=resp.ai_feedback,
+            ai_feedback=safe_ai_feedback,
             
             teacher_points_earned=float(resp.teacher_points_earned) if resp.teacher_points_earned is not None else None,
             teacher_band_score=float(resp.teacher_band_score) if resp.teacher_band_score is not None else None,
@@ -1496,6 +1625,7 @@ class AttemptService:
         db: Session,
         attempt: TestAttempt,
         is_teacher_view: bool = False,
+        mask_freemium_details: bool = False,
     ) -> TestAttemptDetailResponse:
         """Hàm duy nhất để build toàn bộ Response cho API Get Detail (O(1) memory lookup)"""
         # Get student user details
@@ -1551,6 +1681,7 @@ class AttemptService:
                 max_points=points_map.get(resp.question_id, 0.0),
                 tq=tq_map.get(resp.question_id),
                 can_reveal_answers=can_reveal_answers,
+                mask_freemium_details=mask_freemium_details,
             )
             for resp in sorted_responses
         ]
@@ -1588,7 +1719,11 @@ class AttemptService:
             passed=attempt.passed,
             status=attempt.status.value if attempt.status else None,
             
-            ai_feedback=attempt.ai_feedback,
+            ai_feedback=(
+                {"freemium_locked": True}
+                if mask_freemium_details and attempt.ai_feedback
+                else attempt.ai_feedback
+            ),
             teacher_feedback=attempt.teacher_feedback,
             graded_by=attempt.graded_by,
             graded_at=safe_graded_at,

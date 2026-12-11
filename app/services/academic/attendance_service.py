@@ -199,6 +199,29 @@ class AttendanceService:
 
         db.commit()
         try:
+            from app.models.streak import StreakActivityType
+            from app.services.streak import streak_service
+            for item in data.items:
+                if item.status in (AttendanceStatus.PRESENT, AttendanceStatus.LATE):
+                    streak_service.record_activity(
+                        db=db,
+                        user_id=item.student_id,
+                        activity_type=StreakActivityType.CLASS_ATTENDANCE,
+                        activity_date=session.session_date,
+                        ref_id=str(session.id),
+                        xp=30,
+                    )
+                else:
+                    streak_service.revoke_activity(
+                        db=db,
+                        user_id=item.student_id,
+                        activity_type=StreakActivityType.CLASS_ATTENDANCE,
+                        activity_date=session.session_date,
+                        ref_id=str(session.id),
+                    )
+        except Exception as e:
+            print(f"Error syncing system streak on bulk attendance: {e}")
+        try:
             self.update_enrollment_attendance_rate(db, session.class_id)
         except Exception as e:
             print(f"Error updating enrollment attendance rate: {e}")
@@ -406,6 +429,20 @@ class AttendanceService:
         )
         db.add(new_record)
         db.commit()
+        if status in (AttendanceStatus.PRESENT, AttendanceStatus.LATE):
+            try:
+                from app.models.streak import StreakActivityType
+                from app.services.streak import streak_service
+                streak_service.record_activity(
+                    db=db,
+                    user_id=student_id,
+                    activity_type=StreakActivityType.CLASS_ATTENDANCE,
+                    activity_date=session.session_date,
+                    ref_id=str(session.id),
+                    xp=30,
+                )
+            except Exception as e:
+                print(f"Error recording system streak on self check-in: {e}")
         try:
             self.update_enrollment_attendance_rate(db, session.class_id)
         except Exception as e:

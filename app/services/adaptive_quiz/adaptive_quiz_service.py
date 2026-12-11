@@ -363,6 +363,20 @@ class AdaptiveQuizService:
 
         db.commit()
 
+        if should_stop:
+            try:
+                from app.models.streak import StreakActivityType
+                from app.services.streak import streak_service
+                streak_service.record_activity(
+                    db=db,
+                    user_id=session.user_id,
+                    activity_type=StreakActivityType.ADAPTIVE_QUIZ,
+                    ref_id=str(session.id),
+                    xp=20,
+                )
+            except Exception:
+                pass
+
         return {
             "item_position": item_position,
             "is_correct": is_correct,
@@ -433,6 +447,18 @@ class AdaptiveQuizService:
         session.completed_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(session)
+        try:
+            from app.models.streak import StreakActivityType
+            from app.services.streak import streak_service
+            streak_service.record_activity(
+                db=db,
+                user_id=session.user_id,
+                activity_type=StreakActivityType.ADAPTIVE_QUIZ,
+                ref_id=str(session.id),
+                xp=20,
+            )
+        except Exception:
+            pass
 
     def _extract_question_context(self, question: QuestionBank) -> Dict[str, Optional[str]]:
         meta = question.extra_metadata if isinstance(question.extra_metadata, dict) else {}

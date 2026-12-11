@@ -507,7 +507,8 @@ class FlashcardStatsService:
         now = datetime.now(timezone.utc)
         due_today = len(flashcard_review_repo.get_due_cards(db, user_id=user_id, limit=9999))
 
-        streak_days = self._calculate_streak(daily_activity)
+        from app.services.streak import streak_service
+        streak_days = streak_service.get_user_streak(db, user_id).get("current_streak", 0)
 
         return {
             "total_reviews": total_reviews,

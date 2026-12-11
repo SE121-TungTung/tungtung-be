@@ -11,7 +11,7 @@ class WordListAddRequest(BaseModel):
     """POST /pronunciation/word-list — cần `target_text` hoặc `flashcard_id`."""
     target_text: Optional[str] = Field(None, min_length=1, max_length=500)
     target_type: Optional[str] = Field(None, pattern="^(word|phrase|sentence)$")
-    ipa: Optional[str] = Field(None, max_length=200)
+    ipa: Optional[str] = Field(None, max_length=500)
     flashcard_id: Optional[UUID] = Field(None, description="Thẻ flashcard nguồn")
 
 

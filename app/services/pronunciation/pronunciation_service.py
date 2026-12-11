@@ -1,9 +1,10 @@
+import asyncio
 import io
 import math
 import logging
 from typing import Optional, Dict, Any, List
 from uuid import UUID, uuid4
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 import httpx
 from sqlalchemy.orm import Session
 import cloudinary.uploader
@@ -23,6 +24,7 @@ logger = logging.getLogger(__name__)
 pronunciation_rate_limiter = RateLimiter(
     resource="pronunciation_practice",
     role_limits={
+        UserRole.GUEST: 10,
         UserRole.GUEST_STUDENT: 10,
         UserRole.STUDENT: 50,
         UserRole.TEACHER: 100,
@@ -104,15 +106,16 @@ class PronunciationService:
                 await self.rate_limiter.rollback(student.id)
             raise
 
-        # 3. Upload audio to Cloudinary (optional fallback if fails)
+        # 3. Upload audio to Cloudinary without blocking event loop
         audio_url = None
         try:
             if settings.CLOUDINARY_CLOUD_NAME and settings.CLOUDINARY_API_KEY:
-                upload_res = cloudinary.uploader.upload(
+                upload_res = await asyncio.to_thread(
+                    cloudinary.uploader.upload,
                     audio_bytes,
                     resource_type="auto",
                     folder="pronunciation_audio",
-                    public_id=f"pronunciation_{student.id}_{int(datetime.utcnow().timestamp())}",
+                    public_id=f"pronunciation_{student.id}_{int(datetime.now(timezone.utc).timestamp())}",
                 )
                 audio_url = upload_res.get("secure_url")
         except Exception as e:
@@ -157,6 +160,20 @@ class PronunciationService:
                 )
             except Exception as e:
                 logger.warning(f"Phoneme mastery update failed (non-critical): {e}")
+
+        # 7. Record system-wide learning streak
+        try:
+            from app.models.streak import StreakActivityType
+            from app.services.streak import streak_service
+            streak_service.record_activity(
+                db=db,
+                user_id=student.id,
+                activity_type=StreakActivityType.PRONUNCIATION,
+                ref_id=str(practice.id),
+                xp=10,
+            )
+        except Exception as e:
+            logger.warning(f"System streak record failed (pronunciation): {e}")
 
         return practice
 
@@ -227,8 +244,9 @@ class PronunciationService:
         return self.repository.get_student_stats(db, student_id)
 
     def get_student_streak(self, db: Session, student_id: UUID) -> Dict[str, Any]:
-        """Lấy thông tin chuỗi ngày luyện tập của học viên."""
-        return self.repository.get_student_streak(db, student_id)
+        """Lấy thông tin chuỗi ngày học tập toàn hệ thống (tương thích ngược)."""
+        from app.services.streak import streak_service
+        return streak_service.get_legacy_pronunciation_streak_payload(db, student_id)
 
     # ── Phoneme Mastery endpoints ──────────────────────────────
 
@@ -400,6 +418,19 @@ class PronunciationService:
             self.mastery_repository.get_or_create(db, student_id, ph)
         db.commit()
 
+        try:
+            from app.models.streak import StreakActivityType
+            from app.services.streak import streak_service
+            streak_service.record_activity(
+                db=db,
+                user_id=student_id,
+                activity_type=StreakActivityType.PRONUNCIATION,
+                ref_id=f"assess_{assessment.id}",
+                xp=15,
+            )
+        except Exception as e:
+            logger.warning(f"System streak record failed (assessment): {e}")
+
         return {
             "id": assessment.id,
             "cefr_level": cefr,
@@ -430,23 +461,58 @@ class PronunciationService:
 
     # ── Daily Missions ──────────────────────────────────────────
 
-    # Example word bank per phoneme for mission generation
+    # Example word bank per phoneme for mission generation (all 44+ IPA phonemes)
     PHONEME_WORD_BANK: Dict[str, List[str]] = {
+        # Consonants
+        "p": ["pen", "paper", "apple", "happy", "stop"],
+        "b": ["book", "baby", "rubber", "job", "habit"],
+        "t": ["time", "table", "water", "better", "cat"],
+        "d": ["day", "door", "ladder", "middle", "good"],
+        "k": ["key", "cat", "school", "market", "back"],
+        "g": ["go", "give", "green", "garden", "big"],
+        "ɡ": ["go", "give", "green", "garden", "big"],
+        "ʔ": ["button", "mountain", "certain", "written", "cotton"],
+        "f": ["fish", "coffee", "office", "enough", "leaf"],
+        "v": ["very", "voice", "river", "seven", "love"],
         "θ": ["think", "thought", "through", "therapy", "thunder"],
         "ð": ["the", "this", "that", "breathe", "mother"],
+        "s": ["sun", "city", "listen", "system", "bus"],
+        "z": ["zoo", "zero", "music", "easy", "always"],
         "ʃ": ["she", "ship", "nation", "official", "pressure"],
         "ʒ": ["vision", "measure", "pleasure", "decision", "genre"],
+        "h": ["hat", "house", "hello", "behind", "happy"],
         "tʃ": ["church", "chapter", "achieve", "champion", "nature"],
         "dʒ": ["judge", "giant", "gesture", "gentle", "journey"],
+        "m": ["man", "mother", "summer", "family", "time"],
+        "n": ["name", "number", "dinner", "sunny", "rain"],
         "ŋ": ["sing", "ring", "thinking", "among", "tongue"],
-        "æ": ["cat", "bat", "apple", "travel", "champion"],
-        "ʌ": ["cup", "but", "love", "mother", "struggle"],
-        "ə": ["about", "above", "banana", "chocolate", "comfortable"],
-        "ɜː": ["bird", "word", "nurse", "earth", "learn"],
-        "ɪ": ["sit", "bit", "fish", "listen", "system"],
+        "l": ["light", "love", "yellow", "believe", "feel"],
+        "r": ["red", "right", "around", "career", "story"],
+        "ɹ": ["red", "right", "around", "career", "story"],
+        "j": ["yes", "yellow", "young", "year", "beyond"],
+        "w": ["water", "window", "away", "quick", "always"],
+        # Vowels
         "iː": ["see", "eat", "team", "receive", "achieve"],
+        "ɪ": ["sit", "bit", "fish", "listen", "system"],
+        "eɪ": ["day", "make", "rain", "great", "table"],
+        "ɛ": ["bed", "red", "head", "friend", "measure"],
+        "e": ["bed", "red", "head", "friend", "measure"],
+        "æ": ["cat", "bat", "apple", "travel", "champion"],
+        "ɑː": ["car", "father", "start", "heart", "park"],
+        "ɒ": ["hot", "dog", "stop", "watch", "coffee"],
+        "ɔː": ["door", "saw", "law", "caught", "thought"],
+        "ɔɪ": ["boy", "toy", "voice", "choice", "enjoy"],
+        "oʊ": ["go", "home", "show", "boat", "know"],
         "ʊ": ["put", "book", "good", "should", "woman"],
         "uː": ["too", "blue", "food", "school", "through"],
+        "aɪ": ["my", "time", "light", "sky", "island"],
+        "aʊ": ["now", "out", "house", "brown", "cloud"],
+        "ə": ["about", "above", "banana", "chocolate", "comfortable"],
+        "ɜː": ["bird", "word", "nurse", "earth", "learn"],
+        "ʌ": ["cup", "but", "love", "mother", "struggle"],
+        "ɪə": ["ear", "here", "near", "clear", "career"],
+        "eə": ["air", "care", "there", "share", "parent"],
+        "ʊə": ["tour", "pure", "sure", "cure", "secure"],
     }
 
     SENTENCE_DRILLS = [
@@ -456,6 +522,21 @@ class PronunciationService:
         "Technology has significantly transformed modern education.",
         "Environmental sustainability requires collective global action.",
     ]
+
+    def _sample_word_for_phoneme(self, phoneme: str) -> str:
+        """Lấy 1 từ tiếng Anh mẫu chứa phoneme, không bao giờ trả ký tự IPA trần."""
+        import random
+        alias_map = {
+            "ɡ": "g", "r": "ɹ", "e": "ɛ",
+            "t͡ʃ": "tʃ", "d͡ʒ": "dʒ",
+        }
+        words = (
+            self.PHONEME_WORD_BANK.get(phoneme)
+            or self.PHONEME_WORD_BANK.get(alias_map.get(phoneme, ""))
+        )
+        if words:
+            return random.choice(words)
+        return "comfortable"
 
     def get_daily_missions(
         self, db: Session, student_id: UUID
@@ -475,8 +556,7 @@ class PronunciationService:
         # 1. SR Review missions (max 3)
         due_phonemes = self.mastery_repository.get_due_for_review(db, student_id, limit=3)
         for i, m in enumerate(due_phonemes):
-            words = self.PHONEME_WORD_BANK.get(m.phoneme, [m.phoneme])
-            word = random.choice(words) if words else m.phoneme
+            word = self._sample_word_for_phoneme(m.phoneme)
             missions.append({
                 "mission_id": f"sr_{today}_{m.phoneme}",
                 "type": "review",
@@ -497,8 +577,7 @@ class PronunciationService:
             for ph in weak_list[:2]:
                 if any(m["phoneme"] == ph for m in missions):
                     continue  # skip if already in SR
-                words = self.PHONEME_WORD_BANK.get(ph, [ph])
-                word = random.choice(words) if words else ph
+                word = self._sample_word_for_phoneme(ph)
                 missions.append({
                     "mission_id": f"weak_{today}_{ph}",
                     "type": "weak_practice",
@@ -518,13 +597,12 @@ class PronunciationService:
         new_phonemes = list(all_phonemes - practiced_phonemes)
         if new_phonemes:
             ph = random.choice(new_phonemes)
-            words = self.PHONEME_WORD_BANK.get(ph, [ph])
             missions.append({
                 "mission_id": f"new_{today}_{ph}",
                 "type": "new_phoneme",
                 "label": f"Khám phá âm mới: /{ph}/",
                 "description": f"Thử luyện âm /{ph}/ lần đầu tiên!",
-                "target_text": random.choice(words) if words else ph,
+                "target_text": self._sample_word_for_phoneme(ph),
                 "target_type": "word",
                 "phoneme": ph,
                 "priority": 3,
@@ -548,8 +626,9 @@ class PronunciationService:
         # Sort by priority descending
         missions.sort(key=lambda x: -x["priority"])
 
-        # Check today's streak
-        streak = self.repository.get_student_streak(db, student_id)
+        # Check today's system-wide streak
+        from app.services.streak import streak_service
+        streak = streak_service.get_user_streak(db, student_id)
         streak_bonus = streak.get("current_streak", 0) >= 3
 
         return {
