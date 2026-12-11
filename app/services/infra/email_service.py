@@ -30,11 +30,20 @@ class EmailService:
             logger.error(f"Error rendering template {template_name}: {e}")
             raise e
 
+    @staticmethod
+    def _resolve_recipient(to_email: str) -> str:
+        """Redirect emails to MAIL_SANDBOX_OVERRIDE when sandbox override is configured."""
+        override = (settings.MAIL_SANDBOX_OVERRIDE or "").strip()
+        if override:
+            return override
+        return to_email.strip()
+
     async def _send_via_api(self, to_email: str, subject: str, html_content: str) -> bool:
         """Hàm gửi core sử dụng httpx gọi Resend API"""
+        resolved_recipient = self._resolve_recipient(to_email)
         payload = {
             "from": f"{settings.MAIL_FROM_NAME} <{settings.MAIL_FROM}>",
-            "to": [to_email],
+            "to": [resolved_recipient],
             "subject": subject,
             "html": html_content
         }
@@ -48,7 +57,7 @@ class EmailService:
                 )
                 
                 if response.status_code in [200, 201]:
-                    logger.info(f"Email sent successfully to {to_email}. ID: {response.json().get('id')}")
+                    logger.info(f"Email sent successfully to {resolved_recipient}. ID: {response.json().get('id')}")
                     return True
                 else:
                     logger.error(f"Resend API Error {response.status_code}: {response.text}")
@@ -56,6 +65,24 @@ class EmailService:
             except Exception as e:
                 logger.error(f"Failed to call Resend API: {e}")
                 return False
+
+    async def send_registration_otp_email(
+        self,
+        email: str,
+        full_name: str,
+        otp_code: str,
+        expires_minutes: int = 10,
+    ) -> bool:
+        """Send 6-digit registration verification OTP email."""
+        template_body = {
+            "full_name": full_name,
+            "otp_code": otp_code,
+            "expires_minutes": expires_minutes,
+            "app_name": settings.PROJECT_NAME,
+        }
+        html_content = self._render_template("otp_register.html", template_body)
+        subject = f"{settings.PROJECT_NAME} - Mã xác thực đăng ký tài khoản"
+        return await self._send_via_api(email, subject, html_content)
 
     async def send_password_reset_email(self, email: str, username: str, reset_token: str):
         template_body = {

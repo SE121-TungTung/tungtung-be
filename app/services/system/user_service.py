@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from typing import Optional, List
 from uuid import UUID
 import uuid
@@ -9,16 +9,21 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, or_
 
 from app.services.base import BaseService
+from app.core.config import settings
+from app.core.email_validators import normalize_and_validate_email
 from app.core.exceptions import APIException
+from app.core.otp_store import OTP_TTL_SECONDS, registration_otp_store
 from app.core.security import (
     verify_password,
     get_password_hash,
     create_password_reset_token,
     verify_password_reset_token,
 )
+from app.core.supabase_auth import verify_supabase_access_token
 from app.dependencies import generate_strong_password, CommonQueryParams
 
 from app.models.user import User, UserRole, UserStatus
+from app.models.lead import Lead, LeadStatus
 from app.models.audit_log import AuditAction
 from app.models.notification import NotificationPriority, NotificationType
 from app.models.academic import (
@@ -38,6 +43,7 @@ from app.schemas.system.user import (
     BulkImportRequest,
     UserResponse
 )
+from app.schemas.system.token import RegisterRequest
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
 from app.schemas.system.notification import NotificationCreate
 
@@ -91,7 +97,7 @@ class UserService(BaseService):
             if background_tasks:
                 background_tasks.add_task(
                     email_service.send_account_creation_email,
-                    "khoiluub143@gmail.com",
+                    new_user.email,
                     full_name,
                     password,
                     new_user.role.value
@@ -164,7 +170,7 @@ class UserService(BaseService):
                 
                 # 4. GỬI EMAIL
                 full_name = f"{new_user.first_name} {new_user.last_name}"
-                await email_service.send_account_creation_email("khoiluub143@gmail.com", full_name, raw_password, new_user.role)
+                await email_service.send_account_creation_email(new_user.email, full_name, raw_password, new_user.role)
                 audit_service.log(
                     db=db,
                     user_id=created_by,
@@ -227,76 +233,157 @@ class UserService(BaseService):
         db.refresh(new_user)
         return new_user
 
-    async def handle_dual_hook(
-        self,
-        db: Session,
-        full_name: str,
-        email: str,
-        phone: Optional[str],
-        guest_session_id: str,
-        password: Optional[str] = None,
-    ):
-        from app.models.lead import Lead, LeadStatus
+    @staticmethod
+    def _split_full_name(full_name: str) -> tuple[str, str]:
+        """Split full name into (first_name, last_name) compatible with User schema."""
+        cleaned = " ".join(full_name.strip().split())
+        parts = cleaned.split(" ", 1)
+        if len(parts) > 1:
+            return parts[1], parts[0]
+        return cleaned, ""
 
-        normalized_email = email.strip().lower()
-        normalized_phone = phone.strip() if phone and phone.strip() else None
-
-        # 1. Prevent Account Takeover: NEVER issue tokens for an already-registered email without password auth
-        existing_user = self.repository.get_by_email(db, normalized_email)
-        if existing_user:
+    async def request_registration_otp(self, db: Session, email: str, full_name: str) -> dict:
+        """Issue and email a 6-digit registration OTP unless EMAIL_VERIFICATION_MODE is bypass."""
+        normalized_email = normalize_and_validate_email(email)
+        if self.repository.get_by_email(db, normalized_email):
             raise APIException(
                 status_code=status.HTTP_409_CONFLICT,
                 code="EMAIL_ALREADY_REGISTERED",
-                message="Email này đã được đăng ký. Vui lòng đăng nhập để lưu và xem chi tiết kết quả bài thi.",
+                message="Email này đã được đăng ký. Vui lòng đăng nhập.",
             )
 
-        # Split full_name into first_name and last_name for User model
-        parts = full_name.strip().split(' ', 1)
-        if len(parts) > 1:
-            first_name = parts[1]
-            last_name = parts[0]
-        else:
-            first_name = full_name.strip()
-            last_name = ""
+        mode = (settings.EMAIL_VERIFICATION_MODE or "sandbox").strip().lower()
+        if mode == "bypass":
+            return {
+                "sent": False,
+                "sandbox_mode": False,
+                "mode": "bypass",
+                "expires_in_seconds": 0,
+            }
 
-        chosen_password = password if password else generate_strong_password(12)
+        otp_code = await registration_otp_store.issue_otp(normalized_email)
+        await email_service.send_registration_otp_email(
+            email=normalized_email,
+            full_name=full_name.strip(),
+            otp_code=otp_code,
+            expires_minutes=OTP_TTL_SECONDS // 60,
+        )
+        return {
+            "sent": True,
+            "sandbox_mode": mode == "sandbox",
+            "mode": mode,
+            "expires_in_seconds": OTP_TTL_SECONDS,
+        }
+
+    async def register_guest_student(self, db: Session, payload: RegisterRequest) -> User:
+        """Self-register a new GUEST_STUDENT account, verify OTP if enabled, and claim guest attempts."""
+        normalized_email = normalize_and_validate_email(payload.email)
+        if self.repository.get_by_email(db, normalized_email):
+            raise APIException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="EMAIL_ALREADY_REGISTERED",
+                message="Email này đã được đăng ký. Vui lòng đăng nhập.",
+            )
+
+        mode = (settings.EMAIL_VERIFICATION_MODE or "sandbox").strip().lower()
+        if mode != "bypass":
+            if not payload.otp_code:
+                raise APIException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    code="OTP_REQUIRED",
+                    message="Vui lòng nhập mã OTP xác thực email.",
+                )
+            await registration_otp_store.verify_and_consume(normalized_email, payload.otp_code)
+
+        first_name, last_name = self._split_full_name(payload.full_name)
         user_data = {
             "email": normalized_email,
             "first_name": first_name,
             "last_name": last_name,
-            "phone": normalized_phone,
-            "password_hash": get_password_hash(chosen_password),
-            "role": UserRole.GUEST_STUDENT,  # Assign guest_student role
+            "phone": payload.phone,
+            "password_hash": get_password_hash(payload.password),
+            "role": UserRole.GUEST_STUDENT,
             "status": UserStatus.ACTIVE,
+            "auth_provider": "local",
             "is_first_login": False,
-            "must_change_password": password is None,
+            "must_change_password": False,
         }
         user = self.repository.create_user(db, user_data, default_class_id=None)
 
-        # 2. Create Lead only if not already recorded for this email + guest_session_id
-        existing_lead = (
-            db.query(Lead)
-            .filter(
-                Lead.email == normalized_email,
-                Lead.guest_session_id == guest_session_id,
-                Lead.deleted_at.is_(None),
-            )
-            .first()
-        )
-        if not existing_lead:
-            lead = Lead(
-                full_name=full_name.strip(),
+        db.add(
+            Lead(
+                full_name=payload.full_name.strip(),
                 email=normalized_email,
-                phone=normalized_phone,
-                guest_session_id=guest_session_id,
-                source="dual_hook_exam",
+                phone=payload.phone,
+                user_id=user.id,
+                guest_session_id=payload.guest_session_id,
+                source="self_register",
                 status=LeadStatus.NEW,
             )
-            db.add(lead)
+        )
+        self.claim_guest_attempts(db, user.id, payload.guest_session_id, commit=False)
+        db.commit()
+        db.refresh(user)
+        return user
 
-        # 3. Link orphan guest TestAttempts to the new user
+    async def authenticate_supabase_oauth(
+        self,
+        db: Session,
+        supabase_access_token: str,
+        guest_session_id: Optional[str] = None,
+    ) -> User:
+        """Verify Supabase Google OAuth token, resolve or provision User + Lead, and claim guest attempts."""
+        claims = await verify_supabase_access_token(supabase_access_token)
+
+        user = self.repository.get_by_supabase_uid(db, claims.sub)
+        if not user:
+            user = self.repository.get_by_email(db, claims.email)
+
+        if user:
+            is_active = (
+                user.status == UserStatus.ACTIVE
+                or getattr(user.status, "value", None) == UserStatus.ACTIVE.value
+            )
+            if not is_active:
+                raise APIException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    code="ACCOUNT_INACTIVE",
+                    message="Account is not active",
+                )
+            if not user.supabase_uid:
+                user.supabase_uid = claims.sub
+            user.last_login = datetime.now(timezone.utc)
+            user.failed_login_attempts = 0
+        else:
+            display_name = claims.full_name or claims.email.split("@", 1)[0]
+            first_name, last_name = self._split_full_name(display_name)
+            user_data = {
+                "email": claims.email,
+                "password_hash": None,
+                "supabase_uid": claims.sub,
+                "auth_provider": "google",
+                "avatar_url": claims.avatar_url,
+                "first_name": first_name,
+                "last_name": last_name,
+                "role": UserRole.GUEST_STUDENT,
+                "status": UserStatus.ACTIVE,
+                "is_first_login": False,
+                "must_change_password": False,
+                "last_login": datetime.now(timezone.utc),
+            }
+            user = self.repository.create_user(db, user_data, default_class_id=None)
+            db.add(
+                Lead(
+                    full_name=display_name,
+                    email=claims.email,
+                    user_id=user.id,
+                    guest_session_id=guest_session_id,
+                    source="oauth_supabase",
+                    status=LeadStatus.NEW,
+                )
+            )
+
         self.claim_guest_attempts(db, user.id, guest_session_id, commit=False)
-
         db.commit()
         db.refresh(user)
         return user
@@ -354,6 +441,21 @@ class UserService(BaseService):
         return len(guest_attempts)
 
     async def authenticate_user(self, db: Session, email: str, password: str) -> Optional[User]:
+        existing = self.repository.get_by_email(db, email)
+        if (
+            existing
+            and existing.password_hash is None
+            and (
+                existing.status == UserStatus.ACTIVE
+                or getattr(existing.status, "value", None) == UserStatus.ACTIVE.value
+            )
+        ):
+            raise APIException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="OAUTH_ONLY_ACCOUNT",
+                message="Tài khoản này đăng nhập bằng Google. Vui lòng tiếp tục với Google hoặc dùng Quên mật khẩu để thiết lập mật khẩu.",
+            )
+
         user = self.repository.authenticate(db, email, password)
         if not user:
             return None
@@ -511,7 +613,7 @@ class UserService(BaseService):
         
         # Send email
         await email_service.send_password_reset_email(
-            email="khoiluub143@gmail.com",
+            email=user.email,
             username=f"{user.first_name} {user.last_name}",
             reset_token=reset_token
         )

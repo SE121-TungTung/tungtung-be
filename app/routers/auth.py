@@ -22,7 +22,8 @@ from app.schemas.system.token import (
     Token, LoginRequest, LoginResponse, 
     PasswordResetRequest, PasswordResetConfirm, 
     PasswordResetResponse, RefreshTokenRequest,
-    DualHookRequest
+    RegisterOtpRequest, RegisterOtpResponse,
+    RegisterRequest, SupabaseOAuthRequest,
 )
 from app.services.system.user_service import user_service
 from app.models.user import UserStatus
@@ -30,6 +31,21 @@ from app.repositories.user import user_repository
 
 # Step 1: Khai báo Router với ResponseWrapperRoute
 router = APIRouter(tags=["Auth"], prefix="/auth", route_class=ResponseWrapperRoute)
+
+
+def _issue_login_tokens(user) -> dict:
+    """Create access/refresh JWT pair for an authenticated user."""
+    access_token = create_access_token(
+        subject=user.email,
+        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
+    refresh_token = create_refresh_token(subject=user.email)
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "is_first_login": bool(user.is_first_login),
+    }
 
 @router.post("/login", response_model=ApiResponse[LoginResponse])
 async def login(
@@ -241,35 +257,39 @@ async def guest_login(db: Session = Depends(get_db)):
         "is_first_login": False,
     })
 
-@router.post("/dual-hook", response_model=ApiResponse[LoginResponse])
-async def dual_hook(
-    data: DualHookRequest,
-    db: Session = Depends(get_db)
+@router.post("/register/request-otp", response_model=ApiResponse[RegisterOtpResponse])
+async def request_registration_otp(
+    payload: RegisterOtpRequest,
+    db: Session = Depends(get_db),
 ):
-    """
-    Dual Hook: Nhận thông tin Lead -> Tạo User -> Liên kết bài thi -> Trả về JWT.
-    """
-    user = await user_service.handle_dual_hook(
+    """Send a 6-digit registration verification OTP to the provided email."""
+    result = await user_service.request_registration_otp(
         db=db,
-        full_name=data.full_name,
-        email=data.email,
-        phone=data.phone,
-        guest_session_id=data.guest_session_id,
-        password=data.password,
+        email=payload.email,
+        full_name=payload.full_name,
     )
+    return ApiResponse(data=RegisterOtpResponse(**result))
 
-    access_token = create_access_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+
+@router.post("/register", response_model=ApiResponse[LoginResponse])
+async def register(
+    payload: RegisterRequest,
+    db: Session = Depends(get_db),
+):
+    """Self-register a new GUEST_STUDENT account and return JWT tokens."""
+    user = await user_service.register_guest_student(db=db, payload=payload)
+    return ApiResponse(data=_issue_login_tokens(user))
+
+
+@router.post("/oauth/supabase", response_model=ApiResponse[LoginResponse])
+async def oauth_supabase(
+    payload: SupabaseOAuthRequest,
+    db: Session = Depends(get_db),
+):
+    """Exchange a Supabase Google OAuth access token for TungTung JWT tokens."""
+    user = await user_service.authenticate_supabase_oauth(
+        db=db,
+        supabase_access_token=payload.supabase_access_token,
+        guest_session_id=payload.guest_session_id,
     )
-    refresh_token = create_refresh_token(subject=user.email)
-
-    # Chuyển attempt_id sang frontend qua response metadata nếu cần,
-    # nhưng frontend đã biết session_id nên có thể gọi get attempt list sau khi login.
-
-    return ApiResponse(data={
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "bearer",
-        "is_first_login": user.is_first_login,
-    })
+    return ApiResponse(data=_issue_login_tokens(user))

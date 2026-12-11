@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String
+from sqlalchemy import Column, Integer, String, Text
 
 from app.models.base import Base
 
@@ -17,5 +17,5 @@ class SystemSetting(Base):
 
     id            = Column(Integer, primary_key=True, autoincrement=True)
     setting_key   = Column(String(50), unique=True, nullable=False)
-    setting_value = Column(String(255), nullable=False)
+    setting_value = Column(Text, nullable=False)
     description   = Column(String(255), nullable=True)

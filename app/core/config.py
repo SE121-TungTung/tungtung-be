@@ -58,6 +58,12 @@ class Settings(BaseSettings):
     CHATBOT_API_KEY: str
     
     RECOMMENDATION_SERVICE_URL: Optional[str] = None
+
+    # Supabase OAuth & Email Verification
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_JWT_SECRET: Optional[str] = None
+    EMAIL_VERIFICATION_MODE: str = "sandbox"  # sandbox | enforce | bypass
+    MAIL_SANDBOX_OVERRIDE: Optional[str] = None
     
     class Config:
         env_file = ".env"
