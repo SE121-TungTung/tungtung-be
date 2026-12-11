@@ -76,6 +76,17 @@ class FlashcardDeckRepository(BaseRepository[FlashcardDeck]):
         deck.card_count = max(0, (deck.card_count or 0) + delta)
         db.commit()
 
+    def count_by_user(self, db: Session, user_id: UUID) -> int:
+        return (
+            db.query(func.count(FlashcardDeck.id))
+            .filter(
+                FlashcardDeck.created_by == user_id,
+                FlashcardDeck.deleted_at.is_(None),
+            )
+            .scalar()
+            or 0
+        )
+
 
 # ---------------------------------------------------------------------------
 # FlashcardRepository

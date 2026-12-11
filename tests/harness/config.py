@@ -158,8 +158,10 @@ EXPLICIT_PUBLIC_ROUTES = {
     ("GET", "/api/v1/public/classes/open"),
     ("GET", "/api/v1/public/courses"),
     ("POST", "/api/v1/public/leads"),
+    ("GET", "/api/v1/public/quota"),
     ("GET", "/api/v1/tests/public"),
     ("POST", "/api/v1/tests/{test_id}/guest-start"),
+    ("GET", "/api/v1/tests/attempts/guest/history"),
     ("GET", "/api/v1/tests/attempts/guest/{attempt_id}"),
     ("POST", "/api/v1/tests/attempts/guest/{attempt_id}/submit"),
 }

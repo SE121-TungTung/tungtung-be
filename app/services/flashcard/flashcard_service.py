@@ -14,6 +14,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from app.core.exceptions import APIException
+from app.core.rate_limit import FLASHCARD_MAX_DECKS_BY_ROLE
+from app.models.user import UserRole
 from app.models.flashcard import (
     FlashcardDeck, Flashcard, FlashcardReview,
     ReviewState, Rating
@@ -71,8 +73,27 @@ class FlashcardDeckService:
     # ---- CREATE ----
 
     async def create_deck(
-        self, db: Session, user_id: UUID, payload: FlashcardDeckCreate
+        self,
+        db: Session,
+        user_id: UUID,
+        payload: FlashcardDeckCreate,
+        user_role: Optional[UserRole | str] = None,
     ) -> FlashcardDeck:
+        role_key = user_role
+        if isinstance(role_key, str):
+            try:
+                role_key = UserRole(role_key)
+            except ValueError:
+                role_key = None
+        max_decks = FLASHCARD_MAX_DECKS_BY_ROLE.get(role_key, 50)
+        existing_count = flashcard_deck_repo.count_by_user(db, user_id)
+        if isinstance(existing_count, int) and existing_count >= max_decks:
+            raise APIException(
+                status_code=403,
+                code="FLASHCARD_DECK_LIMIT_REACHED",
+                message=f"Bạn đã đạt giới hạn tối đa {max_decks} bộ thẻ cho tài khoản hiện tại.",
+            )
+
         data = payload.model_dump(exclude_none=False)
         # Convert enum to string value for DB
         if data.get("topic_tag") is not None:

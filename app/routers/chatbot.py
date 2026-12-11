@@ -13,9 +13,8 @@ from app.core.database import get_db, SessionLocal
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse, PaginationResponse
 from app.core.exceptions import APIException
-from app.core.rate_limit import guest_chatbot_user_limiter, public_chatbot_ip_limiter
+from app.core.rate_limit import chatbot_user_limiter, public_chatbot_ip_limiter
 from app.dependencies import get_current_user, get_current_user_optional, get_current_admin_user, CommonQueryParams
-from app.models.user import UserRole
 
 from app.services.ai.chatbot_service import chatbot_service, normalize_audience
 from app.services.system.audit_log_service import audit_service
@@ -173,21 +172,22 @@ async def _process_upload_to_ai(
 
 # --- ENDPOINTS ---
 
-async def _enforce_chatbot_quota_if_guest(http_request: Request, current_user) -> tuple[object | None, object | None]:
+async def _enforce_chatbot_quota(http_request: Request, current_user) -> tuple[object, object]:
+    """Enforce daily chatbot quota for both unauthenticated IPs and all authenticated roles."""
     if current_user is None:
         forwarded = http_request.headers.get("X-Forwarded-For")
         ip = forwarded.split(",")[0].strip() if forwarded else (http_request.client.host if http_request.client else "unknown")
         await public_chatbot_ip_limiter.check_and_consume(identifier=ip, role=None)
         return public_chatbot_ip_limiter, ip
 
-    if current_user.role in (UserRole.GUEST, UserRole.GUEST_STUDENT):
-        await guest_chatbot_user_limiter.check_and_consume(
-            identifier=current_user.id,
-            role=current_user.role,
-        )
-        return guest_chatbot_user_limiter, current_user.id
+    await chatbot_user_limiter.check_and_consume(
+        identifier=current_user.id,
+        role=current_user.role,
+    )
+    return chatbot_user_limiter, current_user.id
 
-    return None, None
+
+_enforce_chatbot_quota_if_guest = _enforce_chatbot_quota
 
 
 @router.post("/ask", response_model=ApiResponse[dict])

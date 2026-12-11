@@ -158,6 +158,19 @@ class RateLimiter:
             if count > 0:
                 _memory_store[key] = (count - 1, exp)
 
+    def _read_memory_usage(self, key: str) -> tuple[int, Optional[int]]:
+        """Clean expired in-memory keys and return (count, reset_in_seconds)."""
+        now = time.time()
+        expired_keys = [k for k, (_, exp) in _memory_store.items() if exp <= now]
+        for k in expired_keys:
+            _memory_store.pop(k, None)
+
+        if key in _memory_store:
+            count, expire_at = _memory_store[key]
+            if count > 0 and expire_at > now:
+                return count, max(1, int(expire_at - now))
+        return 0, None
+
     async def get_usage(
         self, identifier: Union[str, UUID], role: Optional[Union[UserRole, str]] = None
     ) -> dict:
@@ -166,22 +179,30 @@ class RateLimiter:
         key = self.get_cache_key(identifier)
         client = redis_manager.redis_client
         count = 0
+        reset_in_seconds: Optional[int] = None
+
         if client:
             try:
                 current_count = await client.get(key)
-                if current_count:
-                    count = int(current_count)
+                count = int(current_count) if current_count else 0
+                if count > 0:
+                    ttl = await client.ttl(key)
+                    reset_in_seconds = ttl if ttl and ttl > 0 else self.period_seconds
+                return {
+                    "used": count,
+                    "limit": limit,
+                    "remaining": max(0, limit - count),
+                    "reset_in_seconds": reset_in_seconds,
+                }
             except Exception as e:
                 logger.warning(f"Redis rate-limit inspect error: {e}")
-                if key in _memory_store:
-                    count, _ = _memory_store[key]
-        elif key in _memory_store:
-            count, _ = _memory_store[key]
 
+        count, reset_in_seconds = self._read_memory_usage(key)
         return {
             "used": count,
             "limit": limit,
             "remaining": max(0, limit - count),
+            "reset_in_seconds": reset_in_seconds,
         }
 
     async def __call__(
@@ -206,6 +227,13 @@ class RateLimiter:
         return quota_info
 
 
+api_burst_ip_limiter = RateLimiter(
+    resource="api_burst",
+    default_limit=60,
+    period_seconds=60,
+    by_ip=True,
+)
+
 public_chatbot_ip_limiter = RateLimiter(
     resource="chatbot_ask",
     default_limit=5,
@@ -213,16 +241,25 @@ public_chatbot_ip_limiter = RateLimiter(
     by_ip=True,
 )
 
-guest_chatbot_user_limiter = RateLimiter(
+chatbot_user_limiter = RateLimiter(
     resource="chatbot_ask",
     role_limits={
         UserRole.GUEST: 10,
         UserRole.GUEST_STUDENT: 10,
+        UserRole.STUDENT: 50,
+        UserRole.TEACHER: 100,
+        UserRole.TA: 100,
+        UserRole.OFFICE_ADMIN: 300,
+        UserRole.CENTER_ADMIN: 300,
+        UserRole.SYSTEM_ADMIN: 300,
     },
-    default_limit=10,
+    default_limit=50,
     period_seconds=86400,
     by_ip=False,
 )
+
+# Backwards-compatible alias for existing imports and tests
+guest_chatbot_user_limiter = chatbot_user_limiter
 
 guest_ai_grader_ip_limiter = RateLimiter(
     resource="ai_grader_guest",
@@ -230,3 +267,104 @@ guest_ai_grader_ip_limiter = RateLimiter(
     period_seconds=86400,
     by_ip=True,
 )
+
+ai_grader_user_limiter = RateLimiter(
+    resource="ai_grader",
+    role_limits={
+        UserRole.GUEST: 10,
+        UserRole.GUEST_STUDENT: 10,
+        UserRole.STUDENT: 20,
+        UserRole.TEACHER: 50,
+        UserRole.TA: 50,
+        UserRole.OFFICE_ADMIN: 100,
+        UserRole.CENTER_ADMIN: 100,
+        UserRole.SYSTEM_ADMIN: 100,
+    },
+    default_limit=20,
+    period_seconds=86400,
+    by_ip=False,
+)
+
+flashcard_ai_generate_limiter = RateLimiter(
+    resource="flashcard_ai_generate",
+    role_limits={
+        UserRole.GUEST: 3,
+        UserRole.GUEST_STUDENT: 3,
+        UserRole.STUDENT: 20,
+        UserRole.TEACHER: 50,
+        UserRole.TA: 50,
+        UserRole.OFFICE_ADMIN: 100,
+        UserRole.CENTER_ADMIN: 100,
+        UserRole.SYSTEM_ADMIN: 100,
+    },
+    default_limit=20,
+    period_seconds=86400,
+    by_ip=False,
+)
+
+flashcard_ai_quiz_limiter = RateLimiter(
+    resource="flashcard_ai_quiz",
+    role_limits={
+        UserRole.GUEST: 3,
+        UserRole.GUEST_STUDENT: 3,
+        UserRole.STUDENT: 20,
+        UserRole.TEACHER: 50,
+        UserRole.TA: 50,
+        UserRole.OFFICE_ADMIN: 100,
+        UserRole.CENTER_ADMIN: 100,
+        UserRole.SYSTEM_ADMIN: 100,
+    },
+    default_limit=20,
+    period_seconds=86400,
+    by_ip=False,
+)
+
+flashcard_ai_insight_limiter = RateLimiter(
+    resource="flashcard_ai_insight",
+    role_limits={
+        UserRole.GUEST: 5,
+        UserRole.GUEST_STUDENT: 5,
+        UserRole.STUDENT: 30,
+        UserRole.TEACHER: 50,
+        UserRole.TA: 50,
+        UserRole.OFFICE_ADMIN: 100,
+        UserRole.CENTER_ADMIN: 100,
+        UserRole.SYSTEM_ADMIN: 100,
+    },
+    default_limit=30,
+    period_seconds=86400,
+    by_ip=False,
+)
+
+flashcard_review_guest_limiter = RateLimiter(
+    resource="flashcard_review",
+    role_limits={
+        UserRole.GUEST: 30,
+        UserRole.GUEST_STUDENT: 30,
+    },
+    default_limit=30,
+    period_seconds=86400,
+    by_ip=False,
+)
+
+FLASHCARD_MAX_DECKS_BY_ROLE: Dict[UserRole, int] = {
+    UserRole.GUEST: 2,
+    UserRole.GUEST_STUDENT: 2,
+    UserRole.STUDENT: 50,
+    UserRole.TEACHER: 100,
+    UserRole.TA: 100,
+    UserRole.OFFICE_ADMIN: 200,
+    UserRole.CENTER_ADMIN: 200,
+    UserRole.SYSTEM_ADMIN: 200,
+}
+
+ADAPTIVE_QUIZ_DAILY_LIMIT_BY_ROLE: Dict[UserRole, int] = {
+    UserRole.GUEST: 3,
+    UserRole.GUEST_STUDENT: 3,
+    UserRole.STUDENT: 10,
+    UserRole.TEACHER: 20,
+    UserRole.TA: 20,
+    UserRole.OFFICE_ADMIN: 50,
+    UserRole.CENTER_ADMIN: 50,
+    UserRole.SYSTEM_ADMIN: 50,
+}

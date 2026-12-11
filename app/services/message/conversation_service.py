@@ -1,18 +1,23 @@
 import math
 from uuid import UUID
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from sqlalchemy.orm import Session, joinedload
 from fastapi import HTTPException
 
 from app.core.exceptions import APIException
 from app.models.message import Message, ChatRoom, ChatRoomMember, MessageType
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
-from app.schemas.base_schema import PaginationResponse
 from app.schemas.message.message import ConversationResponse, MessageResponse
 
 from app.repositories.message import recipient_repository as recipient_repo
 from app.schemas.system.user import UserMiniResponse
+from app.services.message.center_support_service import (
+    get_center_support_user,
+    get_or_create_center_conversation,
+    is_center_admin_role,
+    is_center_room,
+)
 
 class ConversationService:
     async def get_user_conversations(
@@ -156,6 +161,7 @@ class ConversationService:
         # 6. MAP RESULT → RESPONSE
         # ======================================================
         conversations: list[ConversationResponse] = []
+        center_user_id = get_center_support_user(db).id
 
         for row in rows:
             room = row.ChatRoom
@@ -164,16 +170,18 @@ class ConversationService:
             avatar_url = room.avatar_url
             description = room.description
             member_count = row.member_count
+            other_user_id = None
+            is_center_support = False
 
             # ---------- DIRECT ----------
             if room.room_type == MessageType.DIRECT:
                 other_user = row.u2 if room.participant1_id == user_id else row.u1
-                other_user_id = None
                 if other_user:
                     title = f"{other_user.first_name} {other_user.last_name}"
                     avatar_url = other_user.avatar_url
                     description = None
                     other_user_id = other_user.id
+                    is_center_support = other_user.id == center_user_id
                 else:
                     title = "Unknown user"
                     avatar_url = None
@@ -202,10 +210,136 @@ class ConversationService:
                     last_message=last_message,
                     last_message_at=room.last_message_at,
                     unread_count=row.unread_count,
+                    is_center_support=is_center_support,
                 )
             )
 
         return conversations
+
+    async def get_center_conversations(
+        self,
+        db: Session,
+        page: int = 1,
+        limit: int = 20,
+    ) -> PaginationResponse[ConversationResponse]:
+        """Return all DIRECT conversations involving the shared Center Support account."""
+        from sqlalchemy import func, or_
+        from sqlalchemy.orm import aliased
+        from app.models.message import MessageRecipient
+
+        center_user = get_center_support_user(db)
+        skip = (page - 1) * limit
+
+        last_msg_sub = (
+            db.query(
+                Message.chat_room_id,
+                Message.id.label("last_msg_id"),
+                Message.content.label("last_msg_content"),
+                Message.sender_id.label("last_msg_sender"),
+                Message.created_at.label("last_msg_time"),
+            )
+            .distinct(Message.chat_room_id)
+            .order_by(Message.chat_room_id, Message.created_at.desc())
+            .subquery()
+        )
+
+        unread_sub = (
+            db.query(
+                Message.chat_room_id,
+                func.count(MessageRecipient.id).label("unread_count"),
+            )
+            .join(MessageRecipient, Message.id == MessageRecipient.message_id)
+            .filter(
+                MessageRecipient.recipient_id == center_user.id,
+                MessageRecipient.read_at.is_(None),
+                MessageRecipient.deleted.is_(False),
+            )
+            .group_by(Message.chat_room_id)
+            .subquery()
+        )
+
+        User1 = aliased(User, name="cu1")
+        User2 = aliased(User, name="cu2")
+
+        base_query = (
+            db.query(
+                ChatRoom,
+                last_msg_sub.c.last_msg_id,
+                last_msg_sub.c.last_msg_content,
+                last_msg_sub.c.last_msg_sender,
+                last_msg_sub.c.last_msg_time,
+                func.coalesce(unread_sub.c.unread_count, 0).label("unread_count"),
+                User1,
+                User2,
+            )
+            .outerjoin(last_msg_sub, ChatRoom.id == last_msg_sub.c.chat_room_id)
+            .outerjoin(unread_sub, ChatRoom.id == unread_sub.c.chat_room_id)
+            .outerjoin(User1, ChatRoom.participant1_id == User1.id)
+            .outerjoin(User2, ChatRoom.participant2_id == User2.id)
+            .filter(
+                ChatRoom.deleted_at.is_(None),
+                ChatRoom.is_active.is_(True),
+                ChatRoom.room_type == MessageType.DIRECT,
+                or_(
+                    ChatRoom.participant1_id == center_user.id,
+                    ChatRoom.participant2_id == center_user.id,
+                ),
+            )
+        )
+
+        total = base_query.count()
+        rows = (
+            base_query.order_by(
+                ChatRoom.last_message_at.desc().nulls_last(),
+                ChatRoom.created_at.desc(),
+            )
+            .offset(skip)
+            .limit(limit)
+            .all()
+        )
+
+        conversations: list[ConversationResponse] = []
+        for row in rows:
+            room = row.ChatRoom
+            learner = row.cu2 if room.participant1_id == center_user.id else row.cu1
+            title = (
+                f"{learner.first_name} {learner.last_name}".strip()
+                if learner
+                else "Unknown user"
+            )
+            last_message = (
+                {
+                    "message_id": str(row.last_msg_id),
+                    "content": row.last_msg_content,
+                    "timestamp": row.last_msg_time,
+                }
+                if row.last_msg_id
+                else None
+            )
+            conversations.append(
+                ConversationResponse(
+                    room_id=room.id,
+                    room_type=room.room_type.value,
+                    title=title or "Unknown user",
+                    other_user_id=learner.id if learner else None,
+                    avatar_url=learner.avatar_url if learner else None,
+                    member_count=2,
+                    last_message=last_message,
+                    last_message_at=room.last_message_at,
+                    unread_count=row.unread_count,
+                    is_center_support=True,
+                )
+            )
+
+        return PaginationResponse(
+            data=conversations,
+            meta=PaginationMetadata(
+                page=page,
+                limit=limit,
+                total=total,
+                total_pages=math.ceil(total / limit) if limit > 0 else 1,
+            ),
+        )
 
     
     async def get_or_create_direct_conversation(
@@ -215,6 +349,9 @@ class ConversationService:
         other_user_id: UUID
     ) -> Dict[str, Any]:
         """Get or create a direct conversation between two users"""
+        center_user = get_center_support_user(db)
+        if other_user_id == center_user.id:
+            return get_or_create_center_conversation(db, learner_user_id=user_id, for_admin=False)
 
         # 1. Normalize & sort user ids (giữ nguyên ý tưởng ban đầu, bỏ ép kiểu thừa)
         participant_ids = sorted([user_id, other_user_id], key=lambda x: str(x))
@@ -252,6 +389,8 @@ class ConversationService:
         return {
             "room_id": str(room.id),
             "room_type": room.room_type.value,
+            "other_user_id": other_user_id,
+            "is_center_support": False,
             "title": (
                 f"{other_user.first_name} {other_user.last_name}"
                 if other_user else "Unknown User"
@@ -271,10 +410,12 @@ class ConversationService:
         room_id: UUID, 
         current_user_id: UUID, 
         page: int = 1,     
-        limit: int = 50    
+        limit: int = 50,
+        current_user_role: Optional[UserRole | str] = None,
     ) -> PaginationResponse[MessageResponse]: 
         
         skip = (page - 1) * limit
+        is_admin = is_center_admin_role(current_user_role)
         
         # =====================
         # 1. TÌM PHÒNG & KIỂM TRA QUYỀN
@@ -289,15 +430,36 @@ class ConversationService:
             raise APIException(status_code=404, code="ROOM_NOT_FOUND", message="Room not found")
 
         member = None
+        status_user_id = current_user_id
+        is_guest = current_user_role in (UserRole.GUEST, UserRole.GUEST_STUDENT) or str(
+            getattr(current_user_role, "value", current_user_role)
+        ) in ("guest", "guest_student")
         if room.room_type == MessageType.DIRECT:
-            if current_user_id not in [room.participant1_id, room.participant2_id]:
+            center_user = get_center_support_user(db)
+            is_center = is_center_room(room, center_user.id)
+            if is_guest and not is_center:
+                raise APIException(
+                    status_code=403,
+                    code="GUEST_MESSAGING_CENTER_ONLY",
+                    message="Tài khoản trải nghiệm chỉ có thể nhắn tin trực tiếp với Trung tâm Anh ngữ TungTung.",
+                )
+            is_participant = current_user_id in [room.participant1_id, room.participant2_id]
+            if not is_participant and not (is_center and is_admin):
                 raise APIException(status_code=403, code="ACCESS_DENIED", message="Access denied")
-            
+            if is_center and is_admin and not is_participant:
+                status_user_id = center_user.id
+
             member = db.query(ChatRoomMember).filter(
                 ChatRoomMember.chat_room_id == room_id,
-                ChatRoomMember.user_id == current_user_id
+                ChatRoomMember.user_id == status_user_id
             ).first()
         else:
+            if is_guest:
+                raise APIException(
+                    status_code=403,
+                    code="GUEST_MESSAGING_CENTER_ONLY",
+                    message="Tài khoản trải nghiệm chỉ có thể nhắn tin trực tiếp với Trung tâm Anh ngữ TungTung.",
+                )
             member = db.query(ChatRoomMember).filter(
                 ChatRoomMember.chat_room_id == room_id,
                 ChatRoomMember.user_id == current_user_id
@@ -310,7 +472,8 @@ class ConversationService:
         # 2. XÂY DỰNG QUERY & METADATA PHÂN TRANG
         # =====================
         query = db.query(Message).options(
-            joinedload(Message.sender)
+            joinedload(Message.sender),
+            joinedload(Message.acted_by),
         ).filter(
             Message.chat_room_id == room_id
         )
@@ -347,7 +510,7 @@ class ConversationService:
         
         # Giả định recipient_repo của bạn có hàm này
         sparse_statuses = recipient_repo.get_statuses_for_user(
-            db, current_user_id, message_ids
+            db, status_user_id, message_ids
         )
 
         results = []
@@ -368,11 +531,22 @@ class ConversationService:
                     avatar_url=msg.sender.avatar_url
                 )
 
+            acted_by_mini = None
+            if is_admin and msg.acted_by:
+                acted_by_mini = UserMiniResponse(
+                    id=msg.acted_by.id,
+                    full_name=f"{msg.acted_by.first_name} {msg.acted_by.last_name}",
+                    email=msg.acted_by.email,
+                    avatar_url=msg.acted_by.avatar_url,
+                )
+
             msg_resp = MessageResponse(
                 id=msg.id,
                 sender_id=msg.sender_id,
+                acted_by_user_id=msg.acted_by_user_id if is_admin else None,
                 chat_room_id=msg.chat_room_id,
                 sender=sender_mini,
+                acted_by=acted_by_mini,
                 
                 message_type=msg.message_type.value if hasattr(msg.message_type, 'value') else msg.message_type,
                 content=msg.content,

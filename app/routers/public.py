@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from typing import List
+from typing import List, Optional
 from pydantic import BaseModel
 import json
 
@@ -16,10 +16,12 @@ from app.models.notification import NotificationType, NotificationPriority
 from app.services.system.notification_service import notification_service
 from app.core.exceptions import APIException
 from app.core.rate_limit import (
+    chatbot_user_limiter,
+    guest_ai_grader_ip_limiter,
     public_chatbot_ip_limiter,
-    guest_chatbot_user_limiter,
 )
 from app.services.ai.chatbot_service import chatbot_service
+from app.services.test.test_attempt_service import attempt_service
 from app.dependencies import get_current_user_optional
 
 
@@ -126,35 +128,9 @@ def _extract_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-async def _check_and_increment_public_quota(request: Request, current_user: User | None):
-    ip_address = _extract_client_ip(request)
-
-    if current_user and current_user.role in (UserRole.GUEST, UserRole.GUEST_STUDENT):
-        limiter = guest_chatbot_user_limiter
-        identifier = current_user.id
-        role_label = current_user.role.value
-        try:
-            await limiter.check_and_consume(identifier=identifier, role=current_user.role)
-        except APIException as exc:
-            if exc.status_code == 429:
-                raise APIException(
-                    status_code=429,
-                    code="QUOTA_EXCEEDED",
-                    message=exc.message,
-                    details=exc.details,
-                )
-            raise
-        return limiter, identifier, role_label
-
-    if current_user:
-        role_label = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
-        return None, None, role_label
-
-    limiter = public_chatbot_ip_limiter
-    identifier = ip_address
-    role_label = "guest"
+async def _consume_public_quota(limiter, identifier, role) -> None:
     try:
-        await limiter.check_and_consume(identifier=identifier, role=None)
+        await limiter.check_and_consume(identifier=identifier, role=role)
     except APIException as exc:
         if exc.status_code == 429:
             raise APIException(
@@ -164,7 +140,47 @@ async def _check_and_increment_public_quota(request: Request, current_user: User
                 details=exc.details,
             )
         raise
+
+
+async def _check_and_increment_public_quota(request: Request, current_user: User | None):
+    ip_address = _extract_client_ip(request)
+
+    if current_user is not None:
+        limiter = chatbot_user_limiter
+        identifier = current_user.id
+        role_label = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+        await _consume_public_quota(limiter, identifier, current_user.role)
+        return limiter, identifier, role_label
+
+    limiter = public_chatbot_ip_limiter
+    identifier = ip_address
+    role_label = "guest"
+    await _consume_public_quota(limiter, identifier, None)
     return limiter, identifier, role_label
+
+
+@router.get("/quota", response_model=ApiResponse[dict])
+async def get_public_quota(
+    request: Request,
+    guest_session_id: Optional[str] = Query(None, description="Guest session ID from localStorage"),
+    db: Session = Depends(get_db),
+):
+    """Inspect current unauthenticated IP quotas and optional guest session attempt summary without consuming quota."""
+    ip_address = _extract_client_ip(request)
+    chatbot_usage = await public_chatbot_ip_limiter.get_usage(ip_address)
+    ai_grader_usage = await guest_ai_grader_ip_limiter.get_usage(ip_address)
+    guest_session = (
+        attempt_service.get_guest_quota_session_summary(db, guest_session_id)
+        if guest_session_id
+        else None
+    )
+    return ApiResponse(
+        data={
+            "chatbot": chatbot_usage,
+            "ai_grader": ai_grader_usage,
+            "guest_session": guest_session,
+        }
+    )
 
 
 @router.post("/chatbot/ask", response_model=ApiResponse[dict])

@@ -6,20 +6,46 @@ from sqlalchemy import func, or_, and_
 from fastapi import HTTPException
 from app.core.exceptions import APIException
 from app.models.message import Message, ChatRoom, ChatRoomMember, MessageRecipient, MessageType, MemberRole
+from app.models.user import UserRole
 from app.models.audit_log import AuditAction
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
-from app.schemas.message.message import MessageResponse
 from app.schemas.message.message import MessageResponse
 from app.schemas.system.user import UserMiniResponse
 from app.services.system.audit_log_service import audit_service
 from app.services.infra.websocket import websocket_manager
+from app.services.message.center_support_service import (
+    get_center_support_user,
+    is_center_admin_role,
+    is_center_room,
+)
 from app.repositories.message import recipient_repository
 from datetime import datetime, timezone
 
 class InteractionService:
-    async def mark_conversation_as_read(self, db: Session, room_id: UUID, user_id: UUID):
+    async def mark_conversation_as_read(
+        self,
+        db: Session,
+        room_id: UUID,
+        user_id: UUID,
+        user_role: Optional[UserRole | str] = None,
+    ):
         """Mark all messages in a conversation as read"""
-        updated_count = recipient_repository.mark_room_as_read(db, user_id, room_id)
+        target_recipient_id = user_id
+        if is_center_admin_role(user_role):
+            room = (
+                db.query(ChatRoom)
+                .filter(ChatRoom.id == room_id, ChatRoom.deleted_at.is_(None))
+                .first()
+            )
+            if room:
+                center_user = get_center_support_user(db)
+                if is_center_room(room, center_user.id) and user_id not in (
+                    room.participant1_id,
+                    room.participant2_id,
+                ):
+                    target_recipient_id = center_user.id
+
+        updated_count = recipient_repository.mark_room_as_read(db, target_recipient_id, room_id)
         db.commit()
         return {
             "success": True,
