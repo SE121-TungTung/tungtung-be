@@ -3,6 +3,7 @@ Service: Pronunciation Word List
 Cầu nối giữa Flashcard và Pronunciation: thêm thẻ flashcard vào danh sách luyện phát âm,
 kèm thống kê luyện tập theo từng từ.
 """
+import asyncio
 import logging
 from typing import List
 from uuid import UUID
@@ -78,7 +79,7 @@ class PronunciationWordListService:
             target_text=text,
             text_key=key,
             target_type=payload.target_type or _infer_type(text),
-            ipa=ipa,
+            ipa=ipa[:200] if ipa else None,
             source=source,
             flashcard_id=card.id if card else None,
             created_by=student_id,
@@ -95,13 +96,22 @@ class PronunciationWordListService:
             raise
         db.refresh(item)
         responses = self._to_response(db, student_id, [item])
-        await self._attach_ipa(db, responses)
+        if item.ipa:
+            responses[0].ipa_us = item.ipa
+        else:
+            try:
+                await asyncio.wait_for(self._attach_ipa(db, responses), timeout=3.0)
+            except asyncio.TimeoutError:
+                logger.warning("IPA lookup timed out while adding word list item '%s'", text)
         return responses[0]
 
     async def list(self, db: Session, student_id: UUID) -> WordListResponse:
         items, total = pronunciation_word_list_repo.list_by_student(db, student_id)
         responses = self._to_response(db, student_id, items)
-        await self._attach_ipa(db, responses)
+        try:
+            await asyncio.wait_for(self._attach_ipa(db, responses), timeout=4.0)
+        except asyncio.TimeoutError:
+            logger.warning("IPA enrichment timed out for word list (student=%s)", student_id)
         return WordListResponse(items=responses, total=total)
 
     async def _attach_ipa(self, db: Session, responses: List[WordListItemResponse]) -> None:

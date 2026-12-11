@@ -14,7 +14,11 @@ from app.schemas.base_schema import ApiResponse
 from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
 from app.services.system.notification_service import notification_service
-from app.core.redis import redis_manager
+from app.core.exceptions import APIException
+from app.core.rate_limit import (
+    public_chatbot_ip_limiter,
+    guest_chatbot_user_limiter,
+)
 from app.services.ai.chatbot_service import chatbot_service
 from app.dependencies import get_current_user_optional
 
@@ -115,34 +119,52 @@ def create_public_lead(payload: PublicLeadCreate, db: Session = Depends(get_db))
     return ApiResponse(message="Đăng ký nhận tư vấn thành công", data={"id": new_lead.id})
 
 
+def _extract_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 async def _check_and_increment_public_quota(request: Request, current_user: User | None):
-    ip_address = request.client.host if request.client else "unknown"
+    ip_address = _extract_client_ip(request)
 
-    if current_user and current_user.role == UserRole.GUEST:
-        quota_key = f"chatbot_quota:user:{current_user.id}"
-        limit = 10
-        role_label = "guest_student"
-    elif current_user:
-        quota_key = None
-        limit = None
+    if current_user and current_user.role in (UserRole.GUEST, UserRole.GUEST_STUDENT):
+        limiter = guest_chatbot_user_limiter
+        identifier = current_user.id
+        role_label = current_user.role.value
+        try:
+            await limiter.check_and_consume(identifier=identifier, role=current_user.role)
+        except APIException as exc:
+            if exc.status_code == 429:
+                raise APIException(
+                    status_code=429,
+                    code="QUOTA_EXCEEDED",
+                    message=exc.message,
+                    details=exc.details,
+                )
+            raise
+        return limiter, identifier, role_label
+
+    if current_user:
         role_label = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
-    else:
-        quota_key = f"chatbot_quota:ip:{ip_address}"
-        limit = 5
-        role_label = "guest"
+        return None, None, role_label
 
-    if quota_key and redis_manager.redis_client:
-        current_count = await redis_manager.redis_client.get(quota_key)
-        if current_count and int(current_count) >= limit:
-            raise HTTPException(status_code=429, detail="QUOTA_EXCEEDED")
-
-        pipe = redis_manager.redis_client.pipeline()
-        pipe.incr(quota_key)
-        if not current_count:
-            pipe.expire(quota_key, 86400)
-        await pipe.execute()
-
-    return quota_key, role_label
+    limiter = public_chatbot_ip_limiter
+    identifier = ip_address
+    role_label = "guest"
+    try:
+        await limiter.check_and_consume(identifier=identifier, role=None)
+    except APIException as exc:
+        if exc.status_code == 429:
+            raise APIException(
+                status_code=429,
+                code="QUOTA_EXCEEDED",
+                message=exc.message,
+                details=exc.details,
+            )
+        raise
+    return limiter, identifier, role_label
 
 
 @router.post("/chatbot/ask", response_model=ApiResponse[dict])
@@ -151,7 +173,7 @@ async def public_chat_with_ai(
     payload: PublicChatRequest,
     current_user: User | None = Depends(get_current_user_optional)
 ):
-    quota_key, role_label = await _check_and_increment_public_quota(request, current_user)
+    limiter, identifier, role_label = await _check_and_increment_public_quota(request, current_user)
 
     try:
         response = await chatbot_service.ask_bot(
@@ -162,8 +184,8 @@ async def public_chat_with_ai(
         )
         return ApiResponse(data=response)
     except Exception as e:
-        if quota_key and redis_manager.redis_client:
-            await redis_manager.redis_client.decr(quota_key)
+        if limiter and identifier is not None:
+            await limiter.rollback(identifier)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -173,7 +195,7 @@ async def public_chat_with_ai_stream(
     payload: PublicChatRequest,
     current_user: User | None = Depends(get_current_user_optional)
 ):
-    quota_key, role_label = await _check_and_increment_public_quota(request, current_user)
+    limiter, identifier, role_label = await _check_and_increment_public_quota(request, current_user)
 
     try:
         stream_gen = await chatbot_service.ask_bot_stream(
@@ -192,6 +214,6 @@ async def public_chat_with_ai_stream(
 
         return StreamingResponse(sse_wrapper(), media_type="text/event-stream")
     except Exception as e:
-        if quota_key and redis_manager.redis_client:
-            await redis_manager.redis_client.decr(quota_key)
+        if limiter and identifier is not None:
+            await limiter.rollback(identifier)
         raise HTTPException(status_code=500, detail=str(e))

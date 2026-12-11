@@ -12,11 +12,13 @@ from app.routers import (
     chatbot, audit_log, recommendation, substitution, certificate, vocabulary, public,
     lead, class_posts, class_post_comments, wallet, pronunciation, dictionary, schedule_runs, self_study
 )
-from app.routers import flashcard, adaptive_quiz
+from app.routers import flashcard, adaptive_quiz, streak
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import APIRouter
 from contextlib import asynccontextmanager
+import asyncio
 from app.core.redis import redis_manager
+from app.services.streak import streak_service
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -30,13 +32,30 @@ app.add_exception_handler(HTTPException, http_exception_handler)
 app.add_exception_handler(RequestValidationError, validation_exception_handler)
 app.add_exception_handler(Exception, global_exception_handler)
 
+async def _streak_reminder_loop():
+    while True:
+        try:
+            db_session = database.SessionLocal()
+            try:
+                streak_service.send_daily_streak_reminders(db_session, force=False)
+            finally:
+                db_session.close()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"Streak reminder loop error: {exc}")
+        await asyncio.sleep(900)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("Application startup: Starting WebSocket Heartbeat...")
     message.manager.start_heartbeat()
     await redis_manager.init_redis()
+    reminder_task = asyncio.create_task(_streak_reminder_loop())
     yield
     print("Application shutdown: Stopping WebSocket Heartbeat...")
+    reminder_task.cancel()
     if message.manager._heartbeat_task:
         message.manager._heartbeat_task.cancel()
     await redis_manager.close_redis()
@@ -104,6 +123,7 @@ api_router.include_router(pronunciation.router)
 api_router.include_router(dictionary.router)
 api_router.include_router(self_study.router)
 api_router.include_router(adaptive_quiz.router)
+api_router.include_router(streak.router)
 
 app.include_router(api_router, prefix="/api/v1")
 

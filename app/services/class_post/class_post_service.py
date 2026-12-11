@@ -48,6 +48,10 @@ MIME_WHITELIST: set[str] = {
     "audio/ogg",
     "audio/mp4",
     "audio/x-m4a",
+    # Video
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
 }
 
 BLOCKED_EXTENSIONS: set[str] = {
@@ -59,9 +63,11 @@ BLOCKED_EXTENSIONS: set[str] = {
 }
 
 AUDIO_MIME_PREFIXES = {"audio/"}
+VIDEO_MIME_PREFIXES = {"video/"}
 
 MAX_SIZE_DOC_IMAGE: int = 25 * 1024 * 1024  # 25 MB
 MAX_SIZE_AUDIO: int     = 50 * 1024 * 1024  # 50 MB
+MAX_SIZE_VIDEO: int     = 50 * 1024 * 1024  # 50 MB
 MAX_FILES_PER_POST: int = 5
 PIN_LIMIT_PER_CLASS: int = 3
 
@@ -150,7 +156,8 @@ async def _validate_and_upload_files(files: List[UploadFile]) -> List[dict]:
         file_size = len(content)
 
         is_audio = any(mime.startswith(p) for p in AUDIO_MIME_PREFIXES)
-        max_size = MAX_SIZE_AUDIO if is_audio else MAX_SIZE_DOC_IMAGE
+        is_video = any(mime.startswith(p) for p in VIDEO_MIME_PREFIXES)
+        max_size = MAX_SIZE_AUDIO if is_audio else (MAX_SIZE_VIDEO if is_video else MAX_SIZE_DOC_IMAGE)
 
         if file_size > max_size:
             limit_mb = max_size // (1024 * 1024)
@@ -269,20 +276,24 @@ async def update_post(
         for idx in valid_indices:
             current_attachments.pop(idx)
 
-    # 2. Upload file mới
-    new_attachments: List[dict] = []
-    if new_files:
-        new_attachments = await _validate_and_upload_files(new_files)
-
-    # 3. Merge và kiểm tra giới hạn
-    merged = current_attachments + new_attachments
-    if len(merged) > MAX_FILES_PER_POST:
+    # 2. Kiểm tra tổng số tệp trước khi upload lên Cloudinary để tránh file mồ côi
+    valid_new_files = [f for f in (new_files or []) if getattr(f, "filename", None)]
+    projected_total = len(current_attachments) + len(valid_new_files)
+    if projected_total > MAX_FILES_PER_POST:
         raise APIException(
             status_code=400,
             code="UPLOAD_TOO_MANY_FILES",
             message=f"Tổng số tệp đính kèm không được vượt quá {MAX_FILES_PER_POST}. "
-                    f"Hiện tại: {len(current_attachments)} giữ lại + {len(new_attachments)} mới = {len(merged)}.",
+                    f"Hiện tại: {len(current_attachments)} giữ lại + {len(valid_new_files)} mới = {projected_total}.",
         )
+
+    # 3. Upload file mới
+    new_attachments: List[dict] = []
+    if valid_new_files:
+        new_attachments = await _validate_and_upload_files(valid_new_files)
+
+    # 4. Merge
+    merged = current_attachments + new_attachments
 
     # Chỉ cập nhật attachments nếu có thay đổi
     if remove_attachment_indices or new_files:

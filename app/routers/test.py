@@ -287,6 +287,16 @@ def get_dictation_segments(
 # ============================================================
 # STUDENT VIEW & ATTEMPTS
 # ============================================================
+@router.get("/public/{test_id}", response_model=ApiResponse[TestDetailResponse])
+def get_public_test_guest(
+    test_id: UUID,
+    db: Session = Depends(get_db),
+):
+    """Lấy chi tiết đề thi công khai cho Guest (không cần đăng nhập)."""
+    data = test_service.get_public_test_for_guest(db, test_id)
+    return ApiResponse(data=data)
+
+
 @router.get("/{test_id}", response_model=ApiResponse[TestDetailResponse])
 def get_test_student(
     test_id: UUID,
@@ -326,6 +336,18 @@ async def submit_test_attempt(
 ):
     result = await attempt_service.submit_attempt(db=db, attempt_id=attempt_id, data=payload, user_id=current_user.id)
     background_tasks.add_task(collect_test_mistakes, attempt_id, current_user.id)
+    try:
+        from app.models.streak import StreakActivityType
+        from app.services.streak import streak_service
+        streak_service.record_activity(
+            db=db,
+            user_id=current_user.id,
+            activity_type=StreakActivityType.EXAM,
+            ref_id=str(attempt_id),
+            xp=25,
+        )
+    except Exception:
+        pass
     return ApiResponse(data=result)
 
 @router.post("/{test_id}/guest-start", response_model=ApiResponse[StartAttemptResponse])
@@ -427,6 +449,18 @@ async def batch_submit_speaking(
         user_id=current_user.id,
         background_tasks=background_tasks
     )
+    try:
+        from app.models.streak import StreakActivityType
+        from app.services.streak import streak_service
+        streak_service.record_activity(
+            db=db,
+            user_id=current_user.id,
+            activity_type=StreakActivityType.EXAM,
+            ref_id=str(attempt_id),
+            xp=25,
+        )
+    except Exception:
+        pass
     return ApiResponse(data=result)
 
 @router.get("/attempts/my-history", response_model=ApiResponse[List[TestAttemptHistoryResponse]])
@@ -495,7 +529,14 @@ def get_attempt_detail(
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user)
 ):
-    return ApiResponse(data=attempt_service.get_attempt_detail(db=db, attempt_id=attempt_id, user_id=current_user.id))
+    return ApiResponse(
+        data=attempt_service.get_attempt_detail(
+            db=db,
+            attempt_id=attempt_id,
+            user_id=current_user.id,
+            viewer_role=current_user.role,
+        )
+    )
 
 
 @router.post(

@@ -153,13 +153,23 @@ class PronunciationRepository(BaseRepository[PronunciationPractice]):
             if not p.phoneme_results:
                 continue
             for item in p.phoneme_results:
-                ph = item.get("phoneme") or item.get("expected")
+                ph = (
+                    item.get("phoneme_expected")
+                    or item.get("phoneme")
+                    or item.get("expected")
+                )
                 if not ph:
                     continue
                 phoneme_stats[ph]["total"] += 1
-                status = item.get("status", "").lower()
-                score = item.get("score", 100)
-                if status != "correct" or score < 60:
+                if "is_correct" in item:
+                    is_err = not bool(item.get("is_correct"))
+                elif "error_type" in item:
+                    is_err = str(item.get("error_type", "")).lower() != "correct"
+                else:
+                    status_val = str(item.get("status", "")).lower()
+                    score_val = item.get("score", 100)
+                    is_err = status_val != "correct" or score_val < 60
+                if is_err:
                     phoneme_stats[ph]["errors"] += 1
 
         weak_phonemes = []

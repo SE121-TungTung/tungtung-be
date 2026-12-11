@@ -93,6 +93,12 @@ def mark_custom_card_reviewed(card_id: UUID, db: Session = Depends(get_db), user
     if not card or card.deck.user_id != user.id:
         raise HTTPException(404, "Card not found")
     daily_goal_repo.increment_flashcards(db, user.id)
+    try:
+        from app.models.streak import StreakActivityType
+        from app.services.streak import streak_service
+        streak_service.record_activity(db, user.id, StreakActivityType.FLASHCARD, xp=2)
+    except Exception:
+        pass
 
 
 @router.get("/mistakes", response_model=MistakeListResponse)
@@ -145,7 +151,16 @@ def retry_session(db: Session = Depends(get_db), user=Depends(get_current_active
 def resolve_mistake(mistake_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_active_user)):
     mistake = mistake_repo.get_by_id_and_user(db, mistake_id, user.id)
     if not mistake: raise HTTPException(404, "Mistake not found")
-    return MistakeResponse.model_validate(mistake_repo.mark_resolved(db, mistake))
+    resolved = mistake_repo.mark_resolved(db, mistake)
+    try:
+        from app.models.streak import StreakActivityType
+        from app.services.streak import streak_service
+        streak_service.record_activity(
+            db, user.id, StreakActivityType.MISTAKE_RETRY, ref_id=str(mistake_id), xp=5
+        )
+    except Exception:
+        pass
+    return MistakeResponse.model_validate(resolved)
 
 
 @router.get("/daily-goal", response_model=DailyGoalResponse)
@@ -155,10 +170,23 @@ def daily_goal(db: Session = Depends(get_db), user=Depends(get_current_active_us
     result.pct_quizzes = min(100, 100 * goal.completed_quizzes / goal.target_quizzes) if goal.target_quizzes else 100
     result.pct_flashcards = min(100, 100 * goal.completed_flashcards / goal.target_flashcards) if goal.target_flashcards else 100
     result.pct_study_minutes = min(100, 100 * goal.completed_study_minutes / goal.target_study_minutes) if goal.target_study_minutes else 100
+    try:
+        from app.services.streak import streak_service
+        result.streak_count = streak_service.get_user_streak(db, user.id).get("current_streak", result.streak_count)
+    except Exception:
+        pass
     return result
 
 
 @router.post("/pomodoro/log", response_model=PomodoroLogResponse)
 def log_pomodoro(payload: PomodoroLogRequest, db: Session = Depends(get_db), user=Depends(get_current_active_user)):
     goal = daily_goal_repo.add_study_minutes(db, user.id, payload.minutes)
+    try:
+        from app.models.streak import StreakActivityType
+        from app.services.streak import streak_service
+        streak_service.record_activity(
+            db, user.id, StreakActivityType.POMODORO, count=payload.minutes, xp=payload.minutes
+        )
+    except Exception:
+        pass
     return PomodoroLogResponse(logged_minutes=payload.minutes, total_completed_minutes=goal.completed_study_minutes, is_achieved=goal.is_achieved, message="Study time recorded")

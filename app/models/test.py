@@ -128,7 +128,7 @@ class QuestionType(enum.Enum):
                 "description": "Complete the sentences using words from the text.",
                 "allows_multiple": False,
                 "requires_options": False,
-                "auto_gradable": False, # Text input cần fuzzy match/normalization
+                "auto_gradable": True,
                 "word_limit_required": True,
             },
             QuestionType.SUMMARY_COMPLETION: {
@@ -138,7 +138,7 @@ class QuestionType(enum.Enum):
                 # Summary có 2 dạng: Điền từ (No options) hoặc Chọn từ box (Has options)
                 # Logic FE cần check field options có data không để render input text hay dropdown/drag-drop
                 "requires_options": False, 
-                "auto_gradable": False, 
+                "auto_gradable": True, 
                 "word_limit_required": True,
             },
             QuestionType.NOTE_COMPLETION: {
@@ -146,7 +146,7 @@ class QuestionType(enum.Enum):
                 "description": "Complete the notes/table/flow-chart.",
                 "allows_multiple": False,
                 "requires_options": False,
-                "auto_gradable": False,
+                "auto_gradable": True,
                 "word_limit_required": True,
             },
             QuestionType.SHORT_ANSWER: {
@@ -154,7 +154,7 @@ class QuestionType(enum.Enum):
                 "description": "Answer the questions with words from the text.",
                 "allows_multiple": False,
                 "requires_options": False,
-                "auto_gradable": False,
+                "auto_gradable": True,
                 "word_limit_required": True,
             },
             QuestionType.DIAGRAM_LABELING: {
@@ -163,7 +163,7 @@ class QuestionType(enum.Enum):
                 "allows_multiple": False,
                 "requires_options": False,
                 "requires_image": True, # Bắt buộc phải có hình ảnh diagram
-                "auto_gradable": False,
+                "auto_gradable": True,
                 "word_limit_required": True,
             },
             

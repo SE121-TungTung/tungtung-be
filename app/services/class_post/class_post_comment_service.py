@@ -22,7 +22,7 @@ from fastapi import BackgroundTasks
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import APIException
-from app.models.academic import Class
+from app.models.academic import Class, EnrollmentStatus
 from app.models.class_post import ClassPost
 from app.models.class_post_comment import ClassPostComment
 from app.models.user import User, UserRole
@@ -34,19 +34,37 @@ logger = logging.getLogger(__name__)
 
 # ─── RBAC Helpers ────────────────────────────────────────────────────────────
 
-def _is_class_member(current_user: User, class_obj: Class) -> bool:
-    """Kiểm tra user có phải thành viên lớp không (GV/TA/Admin/Học viên ghi danh)."""
+def _is_class_staff(current_user: User, class_obj: Class) -> bool:
+    """Kiểm tra user có phải GV / Trợ giảng / Admin của lớp không."""
     if current_user.role in (UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
         return True
     user_id_str = str(current_user.id)
-    is_staff = (
+    return (
         str(class_obj.teacher_id) == user_id_str
         or (class_obj.substitute_teacher_id and str(class_obj.substitute_teacher_id) == user_id_str)
         or (class_obj.ta_id and str(class_obj.ta_id) == user_id_str)
     )
-    if is_staff:
+
+
+def _is_class_member(current_user: User, class_obj: Class) -> bool:
+    """Kiểm tra user có phải thành viên hợp lệ của lớp không (GV/TA/Admin/Học viên active)."""
+    if _is_class_staff(current_user, class_obj):
         return True
-    return any(str(e.student_id) == user_id_str for e in class_obj.enrollments)
+    user_id_str = str(current_user.id)
+    return any(
+        str(e.student_id) == user_id_str
+        and e.status == EnrollmentStatus.ACTIVE
+        and e.deleted_at is None
+        for e in class_obj.enrollments
+    )
+
+
+def _resolve_comment_action_url(db: Session, target_user_id: UUID, class_id: UUID) -> str:
+    """Trả về action_url phù hợp với role người nhận thông báo."""
+    target_role = db.query(User.role).filter(User.id == target_user_id).scalar()
+    if target_role == UserRole.STUDENT:
+        return "/student/class?tab=news"
+    return f"/teacher/classes/{class_id}"
 
 
 def _is_authorized_to_delete_comment(
@@ -83,8 +101,8 @@ async def create_comment(
       - Nếu có parent_comment_id, parent phải là top-level (parent.parent_id IS NULL).
       - Sau khi tạo thành công → dispatch notification (background).
     """
-    # 1. Kiểm tra khóa bình luận
-    if post.is_comment_locked:
+    # 1. Kiểm tra khóa bình luận (chỉ áp dụng với học viên; GV/TA/Admin vẫn được phản hồi)
+    if post.is_comment_locked and not _is_class_staff(current_user, class_obj):
         raise APIException(
             status_code=400,
             code="COMMENT_LOCKED",
@@ -138,26 +156,28 @@ async def create_comment(
         if parent_comment_id and parent_author_id:
             # Reply → notify tác giả comment gốc (nếu khác người reply)
             if str(parent_author_id) != str(current_user.id):
+                action_url = _resolve_comment_action_url(db, parent_author_id, class_obj.id)
                 background_tasks.add_task(
                     run_broadcast_task,
                     user_ids=[parent_author_id],
                     title=f"{current_user.full_name} đã phản hồi bình luận của bạn",
                     content=content[:100],
                     priority="normal",
-                    action_url=f"/student/class/{class_obj.id}",
+                    action_url=action_url,
                     channels=["in_app"],
                     notification_type="class_comment_reply",
                 )
         else:
             # Top-level → notify tác giả bài viết (nếu khác người bình luận)
             if str(post.author_id) != str(current_user.id):
+                action_url = _resolve_comment_action_url(db, post.author_id, class_obj.id)
                 background_tasks.add_task(
                     run_broadcast_task,
                     user_ids=[post.author_id],
                     title=f"{current_user.full_name} đã bình luận bài viết của bạn",
                     content=content[:100],
                     priority="normal",
-                    action_url=f"/student/class/{class_obj.id}",
+                    action_url=action_url,
                     channels=["in_app"],
                     notification_type="class_post_comment",
                 )

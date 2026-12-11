@@ -1,10 +1,12 @@
 import random
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Any
 from uuid import UUID
 from fastapi import APIRouter, Depends, Query, File, UploadFile, Form, Path, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.route import ResponseWrapperRoute
+from app.core.exceptions import APIException
 from app.core.database import get_db
 from app.dependencies import get_current_active_user
 from app.models.user import User
@@ -135,6 +137,7 @@ router = APIRouter(
 )
 async def get_drill_suggestions(
     topic: str = Query("environment", description="Chủ đề luyện tập: environment, technology, health, education, travel, culture"),
+    current_user: User = Depends(get_current_active_user),
 ):
     topic_key = topic.strip().lower()
     if topic_key not in DRILL_TOPICS_DATA:
@@ -180,6 +183,13 @@ async def generate_practice_set(
 
 
 
+MAX_AUDIO_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+
+
+class AssessmentSubmitRequest(BaseModel):
+    items: List[Dict[str, Any]] = Field(..., min_length=1)
+
+
 @router.post(
     "/practices",
     response_model=ApiResponse[PronunciationPracticeCreateResponse],
@@ -189,13 +199,25 @@ async def generate_practice_set(
 )
 async def create_practice(
     audio: UploadFile = File(..., description="File âm thanh giọng đọc (wav, mp3, m4a, webm)"),
-    target: str = Form(..., description="Từ, cụm từ, câu hoặc âm IPA mẫu"),
+    target: str = Form(..., min_length=1, max_length=1000, description="Từ, cụm từ, câu hoặc âm IPA mẫu"),
     target_type: TargetType = Form(TargetType.WORD, description="Loại mục tiêu: word, phrase, sentence, paragraph, ipa"),
     accent: Optional[str] = Form("US", description="Giọng chuẩn đối chiếu: US (Mỹ) hoặc UK (Anh)"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     audio_bytes = await audio.read()
+    if not audio_bytes:
+        raise APIException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="AUDIO_EMPTY",
+            message="Tệp ghi âm trống. Vui lòng ghi âm lại.",
+        )
+    if len(audio_bytes) > MAX_AUDIO_UPLOAD_BYTES:
+        raise APIException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="AUDIO_TOO_LARGE",
+            message="Tệp ghi âm vượt quá giới hạn tối đa 15MB.",
+        )
     practice = await pronunciation_service.grade_and_save_practice(
         db=db,
         student=current_user,
@@ -423,19 +445,14 @@ async def get_assessment_items(
     description="Gửi kết quả đánh giá từng item, hệ thống sẽ phân tích weak/strong phonemes và ước lượng CEFR/IELTS.",
 )
 async def submit_assessment(
-    request_body: dict,
+    request_body: AssessmentSubmitRequest,
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
-    items = request_body.get("items", [])
-    if not items:
-        from fastapi import HTTPException
-        raise HTTPException(status_code=422, detail="items không được để trống.")
-
     result = pronunciation_service.submit_assessment(
         db=db,
         student_id=current_user.id,
-        items=items,
+        items=request_body.items,
     )
     return ApiResponse(
         data=result,

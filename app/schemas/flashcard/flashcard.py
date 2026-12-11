@@ -237,3 +237,48 @@ class BulkCardCreateResponse(BaseModel):
 class DeckHideRequest(BaseModel):
     """Kiểm duyệt: lý do ẩn deck đã publish (bắt buộc, sẽ gửi cho chủ deck)."""
     reason: str = Field(..., min_length=5, max_length=500)
+
+
+# ---------------------------------------------------------------------------
+# AI Study Quiz, Card Insight & Study Activity
+# ---------------------------------------------------------------------------
+
+class AIStudyQuizRequest(BaseModel):
+    """POST /flashcard-decks/{id}/ai/study-quiz"""
+    question_count: int = Field(8, ge=3, le=15)
+    card_ids: Optional[List[UUID]] = Field(None, max_length=30)
+    use_ai: bool = Field(True)
+
+
+class AIStudyQuizItem(BaseModel):
+    id: str
+    card_id: UUID
+    word: str
+    question_type: Literal["contextual_mcq", "cloze_sentence", "definition_match", "synonym_usage"]
+    prompt: str
+    options: List[str] = Field(..., min_length=4, max_length=4)
+    correct_index: int = Field(..., ge=0, le=3)
+    explanation_vi: str
+    memory_tip: Optional[str] = None
+
+
+class AIStudyQuizResponse(BaseModel):
+    source: Literal["ai", "smart_local"]
+    questions: List[AIStudyQuizItem]
+
+
+class AICardInsightResponse(BaseModel):
+    card_id: UUID
+    word: str
+    memory_tip_vi: str
+    synonyms: List[str] = Field(default_factory=list)
+    collocations: List[str] = Field(default_factory=list)
+    source: Literal["ai", "smart_local"]
+
+
+class StudyActivityCompleteRequest(BaseModel):
+    """POST /flashcards/study-activity"""
+    mode: Literal["quiz", "write", "match", "blitz"]
+    cards_practiced: int = Field(..., ge=1, le=100)
+    score_pct: Optional[int] = Field(None, ge=0, le=100)
+

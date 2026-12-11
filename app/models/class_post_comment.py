@@ -60,6 +60,6 @@ class ClassPostComment(BaseModel):
         "ClassPostComment",
         foreign_keys=[parent_comment_id],
         back_populates="parent",
-        primaryjoin="and_(ClassPostComment.parent_comment_id==ClassPostComment.id, ClassPostComment.deleted_at==None)",
+        primaryjoin="and_(remote(ClassPostComment.parent_comment_id)==ClassPostComment.id, remote(ClassPostComment.deleted_at)==None)",
         order_by="ClassPostComment.created_at.asc()",
     )

@@ -18,7 +18,7 @@ class UserRepository(BaseRepository[User]):
             User.email == email,
             User.deleted_at.is_(None)).first()
     
-    def create_user(self, db: Session, user_data: dict, default_class_id) -> User:
+    def create_user(self, db: Session, user_data: dict, default_class_id=None) -> User:
         try:
             # Hash password before creating
             if "password" in user_data:

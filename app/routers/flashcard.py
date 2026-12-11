@@ -16,7 +16,7 @@ from uuid import UUID
 from math import ceil
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.route import ResponseWrapperRoute
@@ -27,7 +27,7 @@ from app.dependencies import (
     get_current_teacher_ta_or_admin,
 )
 from app.models.user import UserRole
-from app.models.flashcard import TopicTag, DeckLevel
+from app.models.flashcard import TopicTag, DeckLevel, Flashcard, FlashcardReview
 from app.schemas.base_schema import ApiResponse, PaginationResponse, PaginationMetadata
 from app.schemas.flashcard.flashcard import (
     FlashcardDeckCreate, FlashcardDeckUpdate, FlashcardDeckResponse,
@@ -37,6 +37,8 @@ from app.schemas.flashcard.flashcard import (
     ImportFromVocabularyRequest,
     AIGenerateRequest, AIGenerateResponse, AICardSuggestion,
     BulkCardCreateRequest, BulkCardCreateResponse, DeckHideRequest,
+    AIStudyQuizRequest, AIStudyQuizResponse, AIStudyQuizItem,
+    AICardInsightResponse, StudyActivityCompleteRequest,
 )
 from app.services.flashcard.flashcard_service import (
     flashcard_deck_service,
@@ -44,6 +46,7 @@ from app.services.flashcard.flashcard_service import (
     flashcard_review_service,
     flashcard_stats_service,
 )
+from app.services.flashcard.flashcard_ai_service import flashcard_ai_service
 from app.repositories.flashcard import (
     flashcard_deck_repo,
     flashcard_card_repo,
@@ -249,10 +252,19 @@ async def hide_deck(
 # /flashcard-decks/{id}/cards  (4 endpoints)
 # ============================================================
 
+def _can_view_deck(deck, current_user) -> bool:
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    return bool(
+        deck.is_public
+        or deck.created_by == current_user.id
+        or role_val in ("teacher", "ta", "center_admin", "system_admin")
+    )
+
+
 @router.get(
     "/flashcard-decks/{deck_id}/cards",
-    response_model=PaginationResponse[FlashcardResponse],
-    summary="Danh sách thẻ trong một deck",
+    response_model=PaginationResponse[FlashcardWithReviewResponse],
+    summary="Danh sách thẻ trong một deck (kèm trạng thái ôn & sao)",
 )
 async def list_cards(
     deck_id: UUID,
@@ -261,12 +273,140 @@ async def list_cards(
     current_user=Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
-    """**Lấy danh sách tất cả thẻ (Flashcard) trong một deck.**"""
+    """**Lấy danh sách tất cả thẻ (Flashcard) trong một deck kèm trạng thái FSRS/gắn sao của user.**"""
+    deck = await flashcard_deck_service.get_detail(db, deck_id)
+    if not _can_view_deck(deck, current_user):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập bộ thẻ riêng tư này.")
+
     cards, total = await flashcard_card_service.get_cards(db, deck_id=deck_id, page=page, limit=limit)
+    card_ids = [c.id for c in cards]
+    review_map = {}
+    if card_ids:
+        reviews = (
+            db.query(FlashcardReview)
+            .filter(
+                FlashcardReview.user_id == current_user.id,
+                FlashcardReview.card_id.in_(card_ids),
+                FlashcardReview.deleted_at.is_(None),
+            )
+            .all()
+        )
+        review_map = {r.card_id: r for r in reviews}
+
+    items = []
+    for c in cards:
+        resp = FlashcardWithReviewResponse.model_validate(c)
+        rev = review_map.get(c.id)
+        if rev:
+            resp.review_state = rev.state.value if hasattr(rev.state, "value") else rev.state
+            resp.due_date = rev.due_date
+            resp.stability = rev.stability
+            resp.difficulty = rev.difficulty
+            resp.is_starred = bool(rev.is_starred)
+        else:
+            resp.review_state = "new"
+            resp.is_starred = False
+        items.append(resp)
+
     total_pages = ceil(total / limit) if total else 0
     return PaginationResponse(
-        data=[FlashcardResponse.model_validate(c) for c in cards],
+        data=items,
         meta=PaginationMetadata(page=page, limit=limit, total=total, total_pages=total_pages),
+    )
+
+
+@router.post(
+    "/flashcard-decks/{deck_id}/ai/study-quiz",
+    response_model=ApiResponse[AIStudyQuizResponse],
+    summary="Tạo bộ câu hỏi trắc nghiệm AI/Smart Quiz từ thẻ trong deck",
+)
+async def ai_study_quiz(
+    deck_id: UUID,
+    payload: AIStudyQuizRequest,
+    current_user=Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """**Sinh bộ câu hỏi trắc nghiệm 4 đáp án cho học viên (ưu tiên AI, có fallback tức thì).**"""
+    deck = await flashcard_deck_service.get_detail(db, deck_id)
+    if not _can_view_deck(deck, current_user):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập bộ thẻ này.")
+
+    cards, _ = await flashcard_card_service.get_cards(db, deck_id=deck_id, page=1, limit=200)
+    if payload.card_ids:
+        target_ids = set(payload.card_ids)
+        filtered = [c for c in cards if c.id in target_ids]
+        if filtered:
+            cards = filtered
+
+    source, raw_questions = await flashcard_ai_service.generate_study_quiz(
+        cards=cards,
+        question_count=payload.question_count,
+        prefer_ai=payload.use_ai,
+    )
+    return ApiResponse(
+        data=AIStudyQuizResponse(
+            source=source,
+            questions=[AIStudyQuizItem(**q) for q in raw_questions],
+        )
+    )
+
+
+@router.post(
+    "/flashcards/{card_id}/ai-insight",
+    response_model=ApiResponse[AICardInsightResponse],
+    summary="AI gợi ý mẹo nhớ, từ đồng nghĩa và collocations cho 1 thẻ",
+)
+async def ai_card_insight(
+    card_id: UUID,
+    current_user=Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """**Sinh mẹo ghi nhớ tiếng Việt, từ đồng nghĩa & collocations cho một thẻ.**"""
+    card = flashcard_card_repo.get_by_id(db, card_id)
+    if not card:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thẻ.")
+    deck = await flashcard_deck_service.get_detail(db, card.deck_id)
+    if not _can_view_deck(deck, current_user):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xem thẻ này.")
+
+    insight = await flashcard_ai_service.generate_card_insight(card=card)
+    return ApiResponse(data=AICardInsightResponse(**insight))
+
+
+@router.post(
+    "/flashcards/study-activity",
+    response_model=ApiResponse[dict],
+    summary="Ghi nhận hoàn thành lượt luyện tập Flashcard (Quiz/Write/Match/Blitz)",
+)
+async def record_study_activity(
+    payload: StudyActivityCompleteRequest,
+    current_user=Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """**Cập nhật mục tiêu ngày & chuỗi học tập toàn hệ thống khi hoàn thành mode Quiz/Write/Match/Blitz.**"""
+    increments = max(1, min(payload.cards_practiced, 10))
+    for _ in range(increments):
+        daily_goal_repo.increment_flashcards(db, current_user.id)
+
+    try:
+        from app.models.streak import StreakActivityType
+        from app.services.streak import streak_service
+        streak_service.record_activity(
+            db=db,
+            user_id=current_user.id,
+            activity_type=StreakActivityType.FLASHCARD,
+            xp=5,
+        )
+    except Exception:
+        pass
+
+    return ApiResponse(
+        data={
+            "mode": payload.mode,
+            "cards_practiced": payload.cards_practiced,
+            "score_pct": payload.score_pct,
+        },
+        message="Đã ghi nhận tiến độ luyện tập.",
     )
 
 
@@ -458,6 +598,17 @@ async def submit_review(
     """
     review = await flashcard_review_service.submit_review(db, user_id=current_user.id, payload=payload)
     daily_goal_repo.increment_flashcards(db, current_user.id)
+    try:
+        from app.models.streak import StreakActivityType
+        from app.services.streak import streak_service
+        streak_service.record_activity(
+            db=db,
+            user_id=current_user.id,
+            activity_type=StreakActivityType.FLASHCARD,
+            xp=2,
+        )
+    except Exception:
+        pass
 
     from datetime import datetime as _dt
     interval_days = (review.due_date - _dt.now(review.due_date.tzinfo)).days if review.due_date else 0

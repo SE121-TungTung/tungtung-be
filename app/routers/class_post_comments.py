@@ -17,7 +17,7 @@ from typing import Any
 from app.core.database import get_db
 from app.dependencies import get_current_active_user
 from app.models.user import User, UserRole
-from app.models.academic import Class
+from app.models.academic import Class, EnrollmentStatus
 from app.models.class_post import ClassPost
 from app.repositories.class_post import class_post_repo
 from app.repositories.class_post_comment import class_post_comment_repo
@@ -62,7 +62,12 @@ def _check_class_access(current_user: User, class_obj: Class) -> None:
     )
     if is_staff:
         return
-    is_enrolled = any(str(e.student_id) == user_id_str for e in class_obj.enrollments)
+    is_enrolled = any(
+        str(e.student_id) == user_id_str
+        and e.status == EnrollmentStatus.ACTIVE
+        and e.deleted_at is None
+        for e in class_obj.enrollments
+    )
     if not is_enrolled:
         raise APIException(
             status_code=403,

@@ -142,6 +142,12 @@ class GuestSubmitAttemptResponse(BaseModel):
     percentage_score: float
     band_score: Optional[float] = None
     passed: Optional[bool] = None
+    test_title: Optional[str] = None
+    primary_skill: Optional[str] = None
+    total_questions: int = 0
+    correct_count: int = 0
+    incorrect_count: int = 0
+    unanswered_count: int = 0
     question_results: list = []
 
     model_config = {

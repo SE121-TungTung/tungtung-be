@@ -6,7 +6,7 @@ from fastapi import Request, Depends, HTTPException
 from app.core.redis import redis_manager
 from app.core.exceptions import APIException
 from app.models.user import User, UserRole
-from app.dependencies import get_current_active_user
+from app.dependencies import get_current_user_optional
 
 logger = logging.getLogger(__name__)
 
@@ -187,18 +187,46 @@ class RateLimiter:
     async def __call__(
         self,
         request: Request,
-        current_user: Optional[User] = Depends(get_current_active_user),
+        current_user: Optional[User] = Depends(get_current_user_optional),
     ) -> dict:
         """FastAPI Dependency callable."""
-        if self.by_ip or current_user is None:
+        if self.by_ip:
             forwarded = request.headers.get("X-Forwarded-For")
-            ip = forwarded.split(",")[0].strip() if forwarded else request.client.host
+            ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
             identifier = ip
             role = None
         else:
+            if current_user is None:
+                raise HTTPException(status_code=401, detail="Not authenticated")
             identifier = current_user.id
             role = current_user.role
 
         quota_info = await self.check_and_consume(identifier=identifier, role=role)
         request.state.rate_limit_info = quota_info
         return quota_info
+
+
+public_chatbot_ip_limiter = RateLimiter(
+    resource="chatbot_ask",
+    default_limit=5,
+    period_seconds=86400,
+    by_ip=True,
+)
+
+guest_chatbot_user_limiter = RateLimiter(
+    resource="chatbot_ask",
+    role_limits={
+        UserRole.GUEST: 10,
+        UserRole.GUEST_STUDENT: 10,
+    },
+    default_limit=10,
+    period_seconds=86400,
+    by_ip=False,
+)
+
+guest_ai_grader_ip_limiter = RateLimiter(
+    resource="ai_grader_guest",
+    default_limit=10,
+    period_seconds=86400,
+    by_ip=True,
+)

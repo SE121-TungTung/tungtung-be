@@ -13,7 +13,9 @@ from app.core.database import get_db, SessionLocal
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse, PaginationResponse
 from app.core.exceptions import APIException
+from app.core.rate_limit import guest_chatbot_user_limiter, public_chatbot_ip_limiter
 from app.dependencies import get_current_user, get_current_user_optional, get_current_admin_user, CommonQueryParams
+from app.models.user import UserRole
 
 from app.services.ai.chatbot_service import chatbot_service, normalize_audience
 from app.services.system.audit_log_service import audit_service
@@ -171,6 +173,23 @@ async def _process_upload_to_ai(
 
 # --- ENDPOINTS ---
 
+async def _enforce_chatbot_quota_if_guest(http_request: Request, current_user) -> tuple[object | None, object | None]:
+    if current_user is None:
+        forwarded = http_request.headers.get("X-Forwarded-For")
+        ip = forwarded.split(",")[0].strip() if forwarded else (http_request.client.host if http_request.client else "unknown")
+        await public_chatbot_ip_limiter.check_and_consume(identifier=ip, role=None)
+        return public_chatbot_ip_limiter, ip
+
+    if current_user.role in (UserRole.GUEST, UserRole.GUEST_STUDENT):
+        await guest_chatbot_user_limiter.check_and_consume(
+            identifier=current_user.id,
+            role=current_user.role,
+        )
+        return guest_chatbot_user_limiter, current_user.id
+
+    return None, None
+
+
 @router.post("/ask", response_model=ApiResponse[dict])
 async def chat_with_ai(
     request: UserChatRequest,
@@ -182,6 +201,7 @@ async def chat_with_ai(
     """
     real_role = current_user.role.value
     auth_header = http_request.headers.get("authorization")
+    limiter, identifier = await _enforce_chatbot_quota_if_guest(http_request, current_user)
 
     try:
         response = await chatbot_service.ask_bot(
@@ -195,7 +215,13 @@ async def chat_with_ai(
             simulate_429=request.simulate_429,
         )
         return ApiResponse(data=response)
+    except APIException:
+        if limiter and identifier is not None:
+            await limiter.rollback(identifier)
+        raise
     except Exception as e:
+        if limiter and identifier is not None:
+            await limiter.rollback(identifier)
         raise APIException(
             status_code=500,
             code="CHAT_ERROR",
@@ -213,6 +239,7 @@ async def chat_with_ai_stream(
     """
     real_role = current_user.role.value
     auth_header = http_request.headers.get("authorization")
+    limiter, identifier = await _enforce_chatbot_quota_if_guest(http_request, current_user)
 
     try:
         stream_gen = await chatbot_service.ask_bot_stream(
@@ -234,7 +261,13 @@ async def chat_with_ai_stream(
                     yield f"data: {json.dumps({'text': str(chunk)}, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(sse_wrapper(), media_type="text/event-stream")
+    except APIException:
+        if limiter and identifier is not None:
+            await limiter.rollback(identifier)
+        raise
     except Exception as e:
+        if limiter and identifier is not None:
+            await limiter.rollback(identifier)
         logger.error(f"Error in chat stream: {e}")
         raise APIException(
             status_code=500,
@@ -258,6 +291,7 @@ async def chat_with_ai_stream_get(
     real_role = current_user.role.value if current_user and hasattr(current_user, "role") else "guest"
     uid = str(current_user.id) if current_user and hasattr(current_user, "id") else None
     auth_header = http_request.headers.get("authorization")
+    limiter, identifier = await _enforce_chatbot_quota_if_guest(http_request, current_user)
     try:
         stream_gen = await chatbot_service.ask_bot_stream(
             message=message,
@@ -278,7 +312,13 @@ async def chat_with_ai_stream_get(
                     yield f"data: {json.dumps({'text': str(chunk)}, ensure_ascii=False)}\n\n"
 
         return StreamingResponse(sse_wrapper(), media_type="text/event-stream")
+    except APIException:
+        if limiter and identifier is not None:
+            await limiter.rollback(identifier)
+        raise
     except Exception as e:
+        if limiter and identifier is not None:
+            await limiter.rollback(identifier)
         logger.error(f"Error in GET chat stream: {e}")
         raise APIException(
             status_code=500,

@@ -62,7 +62,12 @@ def _check_class_access(current_user: User, class_obj: Class) -> None:
     )
     if is_teacher_or_ta:
         return
-    is_enrolled = any(str(e.student_id) == user_id_str for e in class_obj.enrollments)
+    is_enrolled = any(
+        str(e.student_id) == user_id_str
+        and e.status == EnrollmentStatus.ACTIVE
+        and e.deleted_at is None
+        for e in class_obj.enrollments
+    )
     if not is_enrolled:
         raise APIException(
             status_code=403,
@@ -131,7 +136,7 @@ async def create_class_post(
                 title=f"Lớp {class_obj.name} có {post_type_text}",
                 content=title,
                 priority="normal",
-                action_url=f"/student/class/{class_id}",
+                action_url="/student/class?tab=news",
                 channels=["in_app"],
                 notification_type="class_announcement",
             )
