@@ -5,6 +5,7 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from uuid import UUID
+import hashlib
 import logging
 import json
 
@@ -16,10 +17,12 @@ from app.core.exceptions import APIException
 from app.core.rate_limit import chatbot_user_limiter, public_chatbot_ip_limiter
 from app.dependencies import get_current_user, get_current_user_optional, get_current_admin_user, CommonQueryParams
 
+from app.services.ai.agent_tools_service import agent_tools_service
 from app.services.ai.chatbot_service import chatbot_service, normalize_audience
 from app.services.system.audit_log_service import audit_service
 from app.models.audit_log import AuditAction
 from app.models.chatbot_document import ChatbotDocument, DocCategory, DocStatus, DEFAULT_DOCUMENT_AUDIENCE
+from app.models.user import UserRole
 from app.schemas.ai.chatbot import (
     ChatbotDocumentResponse,
     ChatbotDocumentAudienceUpdate,
@@ -190,10 +193,19 @@ async def _enforce_chatbot_quota(http_request: Request, current_user) -> tuple[o
 _enforce_chatbot_quota_if_guest = _enforce_chatbot_quota
 
 
+async def _safe_build_catalog_snapshot(db: Session) -> Optional[dict]:
+    try:
+        return await agent_tools_service.build_public_catalog_snapshot(db)
+    except Exception as exc:
+        logger.warning(f"Failed building public catalog snapshot: {exc}")
+        return None
+
+
 @router.post("/ask", response_model=ApiResponse[dict])
 async def chat_with_ai(
     request: UserChatRequest,
     http_request: Request,
+    db: Session = Depends(get_db),
     current_user = Depends(get_current_user)
 ):
     """
@@ -202,6 +214,7 @@ async def chat_with_ai(
     real_role = current_user.role.value
     auth_header = http_request.headers.get("authorization")
     limiter, identifier = await _enforce_chatbot_quota_if_guest(http_request, current_user)
+    catalog_snapshot = await _safe_build_catalog_snapshot(db)
 
     try:
         response = await chatbot_service.ask_bot(
@@ -213,6 +226,7 @@ async def chat_with_ai(
             user_id=str(current_user.id),
             auth_token=auth_header,
             simulate_429=request.simulate_429,
+            catalog_snapshot=catalog_snapshot,
         )
         return ApiResponse(data=response)
     except APIException:
@@ -232,6 +246,7 @@ async def chat_with_ai(
 async def chat_with_ai_stream(
     request: UserChatRequest,
     http_request: Request,
+    db: Session = Depends(get_db),
     current_user = Depends(get_current_user)
 ):
     """
@@ -240,6 +255,7 @@ async def chat_with_ai_stream(
     real_role = current_user.role.value
     auth_header = http_request.headers.get("authorization")
     limiter, identifier = await _enforce_chatbot_quota_if_guest(http_request, current_user)
+    catalog_snapshot = await _safe_build_catalog_snapshot(db)
 
     try:
         stream_gen = await chatbot_service.ask_bot_stream(
@@ -251,6 +267,7 @@ async def chat_with_ai_stream(
             user_id=str(current_user.id),
             auth_token=auth_header,
             simulate_429=request.simulate_429,
+            catalog_snapshot=catalog_snapshot,
         )
 
         async def sse_wrapper():
@@ -282,6 +299,7 @@ async def chat_with_ai_stream_get(
     retrieval_mode: str = Query("hybrid_rerank", description="Chế độ truy xuất: standard | hybrid | hybrid_rerank"),
     top_k: int = Query(4, description="Số đoạn ngữ cảnh lấy sau Rerank"),
     simulate_429: bool = Query(False, description="Giả lập lỗi 429 để kiểm thử cơ chế fallback"),
+    db: Session = Depends(get_db),
     current_user = Depends(get_current_user_optional)
 ):
     """
@@ -292,6 +310,12 @@ async def chat_with_ai_stream_get(
     uid = str(current_user.id) if current_user and hasattr(current_user, "id") else None
     auth_header = http_request.headers.get("authorization")
     limiter, identifier = await _enforce_chatbot_quota_if_guest(http_request, current_user)
+    client_key = None
+    if current_user is None:
+        forwarded = http_request.headers.get("X-Forwarded-For")
+        ip = forwarded.split(",")[0].strip() if forwarded else (http_request.client.host if http_request.client else "unknown")
+        client_key = f"ip:{hashlib.sha256(ip.encode()).hexdigest()[:16]}"
+    catalog_snapshot = await _safe_build_catalog_snapshot(db)
     try:
         stream_gen = await chatbot_service.ask_bot_stream(
             message=message,
@@ -302,6 +326,8 @@ async def chat_with_ai_stream_get(
             user_id=uid,
             auth_token=auth_header,
             simulate_429=simulate_429,
+            client_key=client_key,
+            catalog_snapshot=catalog_snapshot,
         )
 
         async def sse_wrapper():
@@ -814,20 +840,35 @@ async def update_document(
 # SCRUM-94: INTERNAL AGENT READ TOOLS FOR STUDENT
 # ============================================================
 
-def _resolve_agent_student_user(
+def _verify_internal_agent_key(request: Request) -> None:
+    """Validate internal x-api-key header for Chatbot Agent tool calls."""
+    from app.core import config as app_config
+
+    internal_key = request.headers.get("x-api-key")
+    expected_key = app_config.settings.CHATBOT_API_KEY
+    if not internal_key or not expected_key or internal_key != expected_key:
+        raise APIException(
+            status_code=403,
+            code="AGENT_TOOL_FORBIDDEN",
+            message="Truy cập công cụ Agent bị từ chối: thiếu hoặc sai khóa nội bộ.",
+        )
+
+
+def _resolve_agent_user(
     request: Request,
     db: Session,
     current_user_opt = None,
+    allowed_roles: Optional[set[UserRole]] = None,
 ):
     """
     Xác thực yêu cầu gọi công cụ Agent:
     1. Nếu gọi nội bộ từ `tungtung-chatbot` kèm `x-api-key` hợp lệ và `x-agent-user-id`,
        lấy thông tin User theo `x-agent-user-id` (không tin tham số từ LLM).
     2. Hoặc xác thực qua JWT Bearer token (`current_user_opt`).
-    3. Bắt buộc user phải mang vai trò `student`.
+    3. Kiểm tra User chưa bị xóa mềm (`deleted_at is None`) và thuộc `allowed_roles` (nếu có).
     """
     from app.core import config as app_config
-    from app.models.user import User, UserRole
+    from app.models.user import User
 
     internal_key = request.headers.get("x-api-key")
     expected_key = app_config.settings.CHATBOT_API_KEY
@@ -846,24 +887,84 @@ def _resolve_agent_student_user(
             user_obj = None
 
     if user_obj is None and current_user_opt is not None:
-        user_obj = current_user_opt
+        if getattr(current_user_opt, "deleted_at", None) is None:
+            user_obj = current_user_opt
 
     if user_obj is None:
         raise APIException(
             status_code=401,
             code="AGENT_TOOL_UNAUTHORIZED",
-            message="Không xác định được danh tính học viên cho công cụ Agent.",
+            message="Không xác định được danh tính người dùng cho công cụ Agent.",
         )
 
-    role_val = user_obj.role.value if hasattr(user_obj.role, "value") else str(user_obj.role)
-    if role_val != UserRole.STUDENT.value:
-        raise APIException(
-            status_code=403,
-            code="AGENT_TOOL_FORBIDDEN_ROLE",
-            message="Công cụ Agent chỉ được phép truy xuất dữ liệu của học viên (student).",
-        )
+    if allowed_roles is not None:
+        allowed_values = {
+            r.value if hasattr(r, "value") else str(r)
+            for r in allowed_roles
+        }
+        role_val = user_obj.role.value if hasattr(user_obj.role, "value") else str(user_obj.role)
+        if role_val not in allowed_values:
+            raise APIException(
+                status_code=403,
+                code="AGENT_TOOL_FORBIDDEN_ROLE",
+                message="Vai trò người dùng không được phép truy cập công cụ Agent này.",
+            )
 
     return user_obj
+
+
+def _resolve_agent_student_user(
+    request: Request,
+    db: Session,
+    current_user_opt = None,
+):
+    """Thin wrapper requiring UserRole.STUDENT for student-only Agent tools."""
+    return _resolve_agent_user(
+        request,
+        db,
+        current_user_opt=current_user_opt,
+        allowed_roles={UserRole.STUDENT},
+    )
+
+
+@router.get("/agent-tools/public/courses", response_model=ApiResponse[dict])
+async def agent_tool_get_public_courses(
+    request: Request,
+    level: Optional[str] = Query(None, description="Trình độ khóa học"),
+    course_type: Optional[str] = Query(None, description="Loại khóa học"),
+    keyword: Optional[str] = Query(None, description="Từ khóa tìm kiếm"),
+    db: Session = Depends(get_db),
+):
+    """Công cụ Agent công khai: Lấy danh sách khóa học đang hoạt động."""
+    _verify_internal_agent_key(request)
+    data = await agent_tools_service.get_active_courses_catalog(
+        db=db,
+        level=level,
+        course_type=course_type,
+        keyword=keyword,
+    )
+    return ApiResponse(data=data)
+
+
+@router.get("/agent-tools/public/open-classes", response_model=ApiResponse[dict])
+async def agent_tool_get_public_open_classes(
+    request: Request,
+    course_id: Optional[str] = Query(None, description="UUID khóa học"),
+    level: Optional[str] = Query(None, description="Trình độ khóa học"),
+    is_online: Optional[bool] = Query(None, description="Lọc lớp học trực tuyến"),
+    keyword: Optional[str] = Query(None, description="Từ khóa tìm kiếm"),
+    db: Session = Depends(get_db),
+):
+    """Công cụ Agent công khai: Lấy danh sách lớp học đang mở tuyển sinh."""
+    _verify_internal_agent_key(request)
+    data = await agent_tools_service.get_open_classes_catalog(
+        db=db,
+        course_id=course_id,
+        level=level,
+        is_online=is_online,
+        keyword=keyword,
+    )
+    return ApiResponse(data=data)
 
 
 def _get_student_enrolled_class_ids(db: Session, student_id: UUID) -> List[UUID]:
@@ -1313,4 +1414,159 @@ async def agent_tool_summarize_class_posts(
             "posts": post_items,
         }
     )
+
+
+# ============================================================
+# PHASE B: PERSONAL PROGRESS AGENT TOOLS (FREEMIUM & STUDENT)
+# ============================================================
+
+
+@router.get("/agent-tools/me/quota-status", response_model=ApiResponse[dict])
+async def agent_tool_get_my_quota_status(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user_optional),
+):
+    """Công cụ Agent: Kiểm tra hạn mức sử dụng của tài khoản (không tiêu tốn quota)."""
+    user = _resolve_agent_user(
+        request,
+        db,
+        current_user,
+        allowed_roles={UserRole.GUEST, UserRole.GUEST_STUDENT, UserRole.STUDENT},
+    )
+    data = await agent_tools_service.get_user_quota_status(db=db, user=user)
+    return ApiResponse(data=data)
+
+
+@router.get("/agent-tools/me/test-attempts", response_model=ApiResponse[dict])
+async def agent_tool_get_my_test_attempts(
+    request: Request,
+    limit: int = Query(5, ge=1, le=10, description="Số lượt thi gần nhất cần lấy (1-10)"),
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user_optional),
+):
+    """Công cụ Agent: Lấy tóm tắt lịch sử làm bài kiểm tra của người dùng."""
+    user = _resolve_agent_user(
+        request,
+        db,
+        current_user,
+        allowed_roles={UserRole.GUEST, UserRole.GUEST_STUDENT, UserRole.STUDENT},
+    )
+    data = agent_tools_service.get_user_test_attempts_summary(db=db, user=user, limit=limit)
+    return ApiResponse(data=data)
+
+
+@router.get("/agent-tools/me/flashcard-progress", response_model=ApiResponse[dict])
+async def agent_tool_get_my_flashcard_progress(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user_optional),
+):
+    """Công cụ Agent: Lấy tiến độ học Flashcard FSRS của người dùng."""
+    user = _resolve_agent_user(
+        request,
+        db,
+        current_user,
+        allowed_roles={UserRole.GUEST, UserRole.GUEST_STUDENT, UserRole.STUDENT},
+    )
+    data = agent_tools_service.get_user_flashcard_progress(db=db, user=user)
+    return ApiResponse(data=data)
+
+
+@router.get("/agent-tools/me/invoices-summary", response_model=ApiResponse[dict])
+async def agent_tool_get_my_invoices_summary(
+    request: Request,
+    limit: int = Query(10, ge=1, le=10, description="Số hóa đơn gần nhất cần lấy (1-10)"),
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user_optional),
+):
+    """Công cụ Agent: Lấy tóm tắt hóa đơn học phí (chỉ dành cho học viên chính thức)."""
+    student = _resolve_agent_user(
+        request,
+        db,
+        current_user,
+        allowed_roles={UserRole.STUDENT},
+    )
+    data = agent_tools_service.get_student_invoices_summary(db=db, student=student, limit=limit)
+    return ApiResponse(data=data)
+
+
+@router.get("/agent-tools/me/roadmap-today", response_model=ApiResponse[dict])
+async def agent_tool_get_my_roadmap_today(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user_optional),
+):
+    """Công cụ Agent: Lấy lộ trình học tập cá nhân hóa hôm nay (chỉ dành cho học viên chính thức)."""
+    student = _resolve_agent_user(
+        request,
+        db,
+        current_user,
+        allowed_roles={UserRole.STUDENT},
+    )
+    data = agent_tools_service.get_student_roadmap_today(db=db, student=student)
+    return ApiResponse(data=data)
+
+
+# ============================================================
+# PHASE C: TEACHER / TA & ADMIN OPERATIONAL AGENT TOOLS
+# ============================================================
+
+
+@router.get("/agent-tools/teacher/schedule", response_model=ApiResponse[dict])
+async def agent_tool_get_teacher_schedule(
+    request: Request,
+    date_from: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    date_to: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user_optional),
+):
+    """Công cụ Agent: Lấy lịch giảng dạy theo phạm vi lớp của giáo viên / trợ giảng."""
+    staff = _resolve_agent_user(
+        request,
+        db,
+        current_user,
+        allowed_roles={UserRole.TEACHER, UserRole.TA},
+    )
+    data = agent_tools_service.get_teacher_schedule(
+        db=db,
+        staff=staff,
+        date_from=date_from,
+        date_to=date_to,
+    )
+    return ApiResponse(data=data)
+
+
+@router.get("/agent-tools/teacher/pending-grading", response_model=ApiResponse[dict])
+async def agent_tool_get_teacher_pending_grading(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user_optional),
+):
+    """Công cụ Agent: Lấy số lượng bài thi tự luận chờ chấm của giáo viên / trợ giảng (không chứa PII)."""
+    staff = _resolve_agent_user(
+        request,
+        db,
+        current_user,
+        allowed_roles={UserRole.TEACHER, UserRole.TA},
+    )
+    data = agent_tools_service.get_teacher_pending_grading(db=db, staff=staff)
+    return ApiResponse(data=data)
+
+
+@router.get("/agent-tools/admin/operations-summary", response_model=ApiResponse[dict])
+async def agent_tool_get_admin_operations_summary(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user_optional),
+):
+    """Công cụ Agent: Tổng hợp chỉ số vận hành trung tâm dạng aggregate cho quản trị viên (zero PII)."""
+    admin = _resolve_agent_user(
+        request,
+        db,
+        current_user,
+        allowed_roles={UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN},
+    )
+    data = agent_tools_service.get_admin_operations_summary(db=db, admin=admin)
+    return ApiResponse(data=data)
 

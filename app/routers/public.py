@@ -3,7 +3,9 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from pydantic import BaseModel
+import hashlib
 import json
+import logging
 
 from app.core.database import get_db
 from app.models.academic import Course, Class, CourseStatus, ClassStatus
@@ -20,9 +22,12 @@ from app.core.rate_limit import (
     guest_ai_grader_ip_limiter,
     public_chatbot_ip_limiter,
 )
+from app.services.ai.agent_tools_service import agent_tools_service
 from app.services.ai.chatbot_service import chatbot_service
 from app.services.test.test_attempt_service import attempt_service
 from app.dependencies import get_current_user_optional
+
+logger = logging.getLogger(__name__)
 
 
 class PublicChatRequest(BaseModel):
@@ -36,7 +41,14 @@ router = APIRouter(prefix="/public", tags=["Public"])
 
 @router.get("/courses", response_model=ApiResponse[List[PublicCourseResponse]])
 def get_public_courses(db: Session = Depends(get_db)):
-    courses = db.query(Course).filter(Course.status == CourseStatus.ACTIVE).all()
+    courses = (
+        db.query(Course)
+        .filter(
+            Course.status == CourseStatus.ACTIVE,
+            Course.deleted_at.is_(None),
+        )
+        .all()
+    )
 
     data = []
     for c in courses:
@@ -60,7 +72,9 @@ def get_public_open_classes(db: Session = Depends(get_db)):
         db.query(Class)
         .join(Course, Class.course_id == Course.id)
         .filter(Class.status == ClassStatus.OPEN)
+        .filter(Class.deleted_at.is_(None))
         .filter(Course.status == CourseStatus.ACTIVE)
+        .filter(Course.deleted_at.is_(None))
         .all()
     )
 
@@ -183,13 +197,28 @@ async def get_public_quota(
     )
 
 
+async def _safe_build_catalog_snapshot(db: Session) -> Optional[dict]:
+    try:
+        return await agent_tools_service.build_public_catalog_snapshot(db)
+    except Exception as exc:
+        logger.warning(f"Failed building public catalog snapshot: {exc}")
+        return None
+
+
 @router.post("/chatbot/ask", response_model=ApiResponse[dict])
 async def public_chat_with_ai(
     request: Request,
     payload: PublicChatRequest,
-    current_user: User | None = Depends(get_current_user_optional)
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_current_user_optional),
 ):
     limiter, identifier, role_label = await _check_and_increment_public_quota(request, current_user)
+    client_key = (
+        f"ip:{hashlib.sha256(_extract_client_ip(request).encode()).hexdigest()[:16]}"
+        if current_user is None
+        else None
+    )
+    catalog_snapshot = await _safe_build_catalog_snapshot(db)
 
     try:
         response = await chatbot_service.ask_bot(
@@ -197,6 +226,10 @@ async def public_chat_with_ai(
             user_role=role_label,
             history=payload.history,
             retrieval_mode=payload.retrieval_mode,
+            user_id=str(current_user.id) if current_user else None,
+            auth_token=request.headers.get("authorization"),
+            client_key=client_key,
+            catalog_snapshot=catalog_snapshot,
         )
         return ApiResponse(data=response)
     except Exception as e:
@@ -209,9 +242,16 @@ async def public_chat_with_ai(
 async def public_chat_with_ai_stream(
     request: Request,
     payload: PublicChatRequest,
-    current_user: User | None = Depends(get_current_user_optional)
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_current_user_optional),
 ):
     limiter, identifier, role_label = await _check_and_increment_public_quota(request, current_user)
+    client_key = (
+        f"ip:{hashlib.sha256(_extract_client_ip(request).encode()).hexdigest()[:16]}"
+        if current_user is None
+        else None
+    )
+    catalog_snapshot = await _safe_build_catalog_snapshot(db)
 
     try:
         stream_gen = await chatbot_service.ask_bot_stream(
@@ -219,6 +259,10 @@ async def public_chat_with_ai_stream(
             user_role=role_label,
             history=payload.history,
             retrieval_mode=payload.retrieval_mode,
+            user_id=str(current_user.id) if current_user else None,
+            auth_token=request.headers.get("authorization"),
+            client_key=client_key,
+            catalog_snapshot=catalog_snapshot,
         )
 
         async def sse_wrapper():

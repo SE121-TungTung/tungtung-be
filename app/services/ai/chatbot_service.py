@@ -102,6 +102,8 @@ class ChatbotService:
         user_id: str | None = None,
         auth_token: str | None = None,
         simulate_429: bool = False,
+        client_key: str | None = None,
+        catalog_snapshot: dict | None = None,
     ):
         """
         Gửi tin nhắn sang Chatbot Service (trả về reply, danh sách sources trích dẫn, ui_actions và tool_calls).
@@ -132,6 +134,10 @@ class ChatbotService:
             "auth_token": auth_token,
             "simulate_429": simulate_429,
         }
+        if client_key is not None:
+            payload["client_key"] = client_key
+        if catalog_snapshot is not None:
+            payload["catalog_snapshot"] = catalog_snapshot
 
         async with httpx.AsyncClient() as client:
             try:
@@ -139,7 +145,7 @@ class ChatbotService:
                     url,
                     json=payload,
                     headers=self._internal_headers(),
-                    timeout=30.0,
+                    timeout=45.0,
                 )
 
                 if response.status_code != 200:
@@ -161,6 +167,8 @@ class ChatbotService:
         user_id: str | None = None,
         auth_token: str | None = None,
         simulate_429: bool = False,
+        client_key: str | None = None,
+        catalog_snapshot: dict | None = None,
     ):
         """
         Gửi tin nhắn dạng stream (SSE) sang Chatbot Service, bảo toàn cả token text,
@@ -186,12 +194,16 @@ class ChatbotService:
             "auth_token": auth_token,
             "simulate_429": simulate_429,
         }
+        if client_key is not None:
+            payload["client_key"] = client_key
+        if catalog_snapshot is not None:
+            payload["catalog_snapshot"] = catalog_snapshot
 
         async def stream_generator():
             headers = self._internal_headers()
             async with httpx.AsyncClient() as client:
                 try:
-                    async with client.stream("POST", url, json=payload, headers=headers, timeout=30.0) as response:
+                    async with client.stream("POST", url, json=payload, headers=headers, timeout=60.0) as response:
                         if response.status_code != 200:
                             logger.error(f"Chatbot Stream Error: Status {response.status_code}")
                             yield {"text": "Xin lỗi, Chatbot đang gặp sự cố kỹ thuật stream."}
