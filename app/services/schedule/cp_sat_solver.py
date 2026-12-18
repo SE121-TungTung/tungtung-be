@@ -797,7 +797,7 @@ class CPSATScheduleSolver:
                     abs_s = tau(d, s_min, ref_date)
                     dur = e_min - s_min
                     for t_obj in cand_teachers:
-                        dummy_t = SessionAssignment(cid, s_idx, t_obj.teacher_id, d, s_min, e_min, uuid.UUID(int=0), t_slots)
+                        dummy_t = SessionAssignment(cid, s_idx, t_obj.teacher_id, d, s_min, e_min, UUID(int=0), t_slots)
                         if any(_window_blocks_assignment(w, dummy_t, self.op_hours) for w in t_obj.unavailability_windows):
                             continue
                         for r_obj in cand_rooms:
