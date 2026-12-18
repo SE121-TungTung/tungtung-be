@@ -68,16 +68,39 @@ class _FirstSolutionCallback(cp_model.CpSolverSolutionCallback):
     def __init__(
         self,
         start_time: float,
-        candidates: Optional[List[Tuple[cp_model.IntVar, SessionAssignment, int]]] = None,
+        session_bundles: Optional[List[Dict[str, Any]]] = None,
+        fixed_records: Optional[List[SessionAssignment]] = None,
         capture_assignments: bool = True,
     ):
         super().__init__()
         self._start_time = start_time
-        self._candidates = candidates or []
+        self._session_bundles = session_bundles or []
+        self._fixed_records = fixed_records or []
         self._capture_assignments = capture_assignments
         self.time_to_first_feasible: Optional[float] = None
         self.solution_count = 0
         self.raw_points: List[Dict[str, Any]] = []
+
+    def _extract_assignments(self) -> List[SessionAssignment]:
+        out: List[SessionAssignment] = list(self._fixed_records)
+        for b in self._session_bundles:
+            chosen_tid = next(tid for tid, uv in b["u_vars"].items() if self.BooleanValue(uv))
+            chosen_rid = next(rid for rid, vv in b["v_vars"].items() if self.BooleanValue(vv))
+            chosen_dt = next(dt for dt, wv in b["w_vars"].items() if self.BooleanValue(wv))
+            d, s_min, e_min, t_slots = chosen_dt
+            out.append(
+                SessionAssignment(
+                    class_id=b["cid"],
+                    session_index=b["s_idx"],
+                    teacher_id=chosen_tid,
+                    session_date=d,
+                    start_minute=s_min,
+                    end_minute=e_min,
+                    room_id=chosen_rid,
+                    time_slots=list(t_slots),
+                )
+            )
+        return out
 
     def on_solution_callback(self) -> None:
         self.solution_count += 1
@@ -87,8 +110,8 @@ class _FirstSolutionCallback(cp_model.CpSolverSolutionCallback):
         obj_internal = float(self.ObjectiveValue()) / OBJ_SCALE
         if not self.raw_points or obj_internal < self.raw_points[-1]["obj_internal"] - 1e-9:
             assigns = None
-            if self._capture_assignments and self._candidates:
-                assigns = [tpl for x, tpl, _ in self._candidates if self.BooleanValue(x)]
+            if self._capture_assignments and self._session_bundles:
+                assigns = self._extract_assignments()
             self.raw_points.append({
                 "t_s": round(t_s, 4),
                 "obj_internal": obj_internal,
@@ -262,39 +285,26 @@ class CPSATScheduleSolver:
                         opts.append((s_min, e_min, [s_num]))
         return opts
 
-    def solve_csop(
+    def _build_csop_model(
         self,
-        max_time_in_seconds: Optional[float] = None,
         warm_start: Optional[List[SessionAssignment]] = None,
         fixed_assignments: Optional[List[SessionAssignment]] = None,
         free_session_keys: Optional[Set[Tuple[UUID, int]]] = None,
-    ) -> SolverResult:
+    ) -> Dict[str, Any]:
         """
-        Build and solve the 5D CSOP CP-SAT model.
-
-        Args:
-            max_time_in_seconds: Wall-clock time limit.
-            warm_start: Optional initial solution hints (HYBRID_SEQ).
-            fixed_assignments: Optional locked sessions for LNS Fix-and-Optimize (HYBRID_SEL).
-            free_session_keys: Set of (class_id, session_index) allowed to move in LNS.
+        Build factored CP-SAT model (Level 2 equivalence encoding, Section 5.5):
+        u[s, q] (teacher), v[s, r] (room), w[s, d, h] (date+start_minute), S_s (start IntVar).
         """
-        t_start = _time.perf_counter()
-        time_limit = float(max_time_in_seconds or self.config.time_limit_seconds or 30.0)
         all_dates = self._all_dates()
-        if not self.classes or not self.rooms or not self.teachers or not all_dates:
-            return SolverResult(solver_status="INFEASIBLE", runtime_total=0.0)
-
         ref_date = all_dates[0]
         num_weeks = max(1, (len(all_dates) + 6) // 7)
 
-        # Build session requirements (s = (class_id, session_index))
         session_keys: List[Tuple[UUID, int]] = []
         for cid, cls in self.classes.items():
             total = max(1, cls.sessions_per_week * num_weeks)
             for idx in range(total):
                 session_keys.append((cid, idx))
 
-        # Fixed assignment lookup for LNS
         fixed_map: Dict[Tuple[UUID, int], SessionAssignment] = {}
         if fixed_assignments and free_session_keys is not None:
             for a in fixed_assignments:
@@ -302,20 +312,16 @@ class CPSATScheduleSolver:
                 if key not in free_session_keys:
                     fixed_map[key] = a
 
-        # Warm-start lookup
         hint_map: Dict[Tuple[UUID, int], SessionAssignment] = {}
         if warm_start:
             for a in warm_start:
                 hint_map[(a.class_id, a.session_index)] = a
 
         model = cp_model.CpModel()
-
-        # Interval collectors for AddNoOverlap
         teacher_intervals: Dict[UUID, List[cp_model.IntervalVar]] = defaultdict(list)
         room_intervals: Dict[UUID, List[cp_model.IntervalVar]] = defaultdict(list)
         group_intervals: Dict[str, List[cp_model.IntervalVar]] = defaultdict(list)
 
-        # Workload & quota collectors
         teacher_day_terms: Dict[Tuple[UUID, date], List[Tuple[cp_model.IntVar, int]]] = defaultdict(list)
         teacher_week_terms: Dict[Tuple[UUID, Tuple[int, int]], List[Tuple[cp_model.IntVar, int]]] = defaultdict(list)
         class_type_terms: Dict[Tuple[UUID, str], List[cp_model.IntVar]] = defaultdict(list)
@@ -323,11 +329,12 @@ class CPSATScheduleSolver:
         class_start_vars: Dict[Tuple[UUID, int], List[cp_model.IntVar]] = defaultdict(list)
         teacher_day_active_vars: Dict[Tuple[UUID, date], List[cp_model.IntVar]] = defaultdict(list)
 
-        # Decision tuples: (x_var, SessionAssignment_template, soft_cost_int)
-        candidates: List[Tuple[cp_model.IntVar, SessionAssignment, int]] = []
-        session_vars: Dict[Tuple[UUID, int], List[cp_model.IntVar]] = defaultdict(list)
+        session_bundles: List[Dict[str, Any]] = []
+        fixed_records: List[SessionAssignment] = []
+        obj_terms: List[Any] = []
+        n_bool_vars = 0
+        p_stab_vars_when_w_stab_0 = 0
 
-        # Precompute baseline lookup for P_stab
         baseline_map: Dict[Tuple[str, str], Tuple[int, str]] = {}
         if self.config.w_stab > 0 and self.config.baseline_assignments:
             for b in self.config.baseline_assignments:
@@ -337,12 +344,13 @@ class CPSATScheduleSolver:
                 )
 
         n_sessions = max(1, len(session_keys))
+        cap_scale = self.config.w_cap * OBJ_SCALE / n_sessions
+        pref_half_scale = int(round(0.5 * self.config.w_pref * OBJ_SCALE / n_sessions))
 
         for skey in session_keys:
             cid, s_idx = skey
             cls = self.classes[cid]
 
-            # If locked by LNS, create a single fixed option
             if skey in fixed_map:
                 fa = fixed_map[skey]
                 x = model.NewConstant(1)
@@ -368,18 +376,15 @@ class CPSATScheduleSolver:
                 class_type_terms[(cid, t_type)].append(x)
                 class_day_vars[(cid, fa.session_date)].append(x)
                 teacher_day_active_vars[(fa.teacher_id, fa.session_date)].append(x)
-                candidates.append((x, fa, 0))
-                session_vars[skey].append(x)
+                fixed_records.append(fa)
                 continue
 
-            # Eligible dates (HC2 weekly_pattern)
             if cls.weekly_pattern and cls.weekly_pattern in WEEKLY_PATTERN_DAYS:
                 allowed_wd = set(WEEKLY_PATTERN_DAYS[cls.weekly_pattern])
                 cand_dates = [d for d in all_dates if d.weekday() in allowed_wd]
             else:
                 cand_dates = all_dates
 
-            # Eligible rooms (HC5 status + HC7 capacity, room_type, equipment)
             req_eq = set(cls.required_equipment)
             cand_rooms = [
                 r for r in self.rooms.values()
@@ -388,139 +393,194 @@ class CPSATScheduleSolver:
                 and (not cls.required_room_type or r.room_type == cls.required_room_type)
                 and (not req_eq or req_eq.issubset(set(r.equipment)))
             ]
-
-            # Eligible teachers (HC4)
-            cand_teachers = [
-                self.teachers[tid] for tid in cls.eligible_teacher_ids if tid in self.teachers
-            ]
-
-            # Eligible time windows (HC8)
+            cand_teachers = [self.teachers[tid] for tid in cls.eligible_teacher_ids if tid in self.teachers]
             cand_times = self._candidate_time_options(cls)
 
+            cand_day_times: List[Tuple[date, int, int, List[int]]] = []
             for d in cand_dates:
                 d_name = DAYS[d.weekday()]
                 for s_min, e_min, t_slots in cand_times:
                     class_blocked = False
                     for u in cls.unavailable_slots:
                         if str(u.get("day", "")).lower() == d_name:
-                            win = UnavailabilityWindow(
-                                day_of_week=d.weekday(),
-                                blocked_slots=u.get("slots") or None,
-                            )
+                            win = UnavailabilityWindow(day_of_week=d.weekday(), blocked_slots=u.get("slots") or None)
                             dummy_c = SessionAssignment(cid, s_idx, cid, d, s_min, e_min, cid, t_slots)
                             if _window_blocks_assignment(win, dummy_c, self.op_hours):
                                 class_blocked = True
                                 break
-                    if class_blocked:
-                        continue
+                    if not class_blocked:
+                        cand_day_times.append((d, s_min, e_min, t_slots))
 
-                    abs_s = tau(d, s_min, ref_date)
-                    dur = e_min - s_min
+            if not cand_rooms or not cand_teachers or not cand_day_times:
+                return {"infeasible": True, "n_sessions": len(session_keys), "num_weeks": num_weeks}
 
-                    for t_obj in cand_teachers:
-                        dummy_t = SessionAssignment(cid, s_idx, t_obj.teacher_id, d, s_min, e_min, cid, t_slots)
-                        if any(_window_blocks_assignment(w, dummy_t, self.op_hours) for w in t_obj.unavailability_windows):
-                            continue
+            dur = cand_day_times[0][2] - cand_day_times[0][1]
+            ha = hint_map.get(skey)
 
-                        for r_obj in cand_rooms:
-                            dummy_r = SessionAssignment(cid, s_idx, t_obj.teacher_id, d, s_min, e_min, r_obj.room_id, t_slots)
-                            if any(_window_blocks_assignment(w, dummy_r, self.op_hours) for w in r_obj.unavailability_windows):
-                                continue
+            # 1) Teacher decision vars u[s, q]
+            u_vars: Dict[UUID, cp_model.IntVar] = {}
+            for t_obj in cand_teachers:
+                uv = model.NewBoolVar(f"u_{cid}_{s_idx}_{t_obj.teacher_id}")
+                n_bool_vars += 1
+                u_vars[t_obj.teacher_id] = uv
+                class_type_terms[(cid, t_obj.teacher_type)].append(uv)
+                if ha is not None:
+                    model.AddHint(uv, 1 if ha.teacher_id == t_obj.teacher_id else 0)
+            model.AddExactlyOne(list(u_vars.values()))
 
-                            var_name = f"x_{cid}_{s_idx}_{t_obj.teacher_id}_{d.isoformat()}_{s_min}_{r_obj.room_id}"
-                            x = model.NewBoolVar(var_name)
+            # 2) Room decision vars v[s, r]
+            v_vars: Dict[UUID, cp_model.IntVar] = {}
+            for r_obj in cand_rooms:
+                vv = model.NewBoolVar(f"v_{cid}_{s_idx}_{r_obj.room_id}")
+                n_bool_vars += 1
+                v_vars[r_obj.room_id] = vv
+                if self.config.w_cap > 0:
+                    cap_waste = max(0, r_obj.capacity - cls.current_students) / max(1, r_obj.capacity)
+                    c_cost = int(round(cap_waste * cap_scale))
+                    if c_cost > 0:
+                        obj_terms.append(vv * c_cost)
+                if ha is not None:
+                    model.AddHint(vv, 1 if ha.room_id == r_obj.room_id else 0)
+            model.AddExactlyOne(list(v_vars.values()))
 
-                            # Warm-start hint
-                            if skey in hint_map:
-                                ha = hint_map[skey]
-                                is_match = (
-                                    ha.teacher_id == t_obj.teacher_id
-                                    and ha.session_date == d
-                                    and ha.start_minute == s_min
-                                    and ha.room_id == r_obj.room_id
-                                )
-                                model.AddHint(x, 1 if is_match else 0)
+            # 3) Date-time decision vars w[s, d, h]
+            w_vars: Dict[Tuple[date, int, int, Tuple[int, ...]], cp_model.IntVar] = {}
+            by_day_w: Dict[date, List[cp_model.IntVar]] = defaultdict(list)
+            by_start_w: Dict[int, List[cp_model.IntVar]] = defaultdict(list)
+            abs_vals_set: Set[int] = set()
+            s_expr_terms: List[Any] = []
+            cls_pref_terms: List[Any] = []
+            period_mismatch_w: Dict[str, List[cp_model.IntVar]] = defaultdict(list)
 
-                            # Optional interval vars for HC3, HC4, HC6
-                            t_iv = model.NewOptionalIntervalVar(abs_s, dur, abs_s + dur, x, f"ti_{var_name}")
-                            teacher_intervals[t_obj.teacher_id].append(t_iv)
+            for d, s_min, e_min, t_slots in cand_day_times:
+                dt_key = (d, s_min, e_min, tuple(t_slots))
+                wv = model.NewBoolVar(f"w_{cid}_{s_idx}_{d.isoformat()}_{s_min}")
+                n_bool_vars += 1
+                w_vars[dt_key] = wv
+                by_day_w[d].append(wv)
+                by_start_w[s_min].append(wv)
 
-                            buf = r_obj.changeover_buffer_minutes
-                            r_iv = model.NewOptionalIntervalVar(abs_s, dur + buf, abs_s + dur + buf, x, f"ri_{var_name}")
-                            room_intervals[r_obj.room_id].append(r_iv)
+                abs_s = tau(d, s_min, ref_date)
+                abs_vals_set.add(abs_s)
+                s_expr_terms.append(wv * abs_s)
 
-                            g_iv = model.NewOptionalIntervalVar(abs_s, dur, abs_s + dur, x, f"gi_{var_name}")
-                            group_intervals[f"class:{cid}"].append(g_iv)
-                            for gid in cls.shared_student_group_ids:
-                                group_intervals[f"group:{gid}"].append(g_iv)
+                if ha is not None:
+                    model.AddHint(wv, 1 if (ha.session_date == d and ha.start_minute == s_min) else 0)
 
-                            teacher_day_terms[(t_obj.teacher_id, d)].append((x, dur))
-                            iso = d.isocalendar()
-                            teacher_week_terms[(t_obj.teacher_id, (iso[0], iso[1]))].append((x, dur))
-                            class_type_terms[(cid, t_obj.teacher_type)].append(x)
-                            class_day_vars[(cid, d)].append(x)
-                            class_start_vars[(cid, s_min)].append(x)
-                            teacher_day_active_vars[(t_obj.teacher_id, d)].append(x)
+                dummy_t = SessionAssignment(cid, s_idx, cid, d, s_min, e_min, UUID(int=0), t_slots)
+                for t_obj in cand_teachers:
+                    if any(_window_blocks_assignment(win, dummy_t, self.op_hours) for win in t_obj.unavailability_windows):
+                        model.Add(u_vars[t_obj.teacher_id] + wv <= 1)
+                for r_obj in cand_rooms:
+                    if any(_window_blocks_assignment(win, dummy_t, self.op_hours) for win in r_obj.unavailability_windows):
+                        model.Add(v_vars[r_obj.room_id] + wv <= 1)
 
-                            # Precompute linear soft cost for (P_pref, P_cap, P_stab)
-                            mid = (s_min + e_min) / 2.0
-                            pref_mm = 0.0
-                            if cls.preferred_time_period and cls.preferred_time_period in PERIOD_MINUTE_RANGES:
-                                lo, hi = PERIOD_MINUTE_RANGES[cls.preferred_time_period]
-                                if not (lo <= mid <= hi):
-                                    pref_mm += 0.5
-                            if cls.preferred_slots:
-                                matched = any(
-                                    str(ps.get("day", "")).lower() == d_name
-                                    and (not ps.get("slots") or any(sl in ps["slots"] for sl in t_slots))
-                                    for ps in cls.preferred_slots
-                                )
-                                if not matched:
-                                    pref_mm += 0.5
-                            if t_obj.preferred_time_period and t_obj.preferred_time_period in PERIOD_MINUTE_RANGES:
-                                lo, hi = PERIOD_MINUTE_RANGES[t_obj.preferred_time_period]
-                                if not (lo <= mid <= hi):
-                                    pref_mm += 0.5
-                            pref_mm = min(1.0, pref_mm)
+                if self.config.w_pref > 0:
+                    mid = (s_min + e_min) / 2.0
+                    d_name = DAYS[d.weekday()]
+                    cls_half = 0
+                    if cls.preferred_time_period and cls.preferred_time_period in PERIOD_MINUTE_RANGES:
+                        lo, hi = PERIOD_MINUTE_RANGES[cls.preferred_time_period]
+                        if not (lo <= mid <= hi):
+                            cls_half += 1
+                    if cls.preferred_slots:
+                        matched = any(
+                            str(ps.get("day", "")).lower() == d_name
+                            and (not ps.get("slots") or any(sl in ps["slots"] for sl in t_slots))
+                            for ps in cls.preferred_slots
+                        )
+                        if not matched:
+                            cls_half += 1
+                    if cls_half > 0:
+                        cls_pref_terms.append(wv * cls_half)
+                    for p_name, (p_lo, p_hi) in PERIOD_MINUTE_RANGES.items():
+                        if not (p_lo <= mid <= p_hi):
+                            period_mismatch_w[p_name].append(wv)
 
-                            cap_waste = max(0, r_obj.capacity - cls.current_students) / max(1, r_obj.capacity)
-                            stab_diff = 0.0
-                            if baseline_map:
-                                bkey = (str(cid), d.isoformat())
-                                if bkey not in baseline_map or baseline_map[bkey] != (s_min, str(r_obj.room_id)):
-                                    stab_diff = 1.0
+            model.AddExactlyOne(list(w_vars.values()))
 
-                            lin_cost = (
-                                self.config.w_pref * (pref_mm / n_sessions)
-                                + self.config.w_cap * (cap_waste / n_sessions)
-                                + self.config.w_stab * (stab_diff / n_sessions)
-                            )
-                            cost_int = int(round(lin_cost * OBJ_SCALE))
+            # 4) Start-time IntVar S_s and intervals (HC3, HC4, HC6)
+            abs_vals = sorted(abs_vals_set)
+            S_s = model.NewIntVarFromDomain(cp_model.Domain.FromValues(abs_vals), f"S_{cid}_{s_idx}")
+            model.Add(S_s == sum(s_expr_terms))
 
-                            assign_tpl = SessionAssignment(
-                                class_id=cid,
-                                session_index=s_idx,
-                                teacher_id=t_obj.teacher_id,
-                                session_date=d,
-                                start_minute=s_min,
-                                end_minute=e_min,
-                                room_id=r_obj.room_id,
-                                time_slots=list(t_slots),
-                            )
-                            candidates.append((x, assign_tpl, cost_int))
-                            session_vars[skey].append(x)
+            g_iv = model.NewIntervalVar(S_s, dur, S_s + dur, f"gi_{cid}_{s_idx}")
+            group_intervals[f"class:{cid}"].append(g_iv)
+            for gid in cls.shared_student_group_ids:
+                group_intervals[f"group:{gid}"].append(g_iv)
 
-        # HC1: Each session scheduled exactly once
-        for skey in session_keys:
-            svars = session_vars.get(skey, [])
-            if not svars:
-                return SolverResult(
-                    solver_status="INFEASIBLE",
-                    runtime_total=_time.perf_counter() - t_start,
-                )
-            model.AddExactlyOne(svars)
+            for t_obj in cand_teachers:
+                t_iv = model.NewOptionalIntervalVar(S_s, dur, S_s + dur, u_vars[t_obj.teacher_id], f"ti_{cid}_{s_idx}_{t_obj.teacher_id}")
+                teacher_intervals[t_obj.teacher_id].append(t_iv)
 
-        # HC2: Max 1 session per class per day (when sessions_per_week <= 7)
+            for r_obj in cand_rooms:
+                buf = r_obj.changeover_buffer_minutes
+                r_iv = model.NewOptionalIntervalVar(S_s, dur + buf, S_s + dur + buf, v_vars[r_obj.room_id], f"ri_{cid}_{s_idx}_{r_obj.room_id}")
+                room_intervals[r_obj.room_id].append(r_iv)
+
+            # 5) Day & start-time helper vars + teacher daily/weekly caps
+            for d, d_wlist in by_day_w.items():
+                if len(d_wlist) == 1:
+                    w_d = d_wlist[0]
+                else:
+                    w_d = model.NewBoolVar(f"wd_{cid}_{s_idx}_{d.isoformat()}")
+                    n_bool_vars += 1
+                    model.Add(w_d == sum(d_wlist))
+                class_day_vars[(cid, d)].append(w_d)
+
+                iso = d.isocalendar()
+                iso_wk = (iso[0], iso[1])
+                for t_obj in cand_teachers:
+                    qd = model.NewBoolVar(f"qd_{cid}_{s_idx}_{t_obj.teacher_id}_{d.isoformat()}")
+                    n_bool_vars += 1
+                    uv = u_vars[t_obj.teacher_id]
+                    model.Add(qd <= uv)
+                    model.Add(qd <= w_d)
+                    model.Add(uv + w_d - 1 <= qd)
+                    teacher_day_terms[(t_obj.teacher_id, d)].append((qd, dur))
+                    teacher_week_terms[(t_obj.teacher_id, iso_wk)].append((qd, dur))
+                    teacher_day_active_vars[(t_obj.teacher_id, d)].append(qd)
+
+            if cls.enforce_same_start_time:
+                for sm, sm_wlist in by_start_w.items():
+                    if len(sm_wlist) == 1:
+                        w_sm = sm_wlist[0]
+                    else:
+                        w_sm = model.NewBoolVar(f"wsm_{cid}_{s_idx}_{sm}")
+                        n_bool_vars += 1
+                        model.Add(w_sm == sum(sm_wlist))
+                    class_start_vars[(cid, sm)].append(w_sm)
+
+            # 6) P_pref exact min(1.0, cls_pref + teacher_pref)
+            if self.config.w_pref > 0 and pref_half_scale > 0:
+                t_mm_bool = None
+                p_u_groups: Dict[str, List[cp_model.IntVar]] = defaultdict(list)
+                for t_obj in cand_teachers:
+                    if t_obj.preferred_time_period and t_obj.preferred_time_period in PERIOD_MINUTE_RANGES:
+                        p_u_groups[t_obj.preferred_time_period].append(u_vars[t_obj.teacher_id])
+                if p_u_groups:
+                    t_mm_bool = model.NewBoolVar(f"tmm_{cid}_{s_idx}")
+                    n_bool_vars += 1
+                    for p_name, u_list in p_u_groups.items():
+                        w_bad = period_mismatch_w.get(p_name, [])
+                        if w_bad:
+                            model.Add(sum(u_list) + sum(w_bad) - 1 <= t_mm_bool)
+                if cls_pref_terms or t_mm_bool is not None:
+                    pref_s_int = model.NewIntVar(0, 2, f"pref_{cid}_{s_idx}")
+                    rhs = (sum(cls_pref_terms) if cls_pref_terms else 0) + (t_mm_bool if t_mm_bool is not None else 0)
+                    model.Add(pref_s_int <= 2)
+                    model.Add(pref_s_int >= rhs)
+                    obj_terms.append(pref_s_int * pref_half_scale)
+
+            session_bundles.append({
+                "cid": cid,
+                "s_idx": s_idx,
+                "u_vars": u_vars,
+                "v_vars": v_vars,
+                "w_vars": w_vars,
+            })
+
+        # HC2: Max 1 session per class per day
         for (cid, d), dvars in class_day_vars.items():
             if self.classes[cid].sessions_per_week <= 7 and len(dvars) > 1:
                 model.Add(sum(dvars) <= 1)
@@ -534,13 +594,13 @@ class CPSATScheduleSolver:
                 chosen_start_bools = []
                 for sm in starts_for_cls:
                     b = model.NewBoolVar(f"same_start_{cid}_{sm}")
-                    svars = class_start_vars[(cid, sm)]
-                    for xv in svars:
+                    n_bool_vars += 1
+                    for xv in class_start_vars[(cid, sm)]:
                         model.AddImplication(xv, b)
                     chosen_start_bools.append(b)
                 model.AddExactlyOne(chosen_start_bools)
 
-        # HC3, HC4, HC6: AddNoOverlap on all resource interval lists
+        # HC3, HC4, HC6: AddNoOverlap
         for ivs in group_intervals.values():
             if len(ivs) > 1:
                 model.AddNoOverlap(ivs)
@@ -573,36 +633,75 @@ class CPSATScheduleSolver:
                     model.Add(sum(qvars) >= min_q)
                     model.Add(sum(qvars) <= max_q)
                 elif min_q > 0:
-                    return SolverResult(
-                        solver_status="INFEASIBLE",
-                        runtime_total=_time.perf_counter() - t_start,
-                        num_search_workers=max(1, int(getattr(self.config, "num_search_workers", 4))),
-                        ortools_version=ortools.__version__,
-                    )
+                    return {"infeasible": True, "n_sessions": len(session_keys), "num_weeks": num_weeks}
 
-        # Objective: linear soft costs + P_spread (active teacher-days)
-        obj_terms = [x * cost for x, _, cost in candidates if cost > 0]
-
+        # P_spread (active teacher-days)
         if self.config.w_compact > 0 and teacher_day_active_vars:
             spread_weight = int(round(0.5 * self.config.w_compact * OBJ_SCALE / (7.0 * max(1, len(self.teachers) * num_weeks))))
             if spread_weight > 0:
                 for (tid, d), td_vars in teacher_day_active_vars.items():
                     active_d = model.NewBoolVar(f"t_active_{tid}_{d.isoformat()}")
+                    n_bool_vars += 1
                     model.AddMaxEquality(active_d, td_vars)
                     obj_terms.append(active_d * spread_weight)
 
         if obj_terms:
             model.Minimize(sum(obj_terms))
 
-        # Solve
-        model_build_s = _time.perf_counter() - t_start
-        n_bool_vars = len(candidates)
         n_intervals = (
             sum(len(v) for v in teacher_intervals.values())
             + sum(len(v) for v in room_intervals.values())
             + sum(len(v) for v in group_intervals.values())
         )
+        return {
+            "infeasible": False,
+            "model": model,
+            "session_bundles": session_bundles,
+            "fixed_records": fixed_records,
+            "n_sessions": len(session_keys),
+            "num_weeks": num_weeks,
+            "n_bool_vars": n_bool_vars,
+            "n_intervals": n_intervals,
+            "p_stab_vars_when_w_stab_0": p_stab_vars_when_w_stab_0,
+        }
+
+    def solve_csop(
+        self,
+        max_time_in_seconds: Optional[float] = None,
+        warm_start: Optional[List[SessionAssignment]] = None,
+        fixed_assignments: Optional[List[SessionAssignment]] = None,
+        free_session_keys: Optional[Set[Tuple[UUID, int]]] = None,
+    ) -> SolverResult:
+        """
+        Build and solve the factored 5D CSOP CP-SAT model.
+        """
+        t_start = _time.perf_counter()
+        time_limit = float(max_time_in_seconds or self.config.time_limit_seconds or 30.0)
+        all_dates = self._all_dates()
+        if not self.classes or not self.rooms or not self.teachers or not all_dates:
+            return SolverResult(solver_status="INFEASIBLE", runtime_total=0.0)
+
         workers = max(1, int(getattr(self.config, "num_search_workers", 4)))
+        built = self._build_csop_model(
+            warm_start=warm_start,
+            fixed_assignments=fixed_assignments,
+            free_session_keys=free_session_keys,
+        )
+        if built["infeasible"]:
+            return SolverResult(
+                solver_status="INFEASIBLE",
+                runtime_total=_time.perf_counter() - t_start,
+                num_search_workers=workers,
+                ortools_version=ortools.__version__,
+            )
+
+        model = built["model"]
+        session_bundles = built["session_bundles"]
+        fixed_records = built["fixed_records"]
+        n_bool_vars = built["n_bool_vars"]
+        n_intervals = built["n_intervals"]
+        model_build_s = _time.perf_counter() - t_start
+
         solver = cp_model.CpSolver()
         reserve = min(2.0, 0.02 * time_limit)
         solver.parameters.max_time_in_seconds = max(0.1, time_limit - model_build_s - reserve)
@@ -611,7 +710,8 @@ class CPSATScheduleSolver:
             solver.parameters.random_seed = int(self.config.solver_seed)
         cb = _FirstSolutionCallback(
             t_start,
-            candidates=candidates,
+            session_bundles=session_bundles,
+            fixed_records=fixed_records,
             capture_assignments=(fixed_assignments is None),
         )
         status_code = solver.Solve(model, cb)
@@ -641,9 +741,24 @@ class CPSATScheduleSolver:
                 n_intervals=n_intervals,
             )
 
-        assignments: List[SessionAssignment] = [
-            tpl for x, tpl, _ in candidates if solver.Value(x) == 1
-        ]
+        assignments: List[SessionAssignment] = list(fixed_records)
+        for b in session_bundles:
+            chosen_tid = next(tid for tid, uv in b["u_vars"].items() if solver.Value(uv) == 1)
+            chosen_rid = next(rid for rid, vv in b["v_vars"].items() if solver.Value(vv) == 1)
+            chosen_dt = next(dt for dt, wv in b["w_vars"].items() if solver.Value(wv) == 1)
+            d, s_min, e_min, t_slots = chosen_dt
+            assignments.append(
+                SessionAssignment(
+                    class_id=b["cid"],
+                    session_index=b["s_idx"],
+                    teacher_id=chosen_tid,
+                    session_date=d,
+                    start_minute=s_min,
+                    end_minute=e_min,
+                    room_id=chosen_rid,
+                    time_slots=list(t_slots),
+                )
+            )
         h_count, h_details = validate_hard_constraints(
             assignments, self.teachers, self.rooms, self.classes, self.op_hours, self.date_range
         )
@@ -654,7 +769,7 @@ class CPSATScheduleSolver:
             assignments, self.rooms, self.classes, self.op_hours, self.date_range
         )
 
-        # K-A12: Build anytime trace (evaluate true Z on all points if <=25, else first, last, and 10 evenly spaced)
+        # K-A12: Build anytime trace
         trace: List[Dict[str, Any]] = []
         raw_pts = cb.raw_points
         if raw_pts:
@@ -684,7 +799,6 @@ class CPSATScheduleSolver:
                         "evaluated": False,
                     })
 
-        # Ensure final point is evaluated and matches bd.z_total
         final_t = round(runtime_cpsat, 4)
         final_z = round(bd.z_total, 6)
         if not trace:
@@ -727,132 +841,17 @@ class CPSATScheduleSolver:
 
     def probe_model_size(self) -> Dict[str, Any]:
         """
-        K-A19: Build the CP-SAT model without solving and report size/build metrics.
+        K-A19: Build the factored CP-SAT model without solving and report size/build metrics.
         """
         t_start = _time.perf_counter()
-        all_dates = self._all_dates()
-        ref_date = all_dates[0]
-        num_weeks = max(1, (len(all_dates) + 6) // 7)
-
-        session_keys: List[Tuple[UUID, int]] = []
-        for cid, cls in self.classes.items():
-            total = max(1, cls.sessions_per_week * num_weeks)
-            for idx in range(total):
-                session_keys.append((cid, idx))
-
-        model = cp_model.CpModel()
-        teacher_intervals: Dict[UUID, List[cp_model.IntervalVar]] = defaultdict(list)
-        room_intervals: Dict[UUID, List[cp_model.IntervalVar]] = defaultdict(list)
-        group_intervals: Dict[str, List[cp_model.IntervalVar]] = defaultdict(list)
-        teacher_day_terms: Dict[Tuple[UUID, date], List[Tuple[cp_model.IntVar, int]]] = defaultdict(list)
-        teacher_week_terms: Dict[Tuple[UUID, Tuple[int, int]], List[Tuple[cp_model.IntVar, int]]] = defaultdict(list)
-        class_type_terms: Dict[Tuple[UUID, str], List[cp_model.IntVar]] = defaultdict(list)
-        class_day_vars: Dict[Tuple[UUID, date], List[cp_model.IntVar]] = defaultdict(list)
-        class_start_vars: Dict[Tuple[UUID, int], List[cp_model.IntVar]] = defaultdict(list)
-        teacher_day_active_vars: Dict[Tuple[UUID, date], List[cp_model.IntVar]] = defaultdict(list)
-        session_vars: Dict[Tuple[UUID, int], List[cp_model.IntVar]] = defaultdict(list)
-
-        n_bool_vars = 0
-        p_stab_vars_when_w_stab_0 = 0
-        baseline_map: Dict[Tuple[str, str], Tuple[int, str]] = {}
-        if self.config.w_stab > 0 and self.config.baseline_assignments:
-            for b in self.config.baseline_assignments:
-                baseline_map[(str(b.get("class_id")), str(b.get("session_date")))] = (
-                    int(b.get("start_minute", 0)),
-                    str(b.get("room_id", "")),
-                )
-
-        for cid, s_idx in session_keys:
-            cls = self.classes[cid]
-            if cls.weekly_pattern and cls.weekly_pattern in WEEKLY_PATTERN_DAYS:
-                allowed_wd = set(WEEKLY_PATTERN_DAYS[cls.weekly_pattern])
-                cand_dates = [d for d in all_dates if d.weekday() in allowed_wd]
-            else:
-                cand_dates = all_dates
-
-            req_eq = set(cls.required_equipment)
-            cand_rooms = [
-                r for r in self.rooms.values()
-                if r.status == "available"
-                and r.capacity >= cls.current_students
-                and (not cls.required_room_type or r.room_type == cls.required_room_type)
-                and (not req_eq or req_eq.issubset(set(r.equipment)))
-            ]
-            cand_teachers = [self.teachers[tid] for tid in cls.eligible_teacher_ids if tid in self.teachers]
-            cand_times = self._candidate_time_options(cls)
-
-            for d in cand_dates:
-                d_name = DAYS[d.weekday()]
-                for s_min, e_min, t_slots in cand_times:
-                    class_blocked = False
-                    for u in cls.unavailable_slots:
-                        if str(u.get("day", "")).lower() == d_name:
-                            win = UnavailabilityWindow(day_of_week=d.weekday(), blocked_slots=u.get("slots") or None)
-                            dummy_c = SessionAssignment(cid, s_idx, cid, d, s_min, e_min, cid, t_slots)
-                            if _window_blocks_assignment(win, dummy_c, self.op_hours):
-                                class_blocked = True
-                                break
-                    if class_blocked:
-                        continue
-                    abs_s = tau(d, s_min, ref_date)
-                    dur = e_min - s_min
-                    for t_obj in cand_teachers:
-                        dummy_t = SessionAssignment(cid, s_idx, t_obj.teacher_id, d, s_min, e_min, UUID(int=0), t_slots)
-                        if any(_window_blocks_assignment(w, dummy_t, self.op_hours) for w in t_obj.unavailability_windows):
-                            continue
-                        for r_obj in cand_rooms:
-                            dummy_r = SessionAssignment(cid, s_idx, t_obj.teacher_id, d, s_min, e_min, r_obj.room_id, t_slots)
-                            if any(_window_blocks_assignment(w, dummy_r, self.op_hours) for w in r_obj.unavailability_windows):
-                                continue
-                            var_name = f"x_{cid}_{s_idx}_{t_obj.teacher_id}_{d.isoformat()}_{s_min}_{r_obj.room_id}"
-                            x = model.NewBoolVar(var_name)
-                            n_bool_vars += 1
-                            t_iv = model.NewOptionalIntervalVar(abs_s, dur, abs_s + dur, x, f"ti_{var_name}")
-                            teacher_intervals[t_obj.teacher_id].append(t_iv)
-                            buf = r_obj.changeover_buffer_minutes
-                            r_iv = model.NewOptionalIntervalVar(abs_s, dur + buf, abs_s + dur + buf, x, f"ri_{var_name}")
-                            room_intervals[r_obj.room_id].append(r_iv)
-                            g_iv = model.NewOptionalIntervalVar(abs_s, dur, abs_s + dur, x, f"gi_{var_name}")
-                            group_intervals[f"class:{cid}"].append(g_iv)
-                            for gid in cls.shared_student_group_ids:
-                                group_intervals[f"group:{gid}"].append(g_iv)
-                            teacher_day_terms[(t_obj.teacher_id, d)].append((x, dur))
-                            iso = d.isocalendar()
-                            teacher_week_terms[(t_obj.teacher_id, (iso[0], iso[1]))].append((x, dur))
-                            class_type_terms[(cid, t_obj.teacher_type)].append(x)
-                            class_day_vars[(cid, d)].append(x)
-                            class_start_vars[(cid, s_min)].append(x)
-                            teacher_day_active_vars[(t_obj.teacher_id, d)].append(x)
-                            session_vars[(cid, s_idx)].append(x)
-
-        for svars in session_vars.values():
-            if svars:
-                model.AddExactlyOne(svars)
-        for (cid, d), dvars in class_day_vars.items():
-            if self.classes[cid].sessions_per_week <= 7 and len(dvars) > 1:
-                model.Add(sum(dvars) <= 1)
-        for ivs in group_intervals.values():
-            if len(ivs) > 1:
-                model.AddNoOverlap(ivs)
-        for ivs in teacher_intervals.values():
-            if len(ivs) > 1:
-                model.AddNoOverlap(ivs)
-        for ivs in room_intervals.values():
-            if len(ivs) > 1:
-                model.AddNoOverlap(ivs)
-
-        n_intervals = (
-            sum(len(v) for v in teacher_intervals.values())
-            + sum(len(v) for v in room_intervals.values())
-            + sum(len(v) for v in group_intervals.values())
-        )
+        built = self._build_csop_model()
         return {
-            "window_weeks": num_weeks,
-            "n_sessions": len(session_keys),
-            "n_bool_vars": n_bool_vars,
-            "n_intervals": n_intervals,
+            "window_weeks": built["num_weeks"],
+            "n_sessions": built["n_sessions"],
+            "n_bool_vars": built.get("n_bool_vars", 0),
+            "n_intervals": built.get("n_intervals", 0),
             "build_time_s": round(_time.perf_counter() - t_start, 4),
-            "p_stab_vars_when_w_stab_0": p_stab_vars_when_w_stab_0,
+            "p_stab_vars_when_w_stab_0": built.get("p_stab_vars_when_w_stab_0", 0),
         }
 
     def solve(self, max_time_in_seconds: float = 30.0) -> GAResult:
