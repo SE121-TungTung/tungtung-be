@@ -22,6 +22,7 @@ from uuid import UUID
 
 from app.services.schedule.evaluator import (
     _window_blocks_assignment,
+    evaluate_room_metrics,
     evaluate_soft_objective,
     validate_hard_constraints,
 )
@@ -380,11 +381,14 @@ def run_ga_csop(
     best_hard = 999999
     best_bd = PenaltyBreakdown()
     z_history: List[float] = []
+    trace: List[Dict[str, Any]] = []
     stagnation = 0
     time_to_first_feasible: Optional[float] = None
     gen = 0
     stop_reason = "max_generations"
     reserve = min(2.0, 0.02 * config.time_limit_seconds) if config.time_limit_seconds > 0 else 0.0
+    enable_repair = getattr(config, "enable_repair", True)
+    enable_adaptive = getattr(config, "enable_adaptive_mutation", True)
 
     for gen in range(config.generations):
         if config.time_limit_seconds > 0 and (_time.perf_counter() - t_start) >= max(0.1, config.time_limit_seconds - reserve):
@@ -411,6 +415,14 @@ def run_ga_csop(
         if best_hard == 0 and time_to_first_feasible is None:
             time_to_first_feasible = _time.perf_counter() - t_start
 
+        if best_hard == 0 and (not trace or best_bd.z_total < trace[-1]["Z"] - 1e-12):
+            trace.append({
+                "t_s": round(_time.perf_counter() - t_start, 4),
+                "Z": round(best_bd.z_total, 6),
+                "phase": "ga",
+                "evaluated": True,
+            })
+
         z_history.append(best_bd.z_total)
         if progress_callback:
             try:
@@ -429,14 +441,17 @@ def run_ga_csop(
                 stop_reason = "early_convergence"
                 break
 
-        # Adaptive mutation rate
-        sigs = {
-            tuple((a.class_id, a.teacher_id, a.session_date, a.start_minute, a.room_id) for a in ind)
-            for ind in population
-        }
-        diversity = len(sigs) / max(1, len(population))
-        stag_ratio = min(1.0, stagnation / max(1, config.convergence_window))
-        p_m = max(config.p_min, min(config.p_max, config.mutation_rate + config.beta1 * stag_ratio + config.beta2 * (1.0 - diversity)))
+        # Adaptive mutation rate (K-A15: fixed mutation_rate if enable_adaptive_mutation=False)
+        if enable_adaptive:
+            sigs = {
+                tuple((a.class_id, a.teacher_id, a.session_date, a.start_minute, a.room_id) for a in ind)
+                for ind in population
+            }
+            diversity = len(sigs) / max(1, len(population))
+            stag_ratio = min(1.0, stagnation / max(1, config.convergence_window))
+            p_m = max(config.p_min, min(config.p_max, config.mutation_rate + config.beta1 * stag_ratio + config.beta2 * (1.0 - diversity)))
+        else:
+            p_m = config.mutation_rate
 
         # Elitism
         ranked = sorted(range(len(population)), key=lambda i: fits[i], reverse=True)
@@ -464,21 +479,30 @@ def run_ga_csop(
                         a.start_minute, a.end_minute, a.time_slots = s_m, e_m, list(slots)
                         a.teacher_id = rng.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else a.teacher_id
                         a.room_id = rng.choice(class_rooms[a.class_id])
-                _repair_csop_individual(child, class_map, teacher_map, room_map, op_hours, all_dates, rng=rng)
+                if enable_repair:
+                    _repair_csop_individual(child, class_map, teacher_map, room_map, op_hours, all_dates, rng=rng)
                 next_gen.append(child)
                 if len(next_gen) >= config.population_size:
                     break
 
         population = next_gen[:config.population_size]
 
-    runtime_total = _time.perf_counter() - t_start
     best_ind = best_ind or population[0]
     h_count, h_details = validate_hard_constraints(best_ind, teacher_map, room_map, class_map, op_hours, date_range)
     bd = evaluate_soft_objective(best_ind, teacher_map, room_map, class_map, config, op_hours)
+    rm = evaluate_room_metrics(best_ind, room_map, class_map, op_hours, date_range)
     status = "FEASIBLE" if h_count == 0 else "NO_FEASIBLE"
 
     runtime_total = _time.perf_counter() - t_start
     unused = max(0.0, config.time_limit_seconds - runtime_total) if config.time_limit_seconds > 0 else 0.0
+    if status == "FEASIBLE" and (not trace or abs(trace[-1]["Z"] - round(bd.z_total, 6)) > 1e-6):
+        trace.append({
+            "t_s": round(runtime_total, 4),
+            "Z": round(bd.z_total, 6),
+            "phase": "ga",
+            "evaluated": True,
+        })
+
     return SolverResult(
         assignments=best_ind,
         solver_status=status,
@@ -493,4 +517,8 @@ def run_ga_csop(
         generations_run=gen + 1 if z_history else 0,
         ga_stop_reason=stop_reason,
         unused_time_s=unused,
+        a_room=rm["A_room"],
+        u_room=rm["U_room"],
+        f_room=rm["F_room"],
+        trace=trace,
     )

@@ -27,6 +27,7 @@ from ortools.sat.python import cp_model
 from app.services.schedule.evaluator import (
     PERIOD_MINUTE_RANGES,
     _window_blocks_assignment,
+    evaluate_room_metrics,
     evaluate_soft_objective,
     validate_hard_constraints,
 )
@@ -62,18 +63,37 @@ OBJ_SCALE = 1000
 
 
 class _FirstSolutionCallback(cp_model.CpSolverSolutionCallback):
-    """Captures wall-clock time to first feasible CP-SAT solution."""
+    """Captures wall-clock time to first feasible and anytime trace of CP-SAT solutions (K-A12)."""
 
-    def __init__(self, start_time: float):
+    def __init__(
+        self,
+        start_time: float,
+        candidates: Optional[List[Tuple[cp_model.IntVar, SessionAssignment, int]]] = None,
+        capture_assignments: bool = True,
+    ):
         super().__init__()
         self._start_time = start_time
+        self._candidates = candidates or []
+        self._capture_assignments = capture_assignments
         self.time_to_first_feasible: Optional[float] = None
         self.solution_count = 0
+        self.raw_points: List[Dict[str, Any]] = []
 
     def on_solution_callback(self) -> None:
         self.solution_count += 1
+        t_s = _time.perf_counter() - self._start_time
         if self.time_to_first_feasible is None:
-            self.time_to_first_feasible = _time.perf_counter() - self._start_time
+            self.time_to_first_feasible = t_s
+        obj_internal = float(self.ObjectiveValue()) / OBJ_SCALE
+        if not self.raw_points or obj_internal < self.raw_points[-1]["obj_internal"] - 1e-9:
+            assigns = None
+            if self._capture_assignments and self._candidates:
+                assigns = [tpl for x, tpl, _ in self._candidates if self.BooleanValue(x)]
+            self.raw_points.append({
+                "t_s": round(t_s, 4),
+                "obj_internal": obj_internal,
+                "assignments": assigns,
+            })
 
 
 def _legacy_to_csop(
@@ -589,7 +609,11 @@ class CPSATScheduleSolver:
         solver.parameters.num_search_workers = workers
         if getattr(self.config, "solver_seed", None) is not None:
             solver.parameters.random_seed = int(self.config.solver_seed)
-        cb = _FirstSolutionCallback(t_start)
+        cb = _FirstSolutionCallback(
+            t_start,
+            candidates=candidates,
+            capture_assignments=(fixed_assignments is None),
+        )
         status_code = solver.Solve(model, cb)
         runtime_cpsat = _time.perf_counter() - t_start
 
@@ -626,6 +650,47 @@ class CPSATScheduleSolver:
         bd = evaluate_soft_objective(
             assignments, self.teachers, self.rooms, self.classes, self.config, self.op_hours
         )
+        rm = evaluate_room_metrics(
+            assignments, self.rooms, self.classes, self.op_hours, self.date_range
+        )
+
+        # K-A12: Build anytime trace (evaluate true Z on all points if <=25, else first, last, and 10 evenly spaced)
+        trace: List[Dict[str, Any]] = []
+        raw_pts = cb.raw_points
+        if raw_pts:
+            n_pts = len(raw_pts)
+            if n_pts <= 25:
+                eval_indices = set(range(n_pts))
+            else:
+                eval_indices = {0, n_pts - 1}
+                for k in range(1, 11):
+                    eval_indices.add(int(round(k * (n_pts - 1) / 11)))
+            for idx_pt, pt in enumerate(raw_pts):
+                if idx_pt in eval_indices and pt["assignments"] is not None:
+                    pt_bd = evaluate_soft_objective(
+                        pt["assignments"], self.teachers, self.rooms, self.classes, self.config, self.op_hours
+                    )
+                    trace.append({
+                        "t_s": pt["t_s"],
+                        "Z": round(pt_bd.z_total, 6),
+                        "phase": "cpsat",
+                        "evaluated": True,
+                    })
+                else:
+                    trace.append({
+                        "t_s": pt["t_s"],
+                        "Z": round(pt["obj_internal"], 6),
+                        "phase": "cpsat",
+                        "evaluated": False,
+                    })
+
+        # Ensure final point is evaluated and matches bd.z_total
+        final_t = round(runtime_cpsat, 4)
+        final_z = round(bd.z_total, 6)
+        if not trace:
+            trace.append({"t_s": final_t, "Z": final_z, "phase": "cpsat", "evaluated": True})
+        else:
+            trace[-1] = {"t_s": max(trace[-1]["t_s"], final_t), "Z": final_z, "phase": "cpsat", "evaluated": True}
 
         obj_val = solver.ObjectiveValue()
         best_bound = solver.BestObjectiveBound()
@@ -654,6 +719,10 @@ class CPSATScheduleSolver:
             model_build_s=model_build_s,
             n_bool_vars=n_bool_vars,
             n_intervals=n_intervals,
+            a_room=rm["A_room"],
+            u_room=rm["U_room"],
+            f_room=rm["F_room"],
+            trace=trace,
         )
 
     def solve(self, max_time_in_seconds: float = 30.0) -> GAResult:
