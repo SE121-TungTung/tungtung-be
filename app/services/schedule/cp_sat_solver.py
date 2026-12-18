@@ -298,7 +298,7 @@ class CPSATScheduleSolver:
         # Workload & quota collectors
         teacher_day_terms: Dict[Tuple[UUID, date], List[Tuple[cp_model.IntVar, int]]] = defaultdict(list)
         teacher_week_terms: Dict[Tuple[UUID, Tuple[int, int]], List[Tuple[cp_model.IntVar, int]]] = defaultdict(list)
-        class_week_type_terms: Dict[Tuple[UUID, Tuple[int, int], str], List[cp_model.IntVar]] = defaultdict(list)
+        class_type_terms: Dict[Tuple[UUID, str], List[cp_model.IntVar]] = defaultdict(list)
         class_day_vars: Dict[Tuple[UUID, date], List[cp_model.IntVar]] = defaultdict(list)
         class_start_vars: Dict[Tuple[UUID, int], List[cp_model.IntVar]] = defaultdict(list)
         teacher_day_active_vars: Dict[Tuple[UUID, date], List[cp_model.IntVar]] = defaultdict(list)
@@ -345,7 +345,7 @@ class CPSATScheduleSolver:
                 teacher_week_terms[(fa.teacher_id, (iso[0], iso[1]))].append((x, dur))
                 t_obj = self.teachers.get(fa.teacher_id)
                 t_type = t_obj.teacher_type if t_obj else "local"
-                class_week_type_terms[(cid, (iso[0], iso[1]), t_type)].append(x)
+                class_type_terms[(cid, t_type)].append(x)
                 class_day_vars[(cid, fa.session_date)].append(x)
                 teacher_day_active_vars[(fa.teacher_id, fa.session_date)].append(x)
                 candidates.append((x, fa, 0))
@@ -437,7 +437,7 @@ class CPSATScheduleSolver:
                             teacher_day_terms[(t_obj.teacher_id, d)].append((x, dur))
                             iso = d.isocalendar()
                             teacher_week_terms[(t_obj.teacher_id, (iso[0], iso[1]))].append((x, dur))
-                            class_week_type_terms[(cid, (iso[0], iso[1]), t_obj.teacher_type)].append(x)
+                            class_type_terms[(cid, t_obj.teacher_type)].append(x)
                             class_day_vars[(cid, d)].append(x)
                             class_start_vars[(cid, s_min)].append(x)
                             teacher_day_active_vars[(t_obj.teacher_id, d)].append(x)
@@ -541,24 +541,24 @@ class CPSATScheduleSolver:
             if t_obj:
                 model.Add(sum(x * dur for x, dur in terms) <= t_obj.max_weekly_minutes)
 
-        # HC9: Native / Local teacher quotas per class per week
-        active_weeks = {(d.isocalendar()[0], d.isocalendar()[1]) for d in all_dates}
+        # HC9: Native / Local teacher quotas per class in scheduling window
         for cid, cls in self.classes.items():
             if not cls.teacher_quota:
                 continue
-            for wk in active_weeks:
-                for t_type, bounds in cls.teacher_quota.items():
-                    qvars = class_week_type_terms.get((cid, wk, t_type), [])
-                    min_q = bounds.get("min", 0)
-                    max_q = bounds.get("max", 999)
-                    if qvars:
-                        model.Add(sum(qvars) >= min_q)
-                        model.Add(sum(qvars) <= max_q)
-                    elif min_q > 0:
-                        return SolverResult(
-                            solver_status="INFEASIBLE",
-                            runtime_total=_time.perf_counter() - t_start,
-                        )
+            for t_type, bounds in cls.teacher_quota.items():
+                qvars = class_type_terms.get((cid, t_type), [])
+                min_q = bounds.get("min", 0)
+                max_q = bounds.get("max", 999)
+                if qvars:
+                    model.Add(sum(qvars) >= min_q)
+                    model.Add(sum(qvars) <= max_q)
+                elif min_q > 0:
+                    return SolverResult(
+                        solver_status="INFEASIBLE",
+                        runtime_total=_time.perf_counter() - t_start,
+                        num_search_workers=max(1, int(getattr(self.config, "num_search_workers", 4))),
+                        ortools_version=ortools.__version__,
+                    )
 
         # Objective: linear soft costs + P_spread (active teacher-days)
         obj_terms = [x * cost for x, _, cost in candidates if cost > 0]

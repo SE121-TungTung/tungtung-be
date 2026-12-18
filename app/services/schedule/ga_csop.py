@@ -248,6 +248,87 @@ def _repair_csop_individual(
         r_cur = rooms.get(a.room_id)
         room_intervals[a.room_id].append((abs_s, abs_e, r_cur.changeover_buffer_minutes if r_cur else 0))
 
+    # K-A11: Restore HC9 (Native / Local teacher quotas per class in window)
+    class_assigns: Dict[UUID, List[SessionAssignment]] = defaultdict(list)
+    for a in ind:
+        class_assigns[a.class_id].append(a)
+
+    for cid, cls in classes.items():
+        if not cls.teacher_quota:
+            continue
+        c_list = class_assigns.get(cid, [])
+        if not c_list:
+            continue
+        c_teachers = cls.eligible_teacher_ids or list(teachers.keys())
+        by_type_teachers: Dict[str, List[UUID]] = defaultdict(list)
+        for tid in c_teachers:
+            t_obj = teachers.get(tid)
+            if t_obj:
+                by_type_teachers[t_obj.teacher_type].append(tid)
+
+        def _type_counts() -> Dict[str, int]:
+            cnt: Dict[str, int] = defaultdict(int)
+            for sa in c_list:
+                t_o = teachers.get(sa.teacher_id)
+                cnt[t_o.teacher_type if t_o else "local"] += 1
+            return cnt
+
+        def _can_swap_teacher(sa: SessionAssignment, new_tid: UUID) -> bool:
+            if new_tid == sa.teacher_id:
+                return False
+            nt = teachers.get(new_tid)
+            if not nt:
+                return False
+            abs_s, abs_e = sa.abs_start, sa.abs_end
+            dur = sa.end_minute - sa.start_minute
+            if any(intervals_overlap(abs_s, abs_e, xs, xe) for xs, xe in teacher_intervals[new_tid]):
+                return False
+            if teacher_day_mins[(new_tid, sa.session_date)] + dur > nt.max_daily_minutes:
+                return False
+            if any(_window_blocks_assignment(w, sa, op_hours) for w in nt.unavailability_windows):
+                return False
+            return True
+
+        # Try to satisfy min bounds for each teacher type by swapping from over-quota or other types
+        for target_type, bounds in cls.teacher_quota.items():
+            min_q = int(bounds.get("min", 0))
+            candidates_t = by_type_teachers.get(target_type, [])
+            if not candidates_t:
+                continue
+            counts = _type_counts()
+            while counts.get(target_type, 0) < min_q:
+                swapped = False
+                # Prioritize taking sessions from types that exceed their max_q, else any other type
+                donor_sessions = sorted(
+                    [sa for sa in c_list if (teachers.get(sa.teacher_id).teacher_type if teachers.get(sa.teacher_id) else "local") != target_type],
+                    key=lambda sa: (
+                        0 if counts.get(teachers.get(sa.teacher_id).teacher_type if teachers.get(sa.teacher_id) else "local", 0)
+                        > int(cls.teacher_quota.get(teachers.get(sa.teacher_id).teacher_type if teachers.get(sa.teacher_id) else "local", {}).get("max", 999))
+                        else 1
+                    ),
+                )
+                for sa in donor_sessions:
+                    t_shuffled = list(candidates_t)
+                    rng.shuffle(t_shuffled)
+                    for new_tid in t_shuffled:
+                        if _can_swap_teacher(sa, new_tid):
+                            old_tid = sa.teacher_id
+                            abs_s, abs_e = sa.abs_start, sa.abs_end
+                            dur = sa.end_minute - sa.start_minute
+                            if (abs_s, abs_e) in teacher_intervals[old_tid]:
+                                teacher_intervals[old_tid].remove((abs_s, abs_e))
+                            teacher_day_mins[(old_tid, sa.session_date)] -= dur
+                            sa.teacher_id = new_tid
+                            teacher_intervals[new_tid].append((abs_s, abs_e))
+                            teacher_day_mins[(new_tid, sa.session_date)] += dur
+                            swapped = True
+                            break
+                    if swapped:
+                        break
+                if not swapped:
+                    break
+                counts = _type_counts()
+
 
 def _evaluate_csop_individual(
     ind: List[SessionAssignment],
