@@ -202,6 +202,10 @@ class ScheduleConfig:
     lns_time_limit_seconds: float = 3.0   # HYBRID_SEL: time limit per CP-SAT subproblem
     lns_window_days: int = 2              # HYBRID_SEL: neighborhood window size
 
+    # Reproducibility & solver threading (K-A7, K-A8)
+    solver_seed: Optional[int] = None
+    num_search_workers: int = 4
+
     # Reference baseline assignments for P_stab
     baseline_assignments: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -290,3 +294,5 @@ class SolverResult:
     optimality_gap: Optional[float] = None
     cpsat_call_count: int = 0
     generations_run: int = 0
+    num_search_workers: Optional[int] = None
+    ortools_version: Optional[str] = None

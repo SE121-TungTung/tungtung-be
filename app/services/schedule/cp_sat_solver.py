@@ -21,6 +21,7 @@ from datetime import date, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from uuid import UUID
 
+import ortools
 from ortools.sat.python import cp_model
 
 from app.services.schedule.evaluator import (
@@ -574,9 +575,12 @@ class CPSATScheduleSolver:
             model.Minimize(sum(obj_terms))
 
         # Solve
+        workers = max(1, int(getattr(self.config, "num_search_workers", 4)))
         solver = cp_model.CpSolver()
         solver.parameters.max_time_in_seconds = max(0.5, time_limit - (_time.perf_counter() - t_start) - 0.5)
-        solver.parameters.num_search_workers = 4
+        solver.parameters.num_search_workers = workers
+        if getattr(self.config, "solver_seed", None) is not None:
+            solver.parameters.random_seed = int(self.config.solver_seed)
         cb = _FirstSolutionCallback(t_start)
         status_code = solver.Solve(model, cb)
         runtime_cpsat = _time.perf_counter() - t_start
@@ -597,6 +601,8 @@ class CPSATScheduleSolver:
                 runtime_cpsat=runtime_cpsat,
                 time_to_first_feasible=cb.time_to_first_feasible,
                 cpsat_call_count=1,
+                num_search_workers=workers,
+                ortools_version=ortools.__version__,
             )
 
         assignments: List[SessionAssignment] = [
@@ -630,6 +636,8 @@ class CPSATScheduleSolver:
             time_to_first_feasible=cb.time_to_first_feasible,
             optimality_gap=opt_gap,
             cpsat_call_count=1,
+            num_search_workers=workers,
+            ortools_version=ortools.__version__,
         )
 
     def solve(self, max_time_in_seconds: float = 30.0) -> GAResult:

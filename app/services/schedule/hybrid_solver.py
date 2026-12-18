@@ -166,8 +166,9 @@ def run_hybrid_sel(
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in class_map.items()}
     class_rooms = {cid: _eligible_rooms_for_class(c, room_map) for cid, c in class_map.items()}
 
+    rng = random.Random(config.solver_seed)
     population = [
-        _create_csop_individual(reqs, class_map, teacher_map, room_map, op_hours, all_dates)
+        _create_csop_individual(reqs, class_map, teacher_map, room_map, op_hours, all_dates, rng=rng)
         for _ in range(config.population_size)
     ]
 
@@ -222,7 +223,7 @@ def run_hybrid_sel(
             and (_time.perf_counter() - t_total_start) + 1.0 < config.time_limit_seconds
         ):
             # Choose a neighborhood window of dates (or subset of classes)
-            win_start = random.choice(all_dates)
+            win_start = rng.choice(all_dates)
             win_end = win_start + timedelta(days=max(1, config.lns_window_days - 1))
             win_dates = {d for d in all_dates if win_start <= d <= win_end}
 
@@ -238,7 +239,7 @@ def run_hybrid_sel(
                 if not free_keys:
                     # Fallback: free ~30% random sessions
                     sample_n = max(1, len(elite) // 3)
-                    free_keys = {(a.class_id, a.session_index) for a in random.sample(elite, sample_n)}
+                    free_keys = {(a.class_id, a.session_index) for a in rng.sample(elite, sample_n)}
 
                 t_cp0 = _time.perf_counter()
                 lns_res = cp_solver.solve_csop(
@@ -280,26 +281,26 @@ def run_hybrid_sel(
         ranked = sorted(range(len(population)), key=lambda i: fits[i], reverse=True)
         next_gen = [copy.deepcopy(population[i]) for i in ranked[:config.elitism_count]]
         while len(next_gen) < config.population_size:
-            t1 = random.sample(range(len(population)), min(config.tournament_size, len(population)))
+            t1 = rng.sample(range(len(population)), min(config.tournament_size, len(population)))
             p1 = population[max(t1, key=lambda i: fits[i])]
-            t2 = random.sample(range(len(population)), min(config.tournament_size, len(population)))
+            t2 = rng.sample(range(len(population)), min(config.tournament_size, len(population)))
             p2 = population[max(t2, key=lambda i: fits[i])]
-            if random.random() < config.crossover_rate and len(p1) > 1:
-                pt = random.randint(1, len(p1) - 1)
+            if rng.random() < config.crossover_rate and len(p1) > 1:
+                pt = rng.randint(1, len(p1) - 1)
                 c1 = copy.deepcopy(p1[:pt]) + copy.deepcopy(p2[pt:])
                 c2 = copy.deepcopy(p2[:pt]) + copy.deepcopy(p1[pt:])
             else:
                 c1, c2 = copy.deepcopy(p1), copy.deepcopy(p2)
             for child in (c1, c2):
                 for a in child:
-                    if random.random() < p_m:
+                    if rng.random() < p_m:
                         cls = class_map[a.class_id]
-                        a.session_date = random.choice(class_dates[a.class_id])
-                        s_m, e_m, slots = random.choice(class_starts[a.class_id])
+                        a.session_date = rng.choice(class_dates[a.class_id])
+                        s_m, e_m, slots = rng.choice(class_starts[a.class_id])
                         a.start_minute, a.end_minute, a.time_slots = s_m, e_m, list(slots)
-                        a.teacher_id = random.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else a.teacher_id
-                        a.room_id = random.choice(class_rooms[a.class_id])
-                _repair_csop_individual(child, class_map, teacher_map, room_map, op_hours, all_dates)
+                        a.teacher_id = rng.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else a.teacher_id
+                        a.room_id = rng.choice(class_rooms[a.class_id])
+                _repair_csop_individual(child, class_map, teacher_map, room_map, op_hours, all_dates, rng=rng)
                 next_gen.append(child)
                 if len(next_gen) >= config.population_size:
                     break

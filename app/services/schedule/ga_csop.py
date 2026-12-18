@@ -129,7 +129,9 @@ def _create_csop_individual(
     rooms: Dict[UUID, RoomInput],
     op_hours: OperatingHoursConfig,
     all_dates: List[date],
+    rng: Optional[random.Random] = None,
 ) -> List[SessionAssignment]:
+    rng = rng or random.Random()
     ind: List[SessionAssignment] = []
     class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in classes.items()}
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in classes.items()}
@@ -139,17 +141,17 @@ def _create_csop_individual(
     fixed_start_by_class: Dict[UUID, Tuple[int, int, List[int]]] = {}
     for cid, c in classes.items():
         if c.enforce_same_start_time and class_starts[cid]:
-            fixed_start_by_class[cid] = random.choice(class_starts[cid])
+            fixed_start_by_class[cid] = rng.choice(class_starts[cid])
 
     for cid, idx in reqs:
         cls = classes[cid]
-        d = random.choice(class_dates[cid])
+        d = rng.choice(class_dates[cid])
         if cid in fixed_start_by_class:
             s_min, e_min, t_slots = fixed_start_by_class[cid]
         else:
-            s_min, e_min, t_slots = random.choice(class_starts[cid])
-        tid = random.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else next(iter(teachers))
-        rid = random.choice(class_rooms[cid])
+            s_min, e_min, t_slots = rng.choice(class_starts[cid])
+        tid = rng.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else next(iter(teachers))
+        rid = rng.choice(class_rooms[cid])
         ind.append(SessionAssignment(
             class_id=cid,
             session_index=idx,
@@ -170,8 +172,10 @@ def _repair_csop_individual(
     rooms: Dict[UUID, RoomInput],
     op_hours: OperatingHoursConfig,
     all_dates: List[date],
+    rng: Optional[random.Random] = None,
 ) -> None:
     """Greedy repair for HC2-HC9 on a 5D CSOP individual."""
+    rng = rng or random.Random()
     class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in classes.items()}
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in classes.items()}
     class_rooms = {cid: _eligible_rooms_for_class(c, rooms) for cid, c in classes.items()}
@@ -222,10 +226,10 @@ def _repair_csop_individual(
             c_starts = class_starts[a.class_id]
             c_rooms = class_rooms[a.class_id]
             for _ in range(30):
-                ct_id = random.choice(c_teachers)
-                cd = random.choice(c_dates)
-                cs, ce, cslots = random.choice(c_starts)
-                cr_id = random.choice(c_rooms)
+                ct_id = rng.choice(c_teachers)
+                cd = rng.choice(c_dates)
+                cs, ce, cslots = rng.choice(c_starts)
+                cr_id = rng.choice(c_rooms)
                 if _is_valid(ct_id, cd, cs, ce, cr_id):
                     a.teacher_id = ct_id
                     a.session_date = cd
@@ -284,8 +288,9 @@ def run_ga_csop(
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in class_map.items()}
     class_rooms = {cid: _eligible_rooms_for_class(c, room_map) for cid, c in class_map.items()}
 
+    rng = random.Random(config.solver_seed)
     population = [
-        _create_csop_individual(reqs, class_map, teacher_map, room_map, op_hours, all_dates)
+        _create_csop_individual(reqs, class_map, teacher_map, room_map, op_hours, all_dates, rng=rng)
         for _ in range(config.population_size)
     ]
 
@@ -349,13 +354,13 @@ def run_ga_csop(
         next_gen = [copy.deepcopy(population[i]) for i in ranked[:config.elitism_count]]
 
         while len(next_gen) < config.population_size:
-            t1 = random.sample(range(len(population)), min(config.tournament_size, len(population)))
+            t1 = rng.sample(range(len(population)), min(config.tournament_size, len(population)))
             p1 = population[max(t1, key=lambda i: fits[i])]
-            t2 = random.sample(range(len(population)), min(config.tournament_size, len(population)))
+            t2 = rng.sample(range(len(population)), min(config.tournament_size, len(population)))
             p2 = population[max(t2, key=lambda i: fits[i])]
 
-            if random.random() < config.crossover_rate and len(p1) > 1:
-                pt = random.randint(1, len(p1) - 1)
+            if rng.random() < config.crossover_rate and len(p1) > 1:
+                pt = rng.randint(1, len(p1) - 1)
                 c1 = copy.deepcopy(p1[:pt]) + copy.deepcopy(p2[pt:])
                 c2 = copy.deepcopy(p2[:pt]) + copy.deepcopy(p1[pt:])
             else:
@@ -363,14 +368,14 @@ def run_ga_csop(
 
             for child in (c1, c2):
                 for a in child:
-                    if random.random() < p_m:
+                    if rng.random() < p_m:
                         cls = class_map[a.class_id]
-                        a.session_date = random.choice(class_dates[a.class_id])
-                        s_m, e_m, slots = random.choice(class_starts[a.class_id])
+                        a.session_date = rng.choice(class_dates[a.class_id])
+                        s_m, e_m, slots = rng.choice(class_starts[a.class_id])
                         a.start_minute, a.end_minute, a.time_slots = s_m, e_m, list(slots)
-                        a.teacher_id = random.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else a.teacher_id
-                        a.room_id = random.choice(class_rooms[a.class_id])
-                _repair_csop_individual(child, class_map, teacher_map, room_map, op_hours, all_dates)
+                        a.teacher_id = rng.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else a.teacher_id
+                        a.room_id = rng.choice(class_rooms[a.class_id])
+                _repair_csop_individual(child, class_map, teacher_map, room_map, op_hours, all_dates, rng=rng)
                 next_gen.append(child)
                 if len(next_gen) >= config.population_size:
                     break
