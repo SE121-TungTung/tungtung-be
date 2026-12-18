@@ -575,9 +575,17 @@ class CPSATScheduleSolver:
             model.Minimize(sum(obj_terms))
 
         # Solve
+        model_build_s = _time.perf_counter() - t_start
+        n_bool_vars = len(candidates)
+        n_intervals = (
+            sum(len(v) for v in teacher_intervals.values())
+            + sum(len(v) for v in room_intervals.values())
+            + sum(len(v) for v in group_intervals.values())
+        )
         workers = max(1, int(getattr(self.config, "num_search_workers", 4)))
         solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = max(0.5, time_limit - (_time.perf_counter() - t_start) - 0.5)
+        reserve = min(2.0, 0.02 * time_limit)
+        solver.parameters.max_time_in_seconds = max(0.1, time_limit - model_build_s - reserve)
         solver.parameters.num_search_workers = workers
         if getattr(self.config, "solver_seed", None) is not None:
             solver.parameters.random_seed = int(self.config.solver_seed)
@@ -603,6 +611,10 @@ class CPSATScheduleSolver:
                 cpsat_call_count=1,
                 num_search_workers=workers,
                 ortools_version=ortools.__version__,
+                unused_time_s=max(0.0, time_limit - runtime_cpsat),
+                model_build_s=model_build_s,
+                n_bool_vars=n_bool_vars,
+                n_intervals=n_intervals,
             )
 
         assignments: List[SessionAssignment] = [
@@ -638,6 +650,10 @@ class CPSATScheduleSolver:
             cpsat_call_count=1,
             num_search_workers=workers,
             ortools_version=ortools.__version__,
+            unused_time_s=max(0.0, time_limit - runtime_cpsat),
+            model_build_s=model_build_s,
+            n_bool_vars=n_bool_vars,
+            n_intervals=n_intervals,
         )
 
     def solve(self, max_time_in_seconds: float = 30.0) -> GAResult:

@@ -66,19 +66,22 @@ def run_hybrid_seq(
     op_hours: OperatingHoursConfig,
     config: ScheduleConfig,
     date_range: Tuple[date, date],
-    ga_budget_ratio: float = 0.35,
+    ga_budget_ratio: float = 0.2,
+    ga_max_generations: int = 50,
 ) -> SolverResult:
     """
     HYBRID_SEQ: GA warm-start followed by CP-SAT exact refinement.
     """
     t_total_start = _time.perf_counter()
     total_budget = max(2.0, config.time_limit_seconds)
-    ga_budget = max(1.0, total_budget * ga_budget_ratio)
+    reserve = min(2.0, 0.02 * total_budget)
+    ga_budget = max(0.5, min(total_budget * ga_budget_ratio, total_budget - reserve - 0.5))
 
     # Phase 1: GA warm-start
     ga_cfg = copy.deepcopy(config)
     ga_cfg.time_limit_seconds = ga_budget
-    ga_cfg.generations = min(config.generations, 100)
+    ga_cfg.generations = min(config.generations, ga_max_generations)
+    ga_cfg.stop_on_first_feasible = True
 
     ga_res = run_ga_csop(
         classes=classes,
@@ -89,10 +92,11 @@ def run_hybrid_seq(
         date_range=date_range,
     )
     runtime_ga = ga_res.runtime_total
-    warm_start = ga_res.assignments if ga_res.hard_violations == 0 else None
+    hint_used = ga_res.hard_violations == 0
+    warm_start = ga_res.assignments if hint_used else None
 
-    # Phase 2: CP-SAT with warm-start hints
-    remaining = max(1.0, total_budget - (_time.perf_counter() - t_total_start))
+    # Phase 2: CP-SAT with warm-start hints (unused GA time returned to CP-SAT)
+    remaining = max(0.5, total_budget - (_time.perf_counter() - t_total_start) - reserve)
     solver = CPSATScheduleSolver.from_csop(
         classes=classes,
         rooms=rooms,
@@ -107,6 +111,7 @@ def run_hybrid_seq(
     )
     runtime_cpsat = cp_res.runtime_cpsat
     runtime_total = _time.perf_counter() - t_total_start
+    unused_time = max(0.0, total_budget - runtime_total)
 
     # Feasible-only fallback
     if cp_res.solver_status in ("OPTIMAL", "FEASIBLE") and cp_res.hard_violations == 0:
@@ -118,14 +123,19 @@ def run_hybrid_seq(
         cp_res.runtime_total = runtime_total
         cp_res.time_to_first_feasible = ttff
         cp_res.generations_run = ga_res.generations_run
+        cp_res.ga_stop_reason = ga_res.ga_stop_reason
+        cp_res.hint_used = hint_used
+        cp_res.unused_time_s = unused_time
         return cp_res
 
-    if ga_res.hard_violations == 0:
+    if hint_used:
         logger.warning("HYBRID_SEQ: CP-SAT did not return a feasible solution; falling back to feasible GA seed.")
         ga_res.runtime_ga = runtime_ga
         ga_res.runtime_cpsat = runtime_cpsat
         ga_res.runtime_total = runtime_total
         ga_res.cpsat_call_count = 1
+        ga_res.hint_used = hint_used
+        ga_res.unused_time_s = unused_time
         return ga_res
 
     # Neither found feasible
@@ -138,6 +148,11 @@ def run_hybrid_seq(
         runtime_cpsat=runtime_cpsat,
         cpsat_call_count=1,
         generations_run=ga_res.generations_run,
+        ga_stop_reason=ga_res.ga_stop_reason,
+        hint_used=hint_used,
+        unused_time_s=unused_time,
+        num_search_workers=cp_res.num_search_workers,
+        ortools_version=cp_res.ortools_version,
     )
 
 
@@ -179,8 +194,11 @@ def run_hybrid_sel(
     time_to_first_feasible: Optional[float] = None
     runtime_cpsat = 0.0
     cpsat_calls = 0
+    rho_frees: List[float] = []
     stagnation = 0
     gen = 0
+    reserve = min(2.0, 0.02 * config.time_limit_seconds) if config.time_limit_seconds > 0 else 0.0
+    stop_reason = "max_generations"
 
     cp_solver = CPSATScheduleSolver.from_csop(
         classes=classes,
@@ -192,7 +210,8 @@ def run_hybrid_sel(
     )
 
     for gen in range(config.generations):
-        if config.time_limit_seconds > 0 and (_time.perf_counter() - t_total_start) >= config.time_limit_seconds:
+        if config.time_limit_seconds > 0 and (_time.perf_counter() - t_total_start) >= max(0.1, config.time_limit_seconds - reserve):
+            stop_reason = "budget"
             break
 
         evals = [
@@ -216,11 +235,11 @@ def run_hybrid_sel(
         if best_hard == 0 and time_to_first_feasible is None:
             time_to_first_feasible = _time.perf_counter() - t_total_start
 
-        # Periodic LNS Fix-and-Optimize on top elite_k individuals
+        # Periodic LNS Fix-and-Optimize on top elite_k individuals (K-A6: only feasible elites)
         if (
             gen > 0
             and gen % max(1, config.elite_repair_period) == 0
-            and (_time.perf_counter() - t_total_start) + 1.0 < config.time_limit_seconds
+            and (_time.perf_counter() - t_total_start) + reserve + 0.6 < config.time_limit_seconds
         ):
             # Choose a neighborhood window of dates (or subset of classes)
             win_start = rng.choice(all_dates)
@@ -228,8 +247,11 @@ def run_hybrid_sel(
             win_dates = {d for d in all_dates if win_start <= d <= win_end}
 
             for idx in ranked[: max(1, min(config.elite_k, len(ranked)))]:
-                if (_time.perf_counter() - t_total_start) + 0.5 >= config.time_limit_seconds:
+                if (_time.perf_counter() - t_total_start) + reserve + 0.5 >= config.time_limit_seconds:
                     break
+                if evals[idx][1] != 0:
+                    # K-A6: skip infeasible elite
+                    continue
                 elite = population[idx]
                 free_keys: Set[Tuple[UUID, int]] = {
                     (a.class_id, a.session_index)
@@ -241,11 +263,13 @@ def run_hybrid_sel(
                     sample_n = max(1, len(elite) // 3)
                     free_keys = {(a.class_id, a.session_index) for a in rng.sample(elite, sample_n)}
 
+                rho_frees.append(len(free_keys) / max(1, len(elite)))
+                rem_budget = config.time_limit_seconds - (_time.perf_counter() - t_total_start) - reserve
                 t_cp0 = _time.perf_counter()
                 lns_res = cp_solver.solve_csop(
                     max_time_in_seconds=min(
                         config.lns_time_limit_seconds,
-                        max(0.5, config.time_limit_seconds - (_time.perf_counter() - t_total_start)),
+                        max(0.5, rem_budget),
                     ),
                     warm_start=elite,
                     fixed_assignments=elite,
@@ -308,6 +332,7 @@ def run_hybrid_sel(
 
     runtime_total = _time.perf_counter() - t_total_start
     runtime_ga = max(0.0, runtime_total - runtime_cpsat)
+    unused_time = max(0.0, config.time_limit_seconds - runtime_total) if config.time_limit_seconds > 0 else 0.0
     best_ind = best_ind or population[0]
     h_count, h_details = validate_hard_constraints(best_ind, teacher_map, room_map, class_map, op_hours, date_range)
     bd = evaluate_soft_objective(best_ind, teacher_map, room_map, class_map, config, op_hours)
@@ -327,6 +352,12 @@ def run_hybrid_sel(
         time_to_first_feasible=time_to_first_feasible,
         cpsat_call_count=cpsat_calls,
         generations_run=gen + 1,
+        ga_stop_reason=stop_reason,
+        unused_time_s=unused_time,
+        rho_free_mean=(sum(rho_frees) / len(rho_frees)) if rho_frees else None,
+        rho_free_min=min(rho_frees) if rho_frees else None,
+        rho_free_max=max(rho_frees) if rho_frees else None,
+        num_search_workers=max(1, int(getattr(config, "num_search_workers", 4))),
     )
 
 

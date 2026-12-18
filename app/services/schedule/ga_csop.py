@@ -383,9 +383,12 @@ def run_ga_csop(
     stagnation = 0
     time_to_first_feasible: Optional[float] = None
     gen = 0
+    stop_reason = "max_generations"
+    reserve = min(2.0, 0.02 * config.time_limit_seconds) if config.time_limit_seconds > 0 else 0.0
 
     for gen in range(config.generations):
-        if config.time_limit_seconds > 0 and (_time.perf_counter() - t_start) >= config.time_limit_seconds:
+        if config.time_limit_seconds > 0 and (_time.perf_counter() - t_start) >= max(0.1, config.time_limit_seconds - reserve):
+            stop_reason = "budget"
             break
 
         evals = [
@@ -415,10 +418,15 @@ def run_ga_csop(
             except Exception:
                 pass
 
+        if getattr(config, "stop_on_first_feasible", False) and best_hard == 0:
+            stop_reason = "first_feasible"
+            break
+
         # Convergence check on Z (only when feasible)
         if best_hard == 0 and len(z_history) >= config.convergence_window:
             recent = z_history[-config.convergence_window:]
             if abs(recent[-1] - recent[0]) / max(1.0, abs(recent[-1])) < 0.001:
+                stop_reason = "early_convergence"
                 break
 
         # Adaptive mutation rate
@@ -469,6 +477,8 @@ def run_ga_csop(
     bd = evaluate_soft_objective(best_ind, teacher_map, room_map, class_map, config, op_hours)
     status = "FEASIBLE" if h_count == 0 else "NO_FEASIBLE"
 
+    runtime_total = _time.perf_counter() - t_start
+    unused = max(0.0, config.time_limit_seconds - runtime_total) if config.time_limit_seconds > 0 else 0.0
     return SolverResult(
         assignments=best_ind,
         solver_status=status,
@@ -481,4 +491,6 @@ def run_ga_csop(
         runtime_ga=runtime_total,
         time_to_first_feasible=time_to_first_feasible,
         generations_run=gen + 1 if z_history else 0,
+        ga_stop_reason=stop_reason,
+        unused_time_s=unused,
     )
