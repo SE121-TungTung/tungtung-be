@@ -18,8 +18,10 @@ from app.models.notification import NotificationType, NotificationPriority
 from app.services.system.notification_service import notification_service
 from app.core.exceptions import APIException
 from app.core.rate_limit import (
+    agent_user_rpm_limiter,
     chatbot_user_limiter,
     guest_ai_grader_ip_limiter,
+    public_agent_ip_rpm_limiter,
     public_chatbot_ip_limiter,
 )
 from app.services.ai.agent_tools_service import agent_tools_service
@@ -205,6 +207,20 @@ async def _safe_build_catalog_snapshot(db: Session) -> Optional[dict]:
         return None
 
 
+async def _check_public_agent_redis_rpm(request: Request, current_user: User | None) -> tuple[bool, object, object]:
+    """Kiểm tra RPM trên Redis cho Agent; nếu vượt ngưỡng thì hạ cấp mượt sang RAG."""
+    if current_user is not None:
+        ok, _ = await agent_user_rpm_limiter.try_consume(
+            identifier=current_user.id,
+            role=current_user.role,
+        )
+        return ok, (agent_user_rpm_limiter if ok else None), (current_user.id if ok else None)
+
+    ip_address = _extract_client_ip(request)
+    ok, _ = await public_agent_ip_rpm_limiter.try_consume(identifier=ip_address, role=None)
+    return ok, (public_agent_ip_rpm_limiter if ok else None), (ip_address if ok else None)
+
+
 @router.post("/chatbot/ask", response_model=ApiResponse[dict])
 async def public_chat_with_ai(
     request: Request,
@@ -213,6 +229,7 @@ async def public_chat_with_ai(
     current_user: User | None = Depends(get_current_user_optional),
 ):
     limiter, identifier, role_label = await _check_and_increment_public_quota(request, current_user)
+    rpm_ok, rpm_limiter, rpm_identifier = await _check_public_agent_redis_rpm(request, current_user)
     client_key = (
         f"ip:{hashlib.sha256(_extract_client_ip(request).encode()).hexdigest()[:16]}"
         if current_user is None
@@ -230,11 +247,15 @@ async def public_chat_with_ai(
             auth_token=request.headers.get("authorization"),
             client_key=client_key,
             catalog_snapshot=catalog_snapshot,
+            agent_rpm_exceeded=not rpm_ok,
+            gateway_rpm_checked=True,
         )
         return ApiResponse(data=response)
     except Exception as e:
         if limiter and identifier is not None:
             await limiter.rollback(identifier)
+        if rpm_limiter and rpm_identifier is not None:
+            await rpm_limiter.rollback(rpm_identifier)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -246,6 +267,7 @@ async def public_chat_with_ai_stream(
     current_user: User | None = Depends(get_current_user_optional),
 ):
     limiter, identifier, role_label = await _check_and_increment_public_quota(request, current_user)
+    rpm_ok, rpm_limiter, rpm_identifier = await _check_public_agent_redis_rpm(request, current_user)
     client_key = (
         f"ip:{hashlib.sha256(_extract_client_ip(request).encode()).hexdigest()[:16]}"
         if current_user is None
@@ -263,6 +285,8 @@ async def public_chat_with_ai_stream(
             auth_token=request.headers.get("authorization"),
             client_key=client_key,
             catalog_snapshot=catalog_snapshot,
+            agent_rpm_exceeded=not rpm_ok,
+            gateway_rpm_checked=True,
         )
 
         async def sse_wrapper():
@@ -276,4 +300,6 @@ async def public_chat_with_ai_stream(
     except Exception as e:
         if limiter and identifier is not None:
             await limiter.rollback(identifier)
+        if rpm_limiter and rpm_identifier is not None:
+            await rpm_limiter.rollback(rpm_identifier)
         raise HTTPException(status_code=500, detail=str(e))

@@ -1,7 +1,5 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
-from fastapi.staticfiles import StaticFiles
-import os
 import app.core.database as database
 from app.core.config import settings
 from app.core.exceptions import APIException, api_exception_handler, http_exception_handler, global_exception_handler, validation_exception_handler
@@ -19,19 +17,9 @@ from fastapi import APIRouter
 from contextlib import asynccontextmanager
 import asyncio
 from app.core.redis import redis_manager
+from app.services.ai.chatbot_service import chatbot_service
+from app.services.infra.websocket import manager as websocket_manager
 from app.services.streak import streak_service
-
-app = FastAPI(
-    title=settings.PROJECT_NAME,
-    version=settings.VERSION
-    #,
-    #openapi_url=f"{settings.API_V1_STR}/openapi.json"
-)
-
-app.add_exception_handler(APIException, api_exception_handler)
-app.add_exception_handler(HTTPException, http_exception_handler)
-app.add_exception_handler(RequestValidationError, validation_exception_handler)
-app.add_exception_handler(Exception, global_exception_handler)
 
 async def _streak_reminder_loop():
     while True:
@@ -51,15 +39,28 @@ async def _streak_reminder_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("Application startup: Starting WebSocket Heartbeat...")
-    message.manager.start_heartbeat()
+    websocket_manager.start_heartbeat()
     await redis_manager.init_redis()
     reminder_task = asyncio.create_task(_streak_reminder_loop())
     yield
     print("Application shutdown: Stopping WebSocket Heartbeat...")
     reminder_task.cancel()
-    if message.manager._heartbeat_task:
-        message.manager._heartbeat_task.cancel()
+    if websocket_manager._heartbeat_task:
+        websocket_manager._heartbeat_task.cancel()
+    await chatbot_service.close()
     await redis_manager.close_redis()
+
+
+app = FastAPI(
+    title=settings.PROJECT_NAME,
+    version=settings.VERSION,
+    lifespan=lifespan,
+)
+
+app.add_exception_handler(APIException, api_exception_handler)
+app.add_exception_handler(HTTPException, http_exception_handler)
+app.add_exception_handler(RequestValidationError, validation_exception_handler)
+app.add_exception_handler(Exception, global_exception_handler)
 
 db = database.get_db()
 
@@ -128,8 +129,3 @@ api_router.include_router(streak.router)
 api_router.include_router(system_config.router)
 
 app.include_router(api_router, prefix="/api/v1")
-
-os.makedirs("media/receipts", exist_ok=True)
-os.makedirs("media/certificates", exist_ok=True)
-app.mount("/receipts", StaticFiles(directory="media/receipts"), name="receipts")
-app.mount("/media", StaticFiles(directory="media"), name="media")

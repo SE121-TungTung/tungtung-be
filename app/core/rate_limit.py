@@ -142,6 +142,21 @@ class RateLimiter:
             "remaining": max(0, limit - new_count),
         }
 
+    async def try_consume(
+        self, identifier: Union[str, UUID], role: Optional[Union[UserRole, str]] = None
+    ) -> tuple[bool, dict]:
+        """
+        Kiểm tra & tiêu thụ 1 đơn vị quota mà không ném HTTP 429 khi vượt ngưỡng.
+        Dùng cho Agent RPM limiter để tự động hạ cấp mượt sang chế độ RAG.
+        """
+        try:
+            info = await self.check_and_consume(identifier=identifier, role=role)
+            return True, info
+        except APIException as exc:
+            if exc.status_code == 429:
+                return False, exc.details or {}
+            raise
+
     async def rollback(self, identifier: Union[str, UUID]) -> None:
         """Rollback 1 quota unit in case of downstream failures."""
         key = self.get_cache_key(identifier)
@@ -368,3 +383,27 @@ ADAPTIVE_QUIZ_DAILY_LIMIT_BY_ROLE: Dict[UserRole, int] = {
     UserRole.CENTER_ADMIN: 50,
     UserRole.SYSTEM_ADMIN: 50,
 }
+
+public_agent_ip_rpm_limiter = RateLimiter(
+    resource="chatbot_agent_rpm",
+    default_limit=5,
+    period_seconds=60,
+    by_ip=True,
+)
+
+agent_user_rpm_limiter = RateLimiter(
+    resource="chatbot_agent_rpm",
+    role_limits={
+        UserRole.GUEST: 5,
+        UserRole.GUEST_STUDENT: 8,
+        UserRole.STUDENT: 10,
+        UserRole.TEACHER: 15,
+        UserRole.TA: 15,
+        UserRole.OFFICE_ADMIN: 20,
+        UserRole.CENTER_ADMIN: 20,
+        UserRole.SYSTEM_ADMIN: 20,
+    },
+    default_limit=10,
+    period_seconds=60,
+    by_ip=False,
+)

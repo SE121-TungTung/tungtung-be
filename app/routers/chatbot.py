@@ -14,7 +14,12 @@ from app.core.database import get_db, SessionLocal
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse, PaginationResponse
 from app.core.exceptions import APIException
-from app.core.rate_limit import chatbot_user_limiter, public_chatbot_ip_limiter
+from app.core.rate_limit import (
+    chatbot_user_limiter,
+    public_chatbot_ip_limiter,
+    agent_user_rpm_limiter,
+    public_agent_ip_rpm_limiter,
+)
 from app.dependencies import get_current_user, get_current_user_optional, get_current_admin_user, CommonQueryParams
 
 from app.services.ai.agent_tools_service import agent_tools_service
@@ -193,6 +198,24 @@ async def _enforce_chatbot_quota(http_request: Request, current_user) -> tuple[o
 _enforce_chatbot_quota_if_guest = _enforce_chatbot_quota
 
 
+async def _check_agent_redis_rpm(http_request: Request, current_user) -> tuple[bool, object, object]:
+    """
+    Kiểm tra bộ đếm Agent RPM tập trung trên Redis.
+    Nếu vượt ngưỡng phút -> trả về (False, limiter, identifier) để hạ cấp mượt sang RAG thay vì lỗi 429.
+    """
+    if current_user is None:
+        forwarded = http_request.headers.get("X-Forwarded-For")
+        ip = forwarded.split(",")[0].strip() if forwarded else (http_request.client.host if http_request.client else "unknown")
+        ok, _ = await public_agent_ip_rpm_limiter.try_consume(identifier=ip, role=None)
+        return ok, (public_agent_ip_rpm_limiter if ok else None), (ip if ok else None)
+
+    ok, _ = await agent_user_rpm_limiter.try_consume(
+        identifier=current_user.id,
+        role=current_user.role,
+    )
+    return ok, (agent_user_rpm_limiter if ok else None), (current_user.id if ok else None)
+
+
 async def _safe_build_catalog_snapshot(db: Session) -> Optional[dict]:
     try:
         return await agent_tools_service.build_public_catalog_snapshot(db)
@@ -214,6 +237,7 @@ async def chat_with_ai(
     real_role = current_user.role.value
     auth_header = http_request.headers.get("authorization")
     limiter, identifier = await _enforce_chatbot_quota_if_guest(http_request, current_user)
+    rpm_ok, rpm_limiter, rpm_identifier = await _check_agent_redis_rpm(http_request, current_user)
     catalog_snapshot = await _safe_build_catalog_snapshot(db)
 
     try:
@@ -227,15 +251,21 @@ async def chat_with_ai(
             auth_token=auth_header,
             simulate_429=request.simulate_429,
             catalog_snapshot=catalog_snapshot,
+            agent_rpm_exceeded=not rpm_ok,
+            gateway_rpm_checked=True,
         )
         return ApiResponse(data=response)
     except APIException:
         if limiter and identifier is not None:
             await limiter.rollback(identifier)
+        if rpm_limiter and rpm_identifier is not None:
+            await rpm_limiter.rollback(rpm_identifier)
         raise
     except Exception as e:
         if limiter and identifier is not None:
             await limiter.rollback(identifier)
+        if rpm_limiter and rpm_identifier is not None:
+            await rpm_limiter.rollback(rpm_identifier)
         raise APIException(
             status_code=500,
             code="CHAT_ERROR",
@@ -255,6 +285,7 @@ async def chat_with_ai_stream(
     real_role = current_user.role.value
     auth_header = http_request.headers.get("authorization")
     limiter, identifier = await _enforce_chatbot_quota_if_guest(http_request, current_user)
+    rpm_ok, rpm_limiter, rpm_identifier = await _check_agent_redis_rpm(http_request, current_user)
     catalog_snapshot = await _safe_build_catalog_snapshot(db)
 
     try:
@@ -268,6 +299,8 @@ async def chat_with_ai_stream(
             auth_token=auth_header,
             simulate_429=request.simulate_429,
             catalog_snapshot=catalog_snapshot,
+            agent_rpm_exceeded=not rpm_ok,
+            gateway_rpm_checked=True,
         )
 
         async def sse_wrapper():
@@ -281,10 +314,14 @@ async def chat_with_ai_stream(
     except APIException:
         if limiter and identifier is not None:
             await limiter.rollback(identifier)
+        if rpm_limiter and rpm_identifier is not None:
+            await rpm_limiter.rollback(rpm_identifier)
         raise
     except Exception as e:
         if limiter and identifier is not None:
             await limiter.rollback(identifier)
+        if rpm_limiter and rpm_identifier is not None:
+            await rpm_limiter.rollback(rpm_identifier)
         logger.error(f"Error in chat stream: {e}")
         raise APIException(
             status_code=500,
@@ -310,6 +347,7 @@ async def chat_with_ai_stream_get(
     uid = str(current_user.id) if current_user and hasattr(current_user, "id") else None
     auth_header = http_request.headers.get("authorization")
     limiter, identifier = await _enforce_chatbot_quota_if_guest(http_request, current_user)
+    rpm_ok, rpm_limiter, rpm_identifier = await _check_agent_redis_rpm(http_request, current_user)
     client_key = None
     if current_user is None:
         forwarded = http_request.headers.get("X-Forwarded-For")
@@ -328,6 +366,8 @@ async def chat_with_ai_stream_get(
             simulate_429=simulate_429,
             client_key=client_key,
             catalog_snapshot=catalog_snapshot,
+            agent_rpm_exceeded=not rpm_ok,
+            gateway_rpm_checked=True,
         )
 
         async def sse_wrapper():
@@ -341,10 +381,14 @@ async def chat_with_ai_stream_get(
     except APIException:
         if limiter and identifier is not None:
             await limiter.rollback(identifier)
+        if rpm_limiter and rpm_identifier is not None:
+            await rpm_limiter.rollback(rpm_identifier)
         raise
     except Exception as e:
         if limiter and identifier is not None:
             await limiter.rollback(identifier)
+        if rpm_limiter and rpm_identifier is not None:
+            await rpm_limiter.rollback(rpm_identifier)
         logger.error(f"Error in GET chat stream: {e}")
         raise APIException(
             status_code=500,
@@ -355,13 +399,17 @@ async def chat_with_ai_stream_get(
 @router.post("/evaluation/ragas-benchmark", response_model=ApiResponse[dict])
 async def run_ragas_benchmark_endpoint(
     sample_size: Optional[int] = Query(None, description="Số lượng câu hỏi test (mặc định 80)"),
+    use_llm_judge: bool = Query(True, description="Chạy bổ sung Gemini LLM-as-a-Judge"),
     current_user = Depends(get_current_admin_user)
 ):
     """
     Chạy đánh giá định lượng 4 chỉ số RAGAs trên bộ Ground-Truth 80 câu.
     """
     try:
-        data = await chatbot_service.trigger_ragas_benchmark(sample_size=sample_size)
+        data = await chatbot_service.trigger_ragas_benchmark(
+            sample_size=sample_size,
+            use_llm_judge=use_llm_judge,
+        )
         return ApiResponse(data=data, message="Hoàn tất chạy đánh giá định lượng RAGAs")
     except Exception as e:
         raise APIException(status_code=500, code="RAGAS_EVAL_ERROR", message=str(e))
@@ -834,6 +882,41 @@ async def update_document(
             code="UPDATE_FAILED",
             message=f"Failed to update document: {str(e)}"
         )
+
+
+@router.post("/admin/documents/sync", response_model=ApiResponse[dict])
+async def sync_documents_to_vector_store(
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_admin_user),
+):
+    """
+    Đồng bộ metadata & audience của các tài liệu đang hoạt động trong PostgreSQL sang Qdrant Vector Store
+    (giúp phục hồi đồng nhất sau khi container HF Space khởi động lại).
+    """
+    _ensure_chatbot_documents_schema(db)
+    docs = (
+        db.query(ChatbotDocument)
+        .filter(
+            ChatbotDocument.status == DocStatus.completed,
+            ChatbotDocument.doc_id.isnot(None),
+        )
+        .all()
+    )
+    payload = [
+        {
+            "doc_id": d.doc_id,
+            "filename": d.filename,
+            "doc_category": d.category.value if hasattr(d.category, "value") else str(d.category),
+            "audience": list(d.audience or DEFAULT_DOCUMENT_AUDIENCE),
+            "audience_reviewed": bool(d.audience_reviewed),
+        }
+        for d in docs
+    ]
+    result = await chatbot_service.sync_documents_metadata(payload)
+    return ApiResponse(
+        data=result,
+        message=f"Đã kiểm tra đồng bộ {len(payload)} tài liệu với Vector Store.",
+    )
 
 
 # ============================================================

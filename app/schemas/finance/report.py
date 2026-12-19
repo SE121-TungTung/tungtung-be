@@ -134,6 +134,7 @@ class ExportJobResponse(BaseModel):
 
     filters: Optional[dict] = None
     file_url: Optional[str] = Field(None, description="Link download khi completed")
+    expires_at: Optional[datetime] = Field(None, description="Thời điểm signed URL hết hạn")
     error_message: Optional[str] = Field(None, description="Chi tiết lỗi nếu failed")
 
     created_by: Optional[UUID] = None

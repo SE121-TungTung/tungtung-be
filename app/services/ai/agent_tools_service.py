@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 ACTIVE_COURSES_CACHE_KEY = "catalog:agent:active_courses:v1"
 OPEN_CLASSES_CACHE_KEY = "catalog:agent:open_classes:v1"
+PUBLIC_CATALOG_CACHE_KEY = "cache:public_catalog_snapshot:v1"
+PUBLIC_CATALOG_CACHE_TTL_SECONDS = 60
 CATALOG_CACHE_TTL_SECONDS = 60
 
 
@@ -221,16 +223,52 @@ class AgentToolsService:
             "classes": filtered,
         }
 
-    async def build_public_catalog_snapshot(self, db: Session) -> dict:
-        """Build combined snapshot of active courses and open classes for agent requests."""
+    async def invalidate_public_catalog_snapshot_cache(self) -> None:
+        """Delete cached combined public catalog snapshot in Redis."""
+        client = redis_manager.redis_client
+        if client is None:
+            return
+        try:
+            await client.delete(PUBLIC_CATALOG_CACHE_KEY)
+        except Exception as exc:
+            logger.warning(f"Failed invalidating public catalog snapshot cache: {exc}")
+
+    async def build_public_catalog_snapshot(self, db: Session, use_cache: bool = True) -> dict:
+        """Build combined snapshot of active courses and open classes for agent requests (Redis-cached 60s)."""
+        if use_cache:
+            client = redis_manager.redis_client
+            if client is not None:
+                try:
+                    raw = await client.get(PUBLIC_CATALOG_CACHE_KEY)
+                    if raw:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict) and "courses" in parsed and "open_classes" in parsed:
+                            return parsed
+                except Exception as exc:
+                    logger.warning(f"Failed reading public catalog snapshot cache: {exc}")
+
         courses_res = await self.get_active_courses_catalog(db)
         classes_res = await self.get_open_classes_catalog(db)
-        return {
+        snapshot = {
             "courses": courses_res["courses"],
             "open_classes": classes_res["classes"],
             "total_active_courses": courses_res["total_active_courses"],
             "total_open_classes": classes_res["total_open_classes"],
         }
+
+        if use_cache:
+            client = redis_manager.redis_client
+            if client is not None:
+                try:
+                    await client.set(
+                        PUBLIC_CATALOG_CACHE_KEY,
+                        json.dumps(snapshot, ensure_ascii=False, default=str),
+                        ex=PUBLIC_CATALOG_CACHE_TTL_SECONDS,
+                    )
+                except Exception as exc:
+                    logger.warning(f"Failed writing public catalog snapshot cache: {exc}")
+
+        return snapshot
 
     async def get_user_quota_status(self, db: Session, user: User) -> dict:
         """Return current daily & resource quotas for the authenticated user without consuming quota."""
