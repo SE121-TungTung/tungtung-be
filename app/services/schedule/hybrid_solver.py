@@ -1,15 +1,333 @@
-import logging
-import time
-from typing import List, Tuple, Optional
-from datetime import date
-from ortools.sat.python import cp_model
+"""
+Hybrid GA + CP-SAT Solvers (HYBRID_SEQ & HYBRID_SEL)
+=====================================================
+Implements both hybrid architectures from Section IV of the report:
+1. HYBRID_SEQ: Sequential GA warm-start -> CP-SAT exact refinement
+   - Stops GA early once a feasible seed is found (or budget expires)
+   - Passes feasible seed as warm-start hints to CP-SAT
+   - Feasible-only fallback: never returns an infeasible GA solution
+   - Tracks split runtimes (runtime_ga, runtime_cpsat, runtime_total)
+2. HYBRID_SEL: Selective LNS (Fix-and-Optimize) Memetic Hybrid
+   - Runs GA population; every `elite_repair_period` generations, refines
+     top `elite_k` individuals via bounded CP-SAT neighborhood subproblems
+   - Tracks cpsat_call_count, runtime_ga, runtime_cpsat, runtime_total
+3. Legacy `run_hybrid(...)` preserved for backward compatibility.
+"""
+from __future__ import annotations
 
-from app.services.schedule.genetic_algorithm import (
-    GAClassInput, GARoomInput, GAConstraintInput, TimeSlotConfig, GAConfig, GAResult, run_ga, CONSECUTIVE_SLOT_GROUPS, evaluate_fitness
-)
+import copy
+import logging
+import random
+import time as _time
+from datetime import date, timedelta
+from typing import List, Optional, Set, Tuple
+from uuid import UUID
+
 from app.services.schedule.cp_sat_solver import CPSATScheduleSolver
+from app.services.schedule.evaluator import evaluate_soft_objective, validate_hard_constraints
+from app.services.schedule.ga_csop import (
+    _build_date_list,
+    _create_csop_individual,
+    _eligible_dates_for_class,
+    _eligible_rooms_for_class,
+    _evaluate_csop_individual,
+    _generate_candidate_starts,
+    _repair_csop_individual,
+    _session_requirements,
+    run_ga_csop,
+)
+from app.services.schedule.genetic_algorithm import (
+    GAClassInput,
+    GAConfig,
+    GAConstraintInput,
+    GAResult,
+    GARoomInput,
+    TimeSlotConfig,
+    run_ga,
+)
+from app.services.schedule.models import (
+    ClassInput,
+    OperatingHoursConfig,
+    PenaltyBreakdown,
+    RoomInput,
+    ScheduleConfig,
+    SessionAssignment,
+    SolverResult,
+    TeacherInput,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def run_hybrid_seq(
+    classes: List[ClassInput],
+    rooms: List[RoomInput],
+    teachers: List[TeacherInput],
+    op_hours: OperatingHoursConfig,
+    config: ScheduleConfig,
+    date_range: Tuple[date, date],
+    ga_budget_ratio: float = 0.35,
+) -> SolverResult:
+    """
+    HYBRID_SEQ: GA warm-start followed by CP-SAT exact refinement.
+    """
+    t_total_start = _time.perf_counter()
+    total_budget = max(2.0, config.time_limit_seconds)
+    ga_budget = max(1.0, total_budget * ga_budget_ratio)
+
+    # Phase 1: GA warm-start
+    ga_cfg = copy.deepcopy(config)
+    ga_cfg.time_limit_seconds = ga_budget
+    ga_cfg.generations = min(config.generations, 100)
+
+    ga_res = run_ga_csop(
+        classes=classes,
+        rooms=rooms,
+        teachers=teachers,
+        op_hours=op_hours,
+        config=ga_cfg,
+        date_range=date_range,
+    )
+    runtime_ga = ga_res.runtime_total
+    warm_start = ga_res.assignments if ga_res.hard_violations == 0 else None
+
+    # Phase 2: CP-SAT with warm-start hints
+    remaining = max(1.0, total_budget - (_time.perf_counter() - t_total_start))
+    solver = CPSATScheduleSolver.from_csop(
+        classes=classes,
+        rooms=rooms,
+        teachers=teachers,
+        op_hours=op_hours,
+        config=config,
+        date_range=date_range,
+    )
+    cp_res = solver.solve_csop(
+        max_time_in_seconds=remaining,
+        warm_start=warm_start,
+    )
+    runtime_cpsat = cp_res.runtime_cpsat
+    runtime_total = _time.perf_counter() - t_total_start
+
+    # Feasible-only fallback
+    if cp_res.solver_status in ("OPTIMAL", "FEASIBLE") and cp_res.hard_violations == 0:
+        ttff = ga_res.time_to_first_feasible
+        if ttff is None and cp_res.time_to_first_feasible is not None:
+            ttff = runtime_ga + cp_res.time_to_first_feasible
+        cp_res.runtime_ga = runtime_ga
+        cp_res.runtime_cpsat = runtime_cpsat
+        cp_res.runtime_total = runtime_total
+        cp_res.time_to_first_feasible = ttff
+        cp_res.generations_run = ga_res.generations_run
+        return cp_res
+
+    if ga_res.hard_violations == 0:
+        logger.warning("HYBRID_SEQ: CP-SAT did not return a feasible solution; falling back to feasible GA seed.")
+        ga_res.runtime_ga = runtime_ga
+        ga_res.runtime_cpsat = runtime_cpsat
+        ga_res.runtime_total = runtime_total
+        ga_res.cpsat_call_count = 1
+        return ga_res
+
+    # Neither found feasible
+    return SolverResult(
+        assignments=[],
+        solver_status=cp_res.solver_status if cp_res.solver_status != "UNKNOWN" else "NO_FEASIBLE",
+        hard_violations=ga_res.hard_violations,
+        runtime_total=runtime_total,
+        runtime_ga=runtime_ga,
+        runtime_cpsat=runtime_cpsat,
+        cpsat_call_count=1,
+        generations_run=ga_res.generations_run,
+    )
+
+
+def run_hybrid_sel(
+    classes: List[ClassInput],
+    rooms: List[RoomInput],
+    teachers: List[TeacherInput],
+    op_hours: OperatingHoursConfig,
+    config: ScheduleConfig,
+    date_range: Tuple[date, date],
+) -> SolverResult:
+    """
+    HYBRID_SEL: Selective Memetic Hybrid (GA + periodic LNS Fix-and-Optimize CP-SAT).
+    """
+    t_total_start = _time.perf_counter()
+    class_map = {c.class_id: c for c in classes}
+    room_map = {r.room_id: r for r in rooms}
+    teacher_map = {t.teacher_id: t for t in teachers}
+    all_dates = _build_date_list(date_range)
+    reqs = _session_requirements(class_map, all_dates)
+
+    if not classes or not rooms or not teachers or not all_dates:
+        return SolverResult(solver_status="NO_FEASIBLE")
+
+    class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in class_map.items()}
+    class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in class_map.items()}
+    class_rooms = {cid: _eligible_rooms_for_class(c, room_map) for cid, c in class_map.items()}
+
+    population = [
+        _create_csop_individual(reqs, class_map, teacher_map, room_map, op_hours, all_dates)
+        for _ in range(config.population_size)
+    ]
+
+    best_ind: Optional[List[SessionAssignment]] = None
+    best_fit = float("-inf")
+    best_hard = 999999
+    best_bd = PenaltyBreakdown()
+    time_to_first_feasible: Optional[float] = None
+    runtime_cpsat = 0.0
+    cpsat_calls = 0
+    stagnation = 0
+    gen = 0
+
+    cp_solver = CPSATScheduleSolver.from_csop(
+        classes=classes,
+        rooms=rooms,
+        teachers=teachers,
+        op_hours=op_hours,
+        config=config,
+        date_range=date_range,
+    )
+
+    for gen in range(config.generations):
+        if config.time_limit_seconds > 0 and (_time.perf_counter() - t_total_start) >= config.time_limit_seconds:
+            break
+
+        evals = [
+            _evaluate_csop_individual(ind, teacher_map, room_map, class_map, config, op_hours, date_range)
+            for ind in population
+        ]
+        fits = [e[0] for e in evals]
+        ranked = sorted(range(len(population)), key=lambda i: fits[i], reverse=True)
+
+        g_best_i = ranked[0]
+        g_fit, g_hard, g_bd = evals[g_best_i]
+        if g_fit > best_fit:
+            best_fit = g_fit
+            best_hard = g_hard
+            best_bd = g_bd
+            best_ind = copy.deepcopy(population[g_best_i])
+            stagnation = 0
+        else:
+            stagnation += 1
+
+        if best_hard == 0 and time_to_first_feasible is None:
+            time_to_first_feasible = _time.perf_counter() - t_total_start
+
+        # Periodic LNS Fix-and-Optimize on top elite_k individuals
+        if (
+            gen > 0
+            and gen % max(1, config.elite_repair_period) == 0
+            and (_time.perf_counter() - t_total_start) + 1.0 < config.time_limit_seconds
+        ):
+            # Choose a neighborhood window of dates (or subset of classes)
+            win_start = random.choice(all_dates)
+            win_end = win_start + timedelta(days=max(1, config.lns_window_days - 1))
+            win_dates = {d for d in all_dates if win_start <= d <= win_end}
+
+            for idx in ranked[: max(1, min(config.elite_k, len(ranked)))]:
+                if (_time.perf_counter() - t_total_start) + 0.5 >= config.time_limit_seconds:
+                    break
+                elite = population[idx]
+                free_keys: Set[Tuple[UUID, int]] = {
+                    (a.class_id, a.session_index)
+                    for a in elite
+                    if a.session_date in win_dates
+                }
+                if not free_keys:
+                    # Fallback: free ~30% random sessions
+                    sample_n = max(1, len(elite) // 3)
+                    free_keys = {(a.class_id, a.session_index) for a in random.sample(elite, sample_n)}
+
+                t_cp0 = _time.perf_counter()
+                lns_res = cp_solver.solve_csop(
+                    max_time_in_seconds=min(
+                        config.lns_time_limit_seconds,
+                        max(0.5, config.time_limit_seconds - (_time.perf_counter() - t_total_start)),
+                    ),
+                    warm_start=elite,
+                    fixed_assignments=elite,
+                    free_session_keys=free_keys,
+                )
+                runtime_cpsat += _time.perf_counter() - t_cp0
+                cpsat_calls += 1
+
+                if lns_res.solver_status in ("OPTIMAL", "FEASIBLE") and lns_res.assignments:
+                    lns_fit, lns_hard, lns_bd = _evaluate_csop_individual(
+                        lns_res.assignments, teacher_map, room_map, class_map, config, op_hours, date_range
+                    )
+                    if lns_fit > fits[idx]:
+                        population[idx] = lns_res.assignments
+                        fits[idx] = lns_fit
+                        if lns_fit > best_fit:
+                            best_fit = lns_fit
+                            best_hard = lns_hard
+                            best_bd = lns_bd
+                            best_ind = copy.deepcopy(lns_res.assignments)
+                            if best_hard == 0 and time_to_first_feasible is None:
+                                time_to_first_feasible = _time.perf_counter() - t_total_start
+
+        # Adaptive mutation & next generation
+        sigs = {
+            tuple((a.class_id, a.teacher_id, a.session_date, a.start_minute, a.room_id) for a in ind)
+            for ind in population
+        }
+        diversity = len(sigs) / max(1, len(population))
+        stag_ratio = min(1.0, stagnation / max(1, config.convergence_window))
+        p_m = max(config.p_min, min(config.p_max, config.mutation_rate + config.beta1 * stag_ratio + config.beta2 * (1.0 - diversity)))
+
+        ranked = sorted(range(len(population)), key=lambda i: fits[i], reverse=True)
+        next_gen = [copy.deepcopy(population[i]) for i in ranked[:config.elitism_count]]
+        while len(next_gen) < config.population_size:
+            t1 = random.sample(range(len(population)), min(config.tournament_size, len(population)))
+            p1 = population[max(t1, key=lambda i: fits[i])]
+            t2 = random.sample(range(len(population)), min(config.tournament_size, len(population)))
+            p2 = population[max(t2, key=lambda i: fits[i])]
+            if random.random() < config.crossover_rate and len(p1) > 1:
+                pt = random.randint(1, len(p1) - 1)
+                c1 = copy.deepcopy(p1[:pt]) + copy.deepcopy(p2[pt:])
+                c2 = copy.deepcopy(p2[:pt]) + copy.deepcopy(p1[pt:])
+            else:
+                c1, c2 = copy.deepcopy(p1), copy.deepcopy(p2)
+            for child in (c1, c2):
+                for a in child:
+                    if random.random() < p_m:
+                        cls = class_map[a.class_id]
+                        a.session_date = random.choice(class_dates[a.class_id])
+                        s_m, e_m, slots = random.choice(class_starts[a.class_id])
+                        a.start_minute, a.end_minute, a.time_slots = s_m, e_m, list(slots)
+                        a.teacher_id = random.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else a.teacher_id
+                        a.room_id = random.choice(class_rooms[a.class_id])
+                _repair_csop_individual(child, class_map, teacher_map, room_map, op_hours, all_dates)
+                next_gen.append(child)
+                if len(next_gen) >= config.population_size:
+                    break
+        population = next_gen[:config.population_size]
+
+    runtime_total = _time.perf_counter() - t_total_start
+    runtime_ga = max(0.0, runtime_total - runtime_cpsat)
+    best_ind = best_ind or population[0]
+    h_count, h_details = validate_hard_constraints(best_ind, teacher_map, room_map, class_map, op_hours, date_range)
+    bd = evaluate_soft_objective(best_ind, teacher_map, room_map, class_map, config, op_hours)
+    status = "FEASIBLE" if h_count == 0 else "NO_FEASIBLE"
+
+    return SolverResult(
+        assignments=best_ind,
+        solver_status=status,
+        hard_violations=h_count,
+        hard_violation_details=h_details,
+        objective_z=bd.z_total,
+        objective_z_core=bd.z_core,
+        penalty_breakdown=bd,
+        runtime_total=runtime_total,
+        runtime_ga=runtime_ga,
+        runtime_cpsat=runtime_cpsat,
+        time_to_first_feasible=time_to_first_feasible,
+        cpsat_call_count=cpsat_calls,
+        generations_run=gen + 1,
+    )
+
 
 def run_hybrid(
     classes: List[GAClassInput],
@@ -19,79 +337,39 @@ def run_hybrid(
     time_slots_config: List[TimeSlotConfig],
     date_range: Tuple[date, date],
     ga_max_generations: int = 50,
-    cp_sat_max_time: int = 30
+    cp_sat_max_time: int = 30,
 ) -> GAResult:
-    # 1. Warm start: Run GA
-    logger.info(f"Hybrid: Running GA for {ga_max_generations} generations...")
-    # Clone config for GA
-    ga_config = GAConfig(
-        population_size=config.population_size,
-        generations=ga_max_generations,
-        crossover_rate=config.crossover_rate,
-        mutation_rate=config.mutation_rate,
-        elitism_count=config.elitism_count,
-        tournament_size=config.tournament_size,
-        penalty_consecutive_limit=config.penalty_consecutive_limit,
-        penalty_paired_classes=config.penalty_paired_classes,
-        penalty_exam_avoidance=config.penalty_exam_avoidance,
-        penalty_time_preference=config.penalty_time_preference,
-        penalty_room_utilization=config.penalty_room_utilization,
-        penalty_preserve_existing=config.penalty_preserve_existing,
-        penalty_room_capacity_warning=config.penalty_room_capacity_warning
+    """Legacy wrapper for HYBRID_SEQ returning GAResult."""
+    from app.services.schedule.cp_sat_solver import _legacy_to_csop
+    from app.services.schedule.genetic_algorithm import Gene
+    from app.services.schedule.models import SessionAssignment
+
+    c_cls, c_rooms, c_teachers, op_h, s_cfg = _legacy_to_csop(
+        classes, rooms, constraints, config, time_slots_config, date_range
     )
-    
-    ga_result = run_ga(
-        classes=classes,
-        rooms=rooms,
-        constraints=constraints,
-        config=ga_config,
-        time_slots_config=time_slots_config,
-        date_range=date_range
-    )
-    
-    logger.info(f"Hybrid: GA completed with hard violations: {ga_result.hard_violations}, soft score: {ga_result.soft_score}")
-    
-    # 2. Extract best individual to Hint CP-SAT
-    solver = CPSATScheduleSolver(
-        classes=classes,
-        rooms=rooms,
-        constraints=constraints,
-        config=config,
-        time_slots_config=time_slots_config,
-        date_range=date_range
-    )
-    solver.build_model()
-    
-    best_ind = ga_result.best_individual
-    if best_ind:
-        solver.add_hint(best_ind)
-    
-    # 3. Solve CP-SAT
-    logger.info("Hybrid: Running CP-SAT with Hint...")
-    cp_solver = cp_model.CpSolver()
-    cp_solver.parameters.max_time_in_seconds = cp_sat_max_time
-    cp_solver.parameters.num_search_workers = 4
-    
-    status = cp_solver.Solve(solver.model)
-    
-    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        ind = solver.extract_individual(cp_solver)
-        _, hard_violations, _ = evaluate_fitness(ind, solver.lookups, config)
-        soft_score = cp_solver.ObjectiveValue() / 10.0
-        fitness = -soft_score
-        logger.info(f"Hybrid: CP-SAT completed with hard violations: {hard_violations}, soft score: {soft_score}")
-        return GAResult(
-            best_individual=ind,
-            fitness=fitness,
-            hard_violations=hard_violations,
-            soft_score=soft_score,
-            generations_run=ga_result.generations_run,
+    s_cfg.generations = ga_max_generations
+    s_cfg.time_limit_seconds = float(cp_sat_max_time) + 10.0
+
+    res = run_hybrid_seq(c_cls, c_rooms, c_teachers, op_h, s_cfg, date_range)
+    genes = [
+        Gene(
+            class_id=a.class_id,
+            session_date=a.session_date,
+            day=a.day_name,
+            time_slots=list(a.time_slots) if a.time_slots else [1],
+            room_id=a.room_id,
+            session_index=a.session_index,
         )
-    else:
-        if ga_result.hard_violations == 0:
-            logger.warning("Hybrid: CP-SAT did not improve the feasible GA solution before the time limit.")
-            return ga_result
-        raise RuntimeError(
-            "Hybrid không tìm được nghiệm thỏa mãn ràng buộc cứng trong giới hạn thời gian. "
-            f"CP-SAT status: {cp_solver.StatusName(status)}"
-        )
+        for a in res.assignments
+    ]
+    return GAResult(
+        best_individual=genes,
+        fitness=-res.objective_z if res.hard_violations == 0 else -(res.hard_violations * 10000 + res.objective_z),
+        hard_violations=res.hard_violations,
+        soft_score=-res.objective_z,
+        generations_run=res.generations_run,
+        fitness_history=[],
+        solver_status=res.solver_status,
+        time_to_first_feasible=res.time_to_first_feasible,
+        runtime_seconds=res.runtime_total,
+    )

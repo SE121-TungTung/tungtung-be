@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import random
 import logging
+import time as _time
 from dataclasses import dataclass, field
 from datetime import date, time, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -132,6 +133,14 @@ class GAConfig:
     penalty_preserve_existing: float = 3.0
     penalty_room_capacity_warning: float = 1.0 # Penalty for room capacity < max_students (SC_Phụ)
 
+    # Time budget & adaptive mutation
+    time_limit_seconds: float = 60.0
+    beta1: float = 0.15
+    beta2: float = 0.10
+    p_min: float = 0.05
+    p_max: float = 0.50
+    enable_greedy_repair: bool = True
+
 
 # ============================================================================
 # DATA STRUCTURES — Internal
@@ -166,6 +175,9 @@ class GAResult:
     soft_score: float
     generations_run: int
     fitness_history: List[float] = field(default_factory=list)
+    solver_status: str = "FEASIBLE"  # "FEASIBLE" | "NO_FEASIBLE"
+    time_to_first_feasible: Optional[float] = None
+    runtime_seconds: float = 0.0
 
 
 # ============================================================================
@@ -757,6 +769,103 @@ def elitism(
 # CONVERGENCE CHECK
 # ============================================================================
 
+
+def repair_individual(
+    individual: Individual,
+    lookups: _Lookups,
+) -> Individual:
+    """
+    Greedy repair operator: resolves teacher, room, class-day, and capacity
+    conflicts in-place by reassigning colliding genes to free slots/rooms.
+    """
+    occupied_teacher: Set[Tuple[UUID, date, int]] = set()
+    occupied_room: Set[Tuple[UUID, date, int]] = set()
+    occupied_class_day: Set[Tuple[UUID, date]] = set()
+
+    for gene in individual:
+        cls = lookups.class_map.get(gene.class_id)
+        if not cls:
+            continue
+
+        # Check if current gene has any hard conflict
+        has_conflict = False
+        if (gene.class_id, gene.session_date) in occupied_class_day:
+            has_conflict = True
+        if not has_conflict:
+            for s in gene.time_slots:
+                if (cls.teacher_id, gene.session_date, s) in occupied_teacher:
+                    has_conflict = True
+                    break
+                if (gene.room_id, gene.session_date, s) in occupied_room:
+                    has_conflict = True
+                    break
+                if (cls.teacher_id, gene.session_date, s) in lookups.unavail_set:
+                    has_conflict = True
+                    break
+        if (cls.teacher_id, gene.session_date) in lookups.unavail_full_day:
+            has_conflict = True
+        room = lookups.room_map.get(gene.room_id)
+        if room and room.capacity < cls.current_students:
+            has_conflict = True
+
+        if has_conflict:
+            eligible_rooms = lookups.eligible_rooms.get(gene.class_id) or lookups.room_ids
+            slot_len = len(gene.time_slots) or 1
+            candidate_groups = [g for g in CONSECUTIVE_SLOT_GROUPS if len(g) == slot_len] or [[s] for s in lookups.all_slot_numbers]
+            repaired = False
+            # Try up to 24 random (date, slot_group, room) candidates
+            for _ in range(24):
+                cand_date = random.choice(lookups.schedule_dates)
+                if (gene.class_id, cand_date) in occupied_class_day:
+                    continue
+                if (cls.teacher_id, cand_date) in lookups.unavail_full_day:
+                    continue
+                cand_slots = random.choice(candidate_groups)
+                if any((cls.teacher_id, cand_date, s) in lookups.unavail_set for s in cand_slots):
+                    continue
+                if any((cls.teacher_id, cand_date, s) in occupied_teacher for s in cand_slots):
+                    continue
+                for cand_room in eligible_rooms:
+                    if not any((cand_room, cand_date, s) in occupied_room for s in cand_slots):
+                        gene.session_date = cand_date
+                        gene.day = DAYS[cand_date.weekday()]
+                        gene.time_slots = list(cand_slots)
+                        gene.room_id = cand_room
+                        repaired = True
+                        break
+                if repaired:
+                    break
+
+        occupied_class_day.add((gene.class_id, gene.session_date))
+        for s in gene.time_slots:
+            occupied_teacher.add((cls.teacher_id, gene.session_date, s))
+            occupied_room.add((gene.room_id, gene.session_date, s))
+
+    return individual
+
+
+def compute_adaptive_mutation_rate(
+    population: List[Individual],
+    stagnation_gens: int,
+    config: GAConfig,
+) -> float:
+    """
+    Adaptive mutation rate:
+        p_m(t) = clip(p_0 + beta1 * (stagnation / window) + beta2 * (1 - diversity), p_min, p_max)
+    """
+    if not population:
+        return config.mutation_rate
+    # Diversity = unique chromosome signatures / population size
+    sigs = {
+        tuple((g.class_id, g.session_date, tuple(g.time_slots), g.room_id) for g in ind)
+        for ind in population
+    }
+    diversity = len(sigs) / max(1, len(population))
+    stag_ratio = min(1.0, stagnation_gens / max(1, config.convergence_window))
+    p_m = config.mutation_rate + config.beta1 * stag_ratio + config.beta2 * (1.0 - diversity)
+    return max(config.p_min, min(config.p_max, p_m))
+
+
 def check_convergence(
     fitness_history: List[float],
     window: int,
@@ -776,10 +885,8 @@ def check_convergence(
         return False
 
     recent = fitness_history[-window:]
-    if recent[-1] <= 0:
-        return False
-
-    improvement = abs(recent[-1] - recent[0]) / abs(recent[-1])
+    denom = max(1.0, abs(recent[-1]))
+    improvement = abs(recent[-1] - recent[0]) / denom
     return improvement < 0.001  # Less than 0.1% improvement
 
 
@@ -831,15 +938,22 @@ def run_ga(
         ind = create_random_individual(classes, lookups)
         population.append(ind)
 
+    t_start = _time.perf_counter()
     best_individual: Optional[Individual] = None
     best_fitness = float("-inf")
     best_hard = 0
     best_soft = 0.0
     fitness_history: List[float] = []
+    time_to_first_feasible: Optional[float] = None
+    stagnation_gens = 0
 
     # 2. Evolve
     gen = 0
     for gen in range(config.generations):
+        if config.time_limit_seconds > 0 and (_time.perf_counter() - t_start) >= config.time_limit_seconds:
+            logger.info(f"GA reached time limit {config.time_limit_seconds}s at generation {gen}")
+            break
+
         # --- Evaluate ---
         evals = [evaluate_fitness(ind, lookups, config) for ind in population]
         fitness_scores = [e[0] for e in evals]
@@ -853,6 +967,12 @@ def run_ga(
             best_fitness = gen_best_fit
             best_hard = gen_best_hard
             best_soft = gen_best_soft
+            stagnation_gens = 0
+        else:
+            stagnation_gens += 1
+
+        if best_hard == 0 and time_to_first_feasible is None:
+            time_to_first_feasible = _time.perf_counter() - t_start
 
         fitness_history.append(best_fitness)
 
@@ -886,8 +1006,12 @@ def run_ga(
             else:
                 c1, c2 = copy.deepcopy(p1), copy.deepcopy(p2)
 
-            mutate(c1, config.mutation_rate, lookups)
-            mutate(c2, config.mutation_rate, lookups)
+            p_m = compute_adaptive_mutation_rate(population, stagnation_gens, config)
+            mutate(c1, p_m, lookups)
+            mutate(c2, p_m, lookups)
+            if config.enable_greedy_repair:
+                repair_individual(c1, lookups)
+                repair_individual(c2, lookups)
 
             next_gen.append(c1)
             if len(next_gen) < config.population_size:
@@ -909,13 +1033,19 @@ def run_ga(
         f"genes={len(best_individual)}"
     )
 
+    runtime_sec = _time.perf_counter() - t_start
+    solver_status = "FEASIBLE" if best_hard == 0 else "NO_FEASIBLE"
+
     return GAResult(
         best_individual=best_individual,
         fitness=best_fitness,
         hard_violations=best_hard,
         soft_score=best_soft,
-        generations_run=gen + 1,
+        generations_run=gen + 1 if fitness_history else 0,
         fitness_history=fitness_history,
+        solver_status=solver_status,
+        time_to_first_feasible=time_to_first_feasible,
+        runtime_seconds=runtime_sec,
     )
 
 

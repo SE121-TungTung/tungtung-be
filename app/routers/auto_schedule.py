@@ -21,7 +21,7 @@ from app.schemas.schedule.ga_schedule import (
     GAScheduleRequest,
 )
 from app.services.schedule.ga_service import ga_schedule_service
-from app.tasks.ga_tasks import execute_ga_task
+from app.tasks.ga_tasks import dispatch_ga_task
 
 router = APIRouter(
     prefix="/schedule/auto",
@@ -51,13 +51,7 @@ async def run_auto_schedule(
     # The request payload now contains algorithm_type which is passed to the task
     result = ga_schedule_service.run_ga_schedule(db, request)
 
-    # Trigger Celery background task with BackgroundTasks fallback
-    try:
-        execute_ga_task.delay(str(result.run_id), request.model_dump(mode='json'))
-    except Exception:
-        background_tasks.add_task(
-            ga_schedule_service.execute_ga_background, result.run_id, request
-        )
+    dispatch_ga_task(background_tasks, result.run_id, request)
 
     return ApiResponse(data=result, message="Thuật toán đã bắt đầu chạy. Dùng run_id để theo dõi kết quả.")
 

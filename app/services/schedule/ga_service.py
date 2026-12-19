@@ -6,6 +6,8 @@ runs the GA engine → saves results back to DB.
 
 Follows the project's singleton service pattern (db passed per-method).
 """
+import hashlib
+import json
 import logging
 import math
 from datetime import date, time, datetime, timezone
@@ -46,7 +48,7 @@ from app.services.schedule.genetic_algorithm import (
 )
 
 from app.services.schedule.cp_sat_solver import run_cp_sat
-from app.services.schedule.hybrid_solver import run_hybrid
+from app.services.schedule.hybrid_solver import run_hybrid, run_hybrid_seq, run_hybrid_sel
 
 from app.services.system.notification_service import notification_service
 from app.schemas.system.notification import NotificationCreate
@@ -81,6 +83,68 @@ class GAScheduleService:
     # RUN GA
     # ================================================================
 
+
+    @staticmethod
+    def _build_input_snapshot(
+        db: Session,
+        start_date: date,
+        end_date: date,
+        class_ids: Optional[List[UUID]] = None,
+    ) -> Tuple[Dict[str, Any], str]:
+        """Build deterministic input snapshot & SHA-256 version hash for STALE_INPUT detection."""
+        q_cls = db.query(Class).filter(Class.deleted_at.is_(None), Class.status.in_(["scheduled", "active", "open", "ongoing"]))
+        if class_ids:
+            q_cls = q_cls.filter(Class.id.in_(class_ids))
+        cls_rows = q_cls.order_by(Class.id).all()
+        room_rows = db.query(Room).filter(Room.deleted_at.is_(None)).order_by(Room.id).all()
+        unavail_rows = db.query(TeacherUnavailability).filter(TeacherUnavailability.deleted_at.is_(None)).all()
+
+        snapshot = {
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "classes": [
+                {
+                    "id": str(c.id),
+                    "teacher_id": str(c.teacher_id),
+                    "current_students": c.current_students,
+                    "sessions_per_week": c.sessions_per_week,
+                    "weekly_pattern": getattr(c, "weekly_pattern", None),
+                }
+                for c in cls_rows
+            ],
+            "rooms": [
+                {
+                    "id": str(r.id),
+                    "capacity": r.capacity,
+                    "status": r.status.value if hasattr(r.status, "value") else str(r.status),
+                    "changeover_buffer_minutes": getattr(r, "changeover_buffer_minutes", 0),
+                }
+                for r in room_rows
+            ],
+            "unavailability_count": len(unavail_rows),
+        }
+        digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode("utf-8")).hexdigest()
+        return snapshot, digest
+
+    @staticmethod
+    def _diff_snapshots(old_snap: Dict[str, Any], new_snap: Dict[str, Any]) -> Dict[str, Any]:
+        diff: Dict[str, Any] = {}
+        old_cls = {c["id"]: c for c in old_snap.get("classes", [])}
+        new_cls = {c["id"]: c for c in new_snap.get("classes", [])}
+        changed_classes = [cid for cid in set(old_cls) | set(new_cls) if old_cls.get(cid) != new_cls.get(cid)]
+        if changed_classes:
+            diff["changed_classes"] = changed_classes
+
+        old_rooms = {r["id"]: r for r in old_snap.get("rooms", [])}
+        new_rooms = {r["id"]: r for r in new_snap.get("rooms", [])}
+        changed_rooms = [rid for rid in set(old_rooms) | set(new_rooms) if old_rooms.get(rid) != new_rooms.get(rid)]
+        if changed_rooms:
+            diff["changed_rooms"] = changed_rooms
+
+        if old_snap.get("unavailability_count") != new_snap.get("unavailability_count"):
+            diff["teacher_unavailability_changed"] = True
+        return diff
+
     def run_ga_schedule(
         self,
         db: Session,
@@ -111,12 +175,22 @@ class GAScheduleService:
             },
         }
 
+        try:
+            snap, snap_hash = self._build_input_snapshot(
+                db, request.start_date, request.end_date, request.class_ids
+            )
+        except Exception:
+            snap, snap_hash = None, None
+
         ga_run = GARun(
             status=GARunStatus.PENDING,
             start_date=request.start_date,
             end_date=request.end_date,
             class_ids=[str(c) for c in request.class_ids] if request.class_ids else None,
             config=config_dict,
+            algorithm=request.algorithm_type,
+            input_snapshot=snap,
+            input_version=snap_hash,
         )
         db.add(ga_run)
         db.commit()
@@ -155,114 +229,125 @@ class GAScheduleService:
             bg_db.commit()
 
             try:
-                # Load data
-                classes_input, rooms_input, constraints_input = self._load_ga_inputs(
+                # Load unified 5D CSOP inputs
+                csop_classes, csop_rooms, csop_teachers, op_hours, sched_config = self._load_csop_inputs(
                     bg_db, request
                 )
-
-                if not classes_input:
+                if not csop_classes:
                     raise ValueError("No active classes found to schedule")
 
-                # Build GA config
-                ga_config = GAConfig(
-                    population_size=request.population_size,
-                    generations=request.generations,
-                    crossover_rate=request.crossover_rate,
-                    mutation_rate=request.mutation_rate,
-                    penalty_consecutive_limit=request.penalty_consecutive_limit,
-                    penalty_paired_classes=request.penalty_paired_classes,
-                    penalty_time_preference=request.penalty_time_preference,
-                    penalty_room_utilization=request.penalty_room_utilization,
-                    penalty_preserve_existing=request.penalty_preserve_existing,
-                )
+                date_range = (request.start_date, request.end_date)
+                alg = getattr(request, "algorithm_type", "CP_SAT")
 
-                # Run Engine
-                alg = getattr(request, "algorithm_type", "GA")
                 if alg == "CP_SAT":
-                    result = run_cp_sat(
-                        classes=classes_input,
-                        rooms=rooms_input,
-                        constraints=constraints_input,
-                        config=ga_config,
-                        time_slots_config=SYSTEM_TIME_SLOTS,
-                        date_range=(request.start_date, request.end_date),
+                    from app.services.schedule.cp_sat_solver import CPSATScheduleSolver
+                    csop_res = CPSATScheduleSolver.from_csop(
+                        csop_classes, csop_rooms, csop_teachers, op_hours, sched_config, date_range
+                    ).solve_csop(max_time_in_seconds=sched_config.time_limit_seconds)
+                elif alg in ("HYBRID", "HYBRID_SEQ"):
+                    csop_res = run_hybrid_seq(
+                        csop_classes, csop_rooms, csop_teachers, op_hours, sched_config, date_range
                     )
-                elif alg == "HYBRID":
-                    result = run_hybrid(
-                        classes=classes_input,
-                        rooms=rooms_input,
-                        constraints=constraints_input,
-                        config=ga_config,
-                        time_slots_config=SYSTEM_TIME_SLOTS,
-                        date_range=(request.start_date, request.end_date),
+                elif alg == "HYBRID_SEL":
+                    csop_res = run_hybrid_sel(
+                        csop_classes, csop_rooms, csop_teachers, op_hours, sched_config, date_range
                     )
                 else:
-                    result = run_ga(
-                        classes=classes_input,
-                        rooms=rooms_input,
-                        constraints=constraints_input,
-                        config=ga_config,
-                        time_slots_config=SYSTEM_TIME_SLOTS,
-                        date_range=(request.start_date, request.end_date),
+                    from app.services.schedule.ga_csop import run_ga_csop
+                    csop_res = run_ga_csop(
+                        csop_classes, csop_rooms, csop_teachers, op_hours, sched_config, date_range
                     )
 
-                # Convert result to session dicts
-                lookups = _build_lookups(
-                    classes_input, rooms_input, constraints_input,
-                    SYSTEM_TIME_SLOTS, (request.start_date, request.end_date),
-                )
-                session_dicts = individual_to_session_dicts(result.best_individual, lookups)
+                # Handle non-feasible / unknown outcomes without publishing proposals
+                if csop_res.solver_status == "NO_FEASIBLE":
+                    ga_run.status = GARunStatus.NO_FEASIBLE
+                    ga_run.solver_status = "NO_FEASIBLE"
+                    ga_run.hard_violations = csop_res.hard_violations
+                    ga_run.soft_score = round(csop_res.objective_z, 4)
+                    ga_run.best_fitness = -csop_res.objective_z
+                    ga_run.generations_run = csop_res.generations_run
+                    ga_run.penalty_breakdown = csop_res.penalty_breakdown.to_dict()
+                    ga_run.runtime_total = csop_res.runtime_total
+                    ga_run.runtime_ga = csop_res.runtime_ga
+                    ga_run.runtime_cpsat = csop_res.runtime_cpsat
+                    ga_run.time_to_first_feasible = csop_res.time_to_first_feasible
+                    ga_run.cpsat_call_count = csop_res.cpsat_call_count
+                    ga_run.error_message = f"GA không tìm được nghiệm khả thi trong {sched_config.time_limit_seconds}s ({csop_res.hard_violations} vi phạm cứng)."
+                    ga_run.completed_at = datetime.now(timezone.utc)
+                    bg_db.commit()
+                    logger.warning(f"GA run {run_id} ended with NO_FEASIBLE")
+                    return
 
-                # Save proposals to DB
-                conflict_count = 0
-                for sd in session_dicts:
+                if csop_res.solver_status in ("INFEASIBLE", "UNKNOWN") or not csop_res.assignments:
+                    ga_run.status = GARunStatus.FAILED
+                    ga_run.solver_status = csop_res.solver_status
+                    ga_run.runtime_total = csop_res.runtime_total
+                    ga_run.runtime_ga = csop_res.runtime_ga
+                    ga_run.runtime_cpsat = csop_res.runtime_cpsat
+                    ga_run.cpsat_call_count = csop_res.cpsat_call_count
+                    ga_run.error_message = (
+                        "Dữ liệu đầu vào xung đột: không tồn tại lịch thỏa toàn bộ HC1-HC9."
+                        if csop_res.solver_status == "INFEASIBLE"
+                        else f"Bộ giải chưa tìm được nghiệm hợp lệ trước giới hạn thời gian (status={csop_res.solver_status})."
+                    )
+                    ga_run.completed_at = datetime.now(timezone.utc)
+                    bg_db.commit()
+                    logger.warning(f"Run {run_id} ended with {csop_res.solver_status}")
+                    return
+
+                # Persist feasible/optimal proposals
+                for a in csop_res.assignments:
                     proposal = GAScheduleProposal(
                         ga_run_id=run_id,
-                        class_id=sd["class_id"],
-                        teacher_id=sd["teacher_id"],
-                        room_id=sd["room_id"],
-                        session_date=sd["session_date"],
-                        time_slots=sd["time_slots"],
-                        start_time=sd["start_time"],
-                        end_time=sd["end_time"],
-                        lesson_topic=sd.get("lesson_topic"),
-                        is_conflict=sd["is_conflict"],
-                        conflict_details=sd.get("conflict_details"),
+                        class_id=a.class_id,
+                        teacher_id=a.teacher_id,
+                        room_id=a.room_id,
+                        session_date=a.session_date,
+                        time_slots=a.time_slots if a.time_slots else [1],
+                        start_time=a.start_time,
+                        end_time=a.end_time,
+                        lesson_topic=a.lesson_topic,
+                        is_conflict=False,
+                        conflict_details=None,
                     )
                     bg_db.add(proposal)
-                    if sd["is_conflict"]:
-                        conflict_count += 1
 
-                # Update GA run with results
+                # Update GARun with unified metrics
                 ga_run.status = GARunStatus.COMPLETED
-                ga_run.best_fitness = result.fitness
-                ga_run.hard_violations = result.hard_violations
-                ga_run.soft_score = result.soft_score
-                ga_run.generations_run = result.generations_run
+                ga_run.solver_status = csop_res.solver_status
+                ga_run.best_fitness = -csop_res.objective_z
+                ga_run.hard_violations = csop_res.hard_violations
+                ga_run.soft_score = round(csop_res.objective_z, 4)
+                ga_run.generations_run = csop_res.generations_run
+                ga_run.penalty_breakdown = csop_res.penalty_breakdown.to_dict()
+                ga_run.runtime_total = csop_res.runtime_total
+                ga_run.runtime_ga = csop_res.runtime_ga
+                ga_run.runtime_cpsat = csop_res.runtime_cpsat
+                ga_run.time_to_first_feasible = csop_res.time_to_first_feasible
+                ga_run.optimality_gap = csop_res.optimality_gap
+                ga_run.cpsat_call_count = csop_res.cpsat_call_count
                 ga_run.completed_at = datetime.now(timezone.utc)
                 ga_run.result_summary = {
-                    "total_sessions": len(session_dicts),
-                    "conflict_count": conflict_count,
+                    "total_sessions": len(csop_res.assignments),
+                    "conflict_count": 0,
                     "statistics": {
-                        "success_rate": round(
-                            (len(session_dicts) - conflict_count) / max(len(session_dicts), 1) * 100, 2
-                        ),
-                        "classes_scheduled": len(set(sd["class_id"] for sd in session_dicts)),
-                        "teachers_scheduled": len(set(sd["teacher_id"] for sd in session_dicts)),
-                        "rooms_used": len(set(sd["room_id"] for sd in session_dicts if sd["room_id"])),
+                        "success_rate": 100.0 if csop_res.hard_violations == 0 else 0.0,
+                        "classes_scheduled": len({a.class_id for a in csop_res.assignments}),
+                        "teachers_scheduled": len({a.teacher_id for a in csop_res.assignments}),
+                        "rooms_used": len({a.room_id for a in csop_res.assignments}),
                     },
                 }
 
-                # Cập nhật runtime & config
                 cfg = dict(ga_run.config or {})
-                if ga_run.started_at and ga_run.completed_at:
-                    cfg["runtime"] = (ga_run.completed_at - ga_run.started_at).total_seconds()
-                if hasattr(request, "algorithm_type") and request.algorithm_type:
-                    cfg["algorithm_type"] = request.algorithm_type
+                cfg["runtime"] = csop_res.runtime_total
+                cfg["algorithm_type"] = alg
                 ga_run.config = cfg
                 bg_db.commit()
 
-                logger.info(f"GA run {run_id} completed: {len(session_dicts)} sessions, {conflict_count} conflicts")
+                logger.info(
+                    f"Run {run_id} ({alg}) completed: status={csop_res.solver_status}, "
+                    f"sessions={len(csop_res.assignments)}, Z_core={csop_res.objective_z_core:.4f}"
+                )
 
             except Exception as e:
                 logger.exception(f"GA run {run_id} failed: {e}")
@@ -359,6 +444,13 @@ class GAScheduleService:
             completed_at=ga_run.completed_at,
             created_at=ga_run.created_at,
             error_message=ga_run.error_message,
+            solver_status=ga_run.solver_status if isinstance(getattr(ga_run, "solver_status", None), str) else None,
+            penalty_breakdown=ga_run.penalty_breakdown if isinstance(getattr(ga_run, "penalty_breakdown", None), dict) else None,
+            runtime_ga=ga_run.runtime_ga if isinstance(getattr(ga_run, "runtime_ga", None), (int, float)) else None,
+            runtime_cpsat=ga_run.runtime_cpsat if isinstance(getattr(ga_run, "runtime_cpsat", None), (int, float)) else None,
+            time_to_first_feasible=ga_run.time_to_first_feasible if isinstance(getattr(ga_run, "time_to_first_feasible", None), (int, float)) else None,
+            optimality_gap=ga_run.optimality_gap if isinstance(getattr(ga_run, "optimality_gap", None), (int, float)) else None,
+            cpsat_call_count=ga_run.cpsat_call_count if isinstance(getattr(ga_run, "cpsat_call_count", None), int) else None,
             runtime=(
                 ga_run.config.get("runtime")
                 if ga_run.config and ga_run.config.get("runtime") is not None
@@ -465,6 +557,30 @@ class GAScheduleService:
         if (ga_run.hard_violations or 0) > 0:
             db.rollback()
             raise HTTPException(409, "Không thể áp dụng run còn vi phạm ràng buộc cứng.")
+
+        # STALE_INPUT detect-and-diff (Section VI)
+        if getattr(ga_run, "input_version", None) and getattr(ga_run, "input_snapshot", None):
+            try:
+                cur_snap, cur_hash = self._build_input_snapshot(
+                    db, ga_run.start_date, ga_run.end_date,
+                    [UUID(str(c)) for c in ga_run.class_ids] if ga_run.class_ids else None,
+                )
+                if cur_hash != ga_run.input_version:
+                    diff = self._diff_snapshots(ga_run.input_snapshot, cur_snap)
+                    if diff:
+                        db.rollback()
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "STALE_INPUT",
+                                "message": "Dữ liệu đầu vào (lớp/giáo viên/phòng/lịch bận) đã thay đổi sau khi xếp lịch. Vui lòng chạy lại.",
+                                "diff": diff,
+                            },
+                        )
+            except HTTPException:
+                raise
+            except Exception as snap_err:
+                logger.warning(f"Snapshot check skipped: {snap_err}")
 
         # Load proposals
         proposals = schedule_apply_repository.get_proposals(db, run_id)
@@ -758,6 +874,178 @@ class GAScheduleService:
     # ================================================================
     # PRIVATE: Load data from DB → GA engine input
     # ================================================================
+
+    def _load_csop_inputs(
+        self, db: Session, request: GAScheduleRequest,
+    ):
+        """
+        Load DB entities into 5D CSOP dataclasses (HC1-HC9, teacher attributes,
+        room buffers/equipment, course durations/quotas, weekly patterns).
+        """
+        from app.models.academic import Course
+        from app.services.schedule.models import (
+            ClassInput, OperatingHoursConfig, RoomInput, ScheduleConfig,
+            TeacherInput, UnavailabilityWindow, time_to_minutes,
+        )
+
+        # 1. Load active classes
+        query = db.query(Class).filter(
+            Class.status == "active",
+            Class.deleted_at.is_(None),
+        )
+        if request.class_ids:
+            query = query.filter(Class.id.in_(request.class_ids))
+        classes_db = query.all()
+
+        # Preferences & additional unavailabilities from request
+        pref_map: Dict[UUID, str] = {}
+        if getattr(request, "class_preferences", None):
+            for cp in request.class_preferences:
+                pref_map[cp.class_id] = cp.preferred_time_period
+
+        additional_unavail: Dict[UUID, List[Dict]] = {}
+        if getattr(request, "class_unavailabilities", None):
+            for cu in request.class_unavailabilities:
+                cid = cu.class_id if hasattr(cu, "class_id") else cu.get("class_id")
+                day = cu.day if hasattr(cu, "day") else cu.get("day")
+                slots = cu.slots if hasattr(cu, "slots") else cu.get("slots")
+                if cid and day and slots:
+                    additional_unavail.setdefault(cid, []).append({"day": day.lower(), "slots": slots})
+
+        course_ids = {c.course_id for c in classes_db if c.course_id}
+        courses_by_id = {
+            co.id: co
+            for co in (db.query(Course).filter(Course.id.in_(course_ids)).all() if course_ids else [])
+        }
+
+        csop_classes: List[ClassInput] = []
+        teacher_ids_needed: set = set()
+        for c in classes_db:
+            co = courses_by_id.get(c.course_id)
+            pref_slots = c.preferred_slots or []
+            unavail_slots = list(c.unavailable_slots or [])
+            if isinstance(pref_slots, str):
+                try:
+                    pref_slots = json.loads(pref_slots)
+                except Exception:
+                    pref_slots = []
+            if isinstance(unavail_slots, str):
+                try:
+                    unavail_slots = json.loads(unavail_slots)
+                except Exception:
+                    unavail_slots = []
+            if c.id in additional_unavail:
+                unavail_slots.extend(additional_unavail[c.id])
+
+            preferred = pref_map.get(c.id)
+            if not preferred and pref_slots:
+                preferred = self._infer_preferred_period(pref_slots)
+
+            elig_teachers = list(getattr(c, "eligible_teacher_ids", None) or [])
+            if not elig_teachers and c.teacher_id:
+                elig_teachers = [c.teacher_id]
+            for tid in elig_teachers:
+                teacher_ids_needed.add(tid)
+
+            dur_min = getattr(co, "session_duration_minutes", None) or 90
+            sched_mode = getattr(request, "scheduling_mode", "fixed_slot")
+            if sched_mode == "fixed_slot":
+                dur_min = 90  # Fixed slots are 90m blocks
+
+            shared_groups = [c.shared_student_group_id] if getattr(c, "shared_student_group_id", None) else []
+
+            csop_classes.append(ClassInput(
+                class_id=c.id,
+                class_name=c.name,
+                eligible_teacher_ids=elig_teachers,
+                default_teacher_id=c.teacher_id,
+                preferred_room_id=c.room_id,
+                current_students=c.current_students,
+                max_students=c.max_students,
+                sessions_per_week=c.sessions_per_week or 2,
+                session_duration_minutes=dur_min,
+                weekly_pattern=getattr(c, "weekly_pattern", None),
+                enforce_same_start_time=bool(getattr(c, "enforce_same_start_time", False)),
+                required_room_type=getattr(co, "required_room_type", None) if co else None,
+                required_equipment=list(getattr(co, "required_equipment", None) or []) if co else [],
+                teacher_quota=dict(getattr(co, "teacher_quota", None) or {}) if co else {},
+                shared_student_group_ids=shared_groups,
+                preferred_time_period=preferred,
+                preferred_slots=pref_slots if isinstance(pref_slots, list) else [],
+                unavailable_slots=unavail_slots if isinstance(unavail_slots, list) else [],
+            ))
+
+        # 2. Load rooms
+        rooms_db = db.query(Room).filter(Room.status == "available", Room.deleted_at.is_(None)).all()
+        csop_rooms = [
+            RoomInput(
+                room_id=r.id,
+                name=r.name,
+                capacity=r.capacity,
+                room_type=r.room_type.value if hasattr(r.room_type, "value") else str(r.room_type),
+                equipment=list(r.equipment or []),
+                changeover_buffer_minutes=int(getattr(r, "changeover_buffer_minutes", 0) or 0),
+                status=r.status.value if hasattr(r.status, "value") else str(r.status),
+            )
+            for r in rooms_db
+        ]
+
+        # 3. Load teachers + unavailability
+        unavail_records = db.query(TeacherUnavailability).filter(TeacherUnavailability.deleted_at.is_(None)).all()
+        unavail_by_t: Dict[UUID, List[UnavailabilityWindow]] = {}
+        for rec in unavail_records:
+            teacher_ids_needed.add(rec.teacher_id)
+            win = UnavailabilityWindow(
+                specific_date=None if rec.is_recurring else rec.unavailable_date,
+                day_of_week=rec.day_of_week if rec.is_recurring else None,
+                blocked_slots=rec.time_slots or None,
+                reason=rec.reason,
+            )
+            unavail_by_t.setdefault(rec.teacher_id, []).append(win)
+
+        teachers_db = (
+            db.query(User).filter(User.id.in_(teacher_ids_needed), User.deleted_at.is_(None)).all()
+            if teacher_ids_needed else []
+        )
+        csop_teachers: List[TeacherInput] = []
+        for t in teachers_db:
+            prof = dict(getattr(t, "scheduling_profile", None) or {})
+            csop_teachers.append(TeacherInput(
+                teacher_id=t.id,
+                name=f"{t.first_name} {t.last_name}",
+                teacher_type=getattr(t, "teacher_type", None) or "local",
+                contract_type=getattr(t, "contract_type", None) or "full_time",
+                max_daily_minutes=int(prof.get("max_daily_minutes", 360)),
+                max_weekly_minutes=int(prof.get("max_weekly_minutes", 1500)),
+                min_weekly_minutes=int(prof.get("min_weekly_minutes", 0)),
+                qualified_course_types=list(prof.get("qualified_course_types", [])),
+                qualified_levels=list(prof.get("qualified_levels", [])),
+                preferred_time_period=prof.get("preferred_time_period"),
+                unavailability_windows=unavail_by_t.get(t.id, []),
+            ))
+
+        fixed_slots = {
+            ts.slot_number: (time_to_minutes(ts.start_time), time_to_minutes(ts.end_time))
+            for ts in SYSTEM_TIME_SLOTS
+        }
+        op_hours = OperatingHoursConfig(
+            open_minute=min((s[0] for s in fixed_slots.values()), default=8 * 60),
+            close_minute=max((s[1] for s in fixed_slots.values()), default=21 * 60 + 30),
+            break_windows=[] if getattr(request, "scheduling_mode", "fixed_slot") == "fixed_slot" else [(11 * 60 + 30, 13 * 60 + 30)],
+            scheduling_mode=getattr(request, "scheduling_mode", "fixed_slot"),
+            fixed_slots=fixed_slots,
+        )
+
+        sched_config = ScheduleConfig(
+            population_size=request.population_size,
+            generations=request.generations,
+            crossover_rate=request.crossover_rate,
+            mutation_rate=request.mutation_rate,
+            time_limit_seconds=getattr(request, "time_limit_seconds", 30.0),
+            w_stab=getattr(request, "w_stab", 0.0),
+            w_load=getattr(request, "w_load", 0.0),
+        )
+        return csop_classes, csop_rooms, csop_teachers, op_hours, sched_config
 
     def _load_ga_inputs(
         self, db: Session, request: GAScheduleRequest,
