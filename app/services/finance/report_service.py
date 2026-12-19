@@ -13,6 +13,7 @@ Doc reference (2.4.3 – Báo cáo Tài chính):
 
 Export: Excel, CSV, PDF
 """
+import io
 from sqlalchemy.orm import Session
 from sqlalchemy import func, case, extract
 from typing import List, Tuple, Optional
@@ -30,6 +31,7 @@ from app.models.finance import (
 from app.models.academic import ClassEnrollment, Class, Course
 from app.models.kpi import Salary, SalaryStatus, ContractType
 from app.models.user import User
+from app.services.infra.supabase_storage import supabase_storage
 
 from app.schemas.finance.report import (
     RevenueReportResponse,
@@ -289,6 +291,22 @@ class ReportService:
 
         return ExportJobResponse.model_validate(job)
 
+    def get_export_job(self, db: Session, job_id: UUID) -> ExportJobResponse:
+        """Lấy trạng thái export job và cấp signed URL tạm thời nếu đã hoàn tất."""
+        job = db.query(ReportExportJob).filter(ReportExportJob.id == job_id).first()
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu xuất báo cáo")
+
+        resp = ExportJobResponse.model_validate(job)
+        if job.status == ExportJobStatus.COMPLETED and supabase_storage.is_supabase_ref(job.file_url):
+            signed_url, expires_at = supabase_storage.create_signed_url(
+                job.file_url,
+                download_filename=f"bao_cao_{job.report_type.value}_{job.id}.xlsx",
+            )
+            resp.file_url = signed_url
+            resp.expires_at = expires_at
+        return resp
+
     # ===================================================================
     # Private helpers
     # ===================================================================
@@ -395,7 +413,6 @@ class ReportService:
             import openpyxl
             from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
             from openpyxl.utils import get_column_letter
-            import os
 
             filters = job.filters or {}
             date_from_str = filters.get("date_from")
@@ -413,9 +430,6 @@ class ReportService:
                     date_to = date.fromisoformat(date_to_str[:10])
                 except Exception:
                     pass
-
-            os.makedirs("media/exports", exist_ok=True)
-            file_path = f"media/exports/{job.id}.xlsx"
 
             wb = openpyxl.Workbook()
             ws = wb.active
@@ -798,10 +812,18 @@ class ReportService:
                         max_len = max(max_len, len(val))
                 ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
 
-            wb.save(file_path)
+            buffer = io.BytesIO()
+            wb.save(buffer)
+            xlsx_bytes = buffer.getvalue()
+
+            storage_ref = supabase_storage.upload_bytes(
+                object_path=f"exports/{job.id}.xlsx",
+                content=xlsx_bytes,
+                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
 
             job.status = ExportJobStatus.COMPLETED
-            job.file_url = f"/media/exports/{job.id}.xlsx"
+            job.file_url = storage_ref
             job.completed_at = datetime.now(timezone.utc)
             db.commit()
 

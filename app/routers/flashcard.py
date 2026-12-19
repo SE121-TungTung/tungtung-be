@@ -21,6 +21,12 @@ from sqlalchemy.orm import Session
 
 from app.core.route import ResponseWrapperRoute
 from app.core.database import get_db
+from app.core.rate_limit import (
+    flashcard_ai_generate_limiter,
+    flashcard_ai_insight_limiter,
+    flashcard_ai_quiz_limiter,
+    flashcard_review_guest_limiter,
+)
 from app.dependencies import (
     get_current_active_user,
     require_any_role,
@@ -147,7 +153,12 @@ async def create_deck(
 
     - Tất cả người dùng đăng nhập đều có thể tạo deck cho riêng mình hoặc public.
     """
-    deck = await flashcard_deck_service.create_deck(db, user_id=current_user.id, payload=payload)
+    deck = await flashcard_deck_service.create_deck(
+        db,
+        user_id=current_user.id,
+        payload=payload,
+        user_role=current_user.role,
+    )
     return ApiResponse(data=FlashcardDeckResponse.model_validate(deck), message="Deck created successfully.")
 
 
@@ -338,11 +349,19 @@ async def ai_study_quiz(
         if filtered:
             cards = filtered
 
-    source, raw_questions = await flashcard_ai_service.generate_study_quiz(
-        cards=cards,
-        question_count=payload.question_count,
-        prefer_ai=payload.use_ai,
-    )
+    if payload.use_ai:
+        await flashcard_ai_quiz_limiter.check_and_consume(current_user.id, current_user.role)
+
+    try:
+        source, raw_questions = await flashcard_ai_service.generate_study_quiz(
+            cards=cards,
+            question_count=payload.question_count,
+            prefer_ai=payload.use_ai,
+        )
+    except Exception:
+        if payload.use_ai:
+            await flashcard_ai_quiz_limiter.rollback(current_user.id)
+        raise
     return ApiResponse(
         data=AIStudyQuizResponse(
             source=source,
@@ -369,7 +388,12 @@ async def ai_card_insight(
     if not _can_view_deck(deck, current_user):
         raise HTTPException(status_code=403, detail="Bạn không có quyền xem thẻ này.")
 
-    insight = await flashcard_ai_service.generate_card_insight(card=card)
+    await flashcard_ai_insight_limiter.check_and_consume(current_user.id, current_user.role)
+    try:
+        insight = await flashcard_ai_service.generate_card_insight(card=card)
+    except Exception:
+        await flashcard_ai_insight_limiter.rollback(current_user.id)
+        raise
     return ApiResponse(data=AICardInsightResponse(**insight))
 
 
@@ -455,9 +479,14 @@ async def ai_generate_cards(
     - `mode=enrich`: sinh IPA, loại từ, nghĩa Việt/Anh, câu ví dụ cho danh sách từ.
     - Chỉ chủ sở hữu deck mới được dùng. Lưu thẻ qua `/cards/bulk`.
     """
-    suggestions = await flashcard_card_service.ai_suggest(
-        db, deck_id=deck_id, user_id=current_user.id, payload=payload
-    )
+    await flashcard_ai_generate_limiter.check_and_consume(current_user.id, current_user.role)
+    try:
+        suggestions = await flashcard_card_service.ai_suggest(
+            db, deck_id=deck_id, user_id=current_user.id, payload=payload
+        )
+    except Exception:
+        await flashcard_ai_generate_limiter.rollback(current_user.id)
+        raise
     return ApiResponse(
         data=AIGenerateResponse(suggestions=[AICardSuggestion(**s) for s in suggestions])
     )
@@ -596,7 +625,15 @@ async def submit_review(
 
     **Acceptance**: rating=3 với thẻ mới → `due_date` khoảng 4–8 ngày từ now.
     """
-    review = await flashcard_review_service.submit_review(db, user_id=current_user.id, payload=payload)
+    is_guest = current_user.role in (UserRole.GUEST, UserRole.GUEST_STUDENT)
+    if is_guest:
+        await flashcard_review_guest_limiter.check_and_consume(current_user.id, current_user.role)
+    try:
+        review = await flashcard_review_service.submit_review(db, user_id=current_user.id, payload=payload)
+    except Exception:
+        if is_guest:
+            await flashcard_review_guest_limiter.rollback(current_user.id)
+        raise
     daily_goal_repo.increment_flashcards(db, current_user.id)
     try:
         from app.models.streak import StreakActivityType

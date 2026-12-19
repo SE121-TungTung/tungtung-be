@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import APIException
+from app.core.rate_limit import ADAPTIVE_QUIZ_DAILY_LIMIT_BY_ROLE
 from app.models.adaptive_quiz import (
     AdaptiveQuizResponse,
     AdaptiveQuizSession,
@@ -50,15 +51,27 @@ class AdaptiveQuizService:
                 message="Kỹ năng chỉ hỗ trợ 'reading' hoặc 'listening'",
             )
 
-        # Rate-limiting for guest students (max 3 sessions per day)
-        if current_user.role == UserRole.GUEST_STUDENT:
-            today_count = self.session_repo.count_today_sessions(db, current_user.id)
-            if today_count >= 3:
+        # Daily adaptive quiz session limit across all roles
+        role_key = current_user.role
+        if not isinstance(role_key, UserRole):
+            try:
+                role_key = UserRole(str(role_key))
+            except ValueError:
+                role_key = None
+        daily_limit = ADAPTIVE_QUIZ_DAILY_LIMIT_BY_ROLE.get(role_key, 10)
+        today_count = self.session_repo.count_today_sessions(db, current_user.id)
+        if isinstance(today_count, int) and today_count >= daily_limit:
+            if role_key in (UserRole.GUEST, UserRole.GUEST_STUDENT):
                 raise APIException(
                     status_code=429,
                     code="GUEST_SESSION_LIMIT_EXCEEDED",
-                    message="Khách truy cập chỉ được làm tối đa 3 bài test mỗi ngày. Vui lòng đăng ký tài khoản để tiếp tục!",
+                    message=f"Khách truy cập chỉ được làm tối đa {daily_limit} bài test mỗi ngày. Vui lòng đăng ký tài khoản để tiếp tục!",
                 )
+            raise APIException(
+                status_code=429,
+                code="ADAPTIVE_QUIZ_LIMIT_EXCEEDED",
+                message=f"Bạn đã đạt giới hạn {daily_limit} bài kiểm tra thích ứng hôm nay. Vui lòng thử lại vào ngày mai.",
+            )
 
         # Return existing in-progress session if any (idempotency)
         active_session = self.session_repo.get_active_session(db, current_user.id, normalized_skill)

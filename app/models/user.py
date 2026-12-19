@@ -24,11 +24,14 @@ class User(BaseModel):
     __table_args__ = (
         # Enforce email uniqueness only for non-deleted users (deleted_at IS NULL)
         Index('uq_users_email_not_deleted', 'email', unique=True, postgresql_where=text('deleted_at IS NULL')),
+        Index('uq_users_supabase_uid_not_deleted', 'supabase_uid', unique=True, postgresql_where=text('supabase_uid IS NOT NULL AND deleted_at IS NULL')),
     )
 
     # Basic info
     email = Column(String(255), nullable=False, index=True)
-    password_hash = Column(String(255), nullable=False)
+    password_hash = Column(String(255), nullable=True)
+    supabase_uid = Column(String(128), nullable=True)
+    auth_provider = Column(String(32), nullable=False, server_default='local', default='local')
     role = Column(Enum(UserRole, values_callable=lambda obj: [e.value for e in obj], 
         native_enum=False, name='user_role'), default=UserRole.STUDENT, nullable=False)
     status = Column(Enum(UserStatus, values_callable=lambda obj: [e.value for e in obj], 

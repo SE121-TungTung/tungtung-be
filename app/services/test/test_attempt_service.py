@@ -49,7 +49,7 @@ from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
 from app.services.test.test_grader_service import get_grader
 from app.core.redis import redis_manager
-from app.core.rate_limit import guest_ai_grader_ip_limiter
+from app.core.rate_limit import ai_grader_user_limiter, guest_ai_grader_ip_limiter
 
 class AttemptService:
     
@@ -217,35 +217,39 @@ class AttemptService:
         # Map: user submission dict
         answers_map = {item.question_id: item for item in data.responses}
 
+        import asyncio
+
         total_points_earned = 0.0
         max_total_points = 0.0
-        
+
         any_manual_grading_required = False
         question_results = []
+        prepared_items = []
+        writing_ai_jobs = []
 
         # 3. Process Each Question
         for q_id, (qb, max_points) in q_map.items():
             submission = answers_map.get(q_id)
-            
+
             # Check if response exists (e.g. from Speaking submission)
             existing_resp = db.query(TestResponse).filter(
                 TestResponse.attempt_id == attempt.id,
                 TestResponse.question_id == q_id
             ).first()
-            
+
             # --- Default Values ---
             points_earned = 0.0
             is_correct = None
             auto_graded = False
-            
+
             ai_points_earned = None
             ai_band_score = None
             ai_rubric_scores = None
             ai_feedback = None
-            
+
             flagged = submission.flagged_for_review if submission else False
             student_data = submission.response_data if submission else None
-            
+
             # Extract text answer if applicable (for AI grading/Feedback)
             student_text = submission.response_text if submission else ""
 
@@ -259,14 +263,14 @@ class AttemptService:
                         user_answer = student_data.get("selected")
                     else:
                         user_answer = student_text
-                    
+
                     is_correct = self._check_answer_correctness(
                         user_answer=user_answer,
                         correct_answer=qb.correct_answer,
                         question_type=qb.question_type
                     )
                     points_earned = max_points if is_correct else 0.0
-                
+
                 total_points_earned += points_earned
                 max_total_points += max_points
 
@@ -275,70 +279,15 @@ class AttemptService:
                 auto_graded = False
                 any_manual_grading_required = True
                 max_total_points += max_points # Vẫn cộng vào tổng điểm tối đa
-                
-                if submission and student_text.strip():
-                    # Determine task type
-                    task_type = 2 if qb.question_type == QuestionType.WRITING_TASK_2 else 1
-                    
-                    # Call AI Service
-                    try:
-                        ai_result = await ai_grade_service.ai_grade_writing(
-                            question=qb,
-                            task_type=task_type,
-                            answer=student_text
-                        )
-                        raw = ai_result.get("raw", {})
-                        
-                        # Extract AI Results
-                        ai_band_score = float(raw.get("overallScore", 0))
-                        # Map rubric scores supporting both snake_case and camelCase
-                        criteria = raw.get("criteriaScores", {}) or raw.get("rubricScores", {}) or {}
-                        val_tr = float(criteria.get("taskResponse") or criteria.get("task_response") or 0.0)
-                        val_cc = float(criteria.get("coherenceCohesion") or criteria.get("coherence_cohesion") or 0.0)
-                        val_lr = float(criteria.get("lexicalResource") or criteria.get("lexical_resource") or 0.0)
-                        val_gr = float(criteria.get("grammaticalRange") or criteria.get("grammatical_range") or 0.0)
-                        ai_rubric_scores = {
-                            "task_response": val_tr,
-                            "taskResponse": val_tr,
-                            "coherence_cohesion": val_cc,
-                            "coherenceCohesion": val_cc,
-                            "lexical_resource": val_lr,
-                            "lexicalResource": val_lr,
-                            "grammatical_range": val_gr,
-                            "grammaticalRange": val_gr
-                        }
-                        ai_feedback = raw.get("detailedFeedback")
-                        
-                        # Convert Band to Points (Scale 0-9 -> 0-max_points)
-                        if ai_band_score > 0:
-                            ai_points_earned = round((ai_band_score / 9.0) * max_points, 2)
-                        
-                        # NOTE: Points earned tạm thời để 0 chờ Teacher duyệt
-                        points_earned = 0
 
-                        # Persist rich AI writing feedback payload in response_data
-                        merged_data: dict[str, Any] = dict(student_data) if isinstance(student_data, dict) else {}
-                        merged_data["word_count"] = len(student_text.split())
-                        if isinstance(raw.get("shortFeedback"), dict):
-                            merged_data["short_feedback"] = raw.get("shortFeedback")
-                        if isinstance(raw.get("imageDescription"), str):
-                            merged_data["image_description"] = raw.get("imageDescription")
-                        if isinstance(raw.get("corrections"), list):
-                            merged_data["corrections"] = raw.get("corrections")
-                        if isinstance(raw.get("languageUpgrades"), list):
-                            merged_data["language_upgrades"] = raw.get("languageUpgrades")
-                        if isinstance(raw.get("upgradedVersion"), str):
-                            merged_data["upgraded_version"] = raw.get("upgradedVersion")
-                        student_data = merged_data
-                        
-                    except Exception as e:
-                        print(f"AI Grading Error for Q {q_id}: {e}")
-                        # Không fail request, chỉ log lỗi, để teacher chấm tay hoàn toàn
+                if submission and student_text.strip():
+                    task_type = 2 if qb.question_type == QuestionType.WRITING_TASK_2 else 1
+                    writing_ai_jobs.append((len(prepared_items), qb, task_type, student_text))
 
             # --- C. SPEAKING (Should be handled in separate API, but handle fallback) ---
             elif qb.question_type in [
-                QuestionType.SPEAKING_PART_1, 
-                QuestionType.SPEAKING_PART_2, 
+                QuestionType.SPEAKING_PART_1,
+                QuestionType.SPEAKING_PART_2,
                 QuestionType.SPEAKING_PART_3
             ]:
                 auto_graded = False
@@ -347,49 +296,124 @@ class AttemptService:
                 # Speaking responses are usually submitted via submit_speaking endpoint
                 # If they exist here, it might be just text notes or placeholders
 
-            # 4. Save Response to DB
-            if existing_resp:
+            prepared_items.append({
+                "q_id": q_id,
+                "max_points": max_points,
+                "submission": submission,
+                "existing_resp": existing_resp,
+                "points_earned": points_earned,
+                "is_correct": is_correct,
+                "auto_graded": auto_graded,
+                "ai_points_earned": ai_points_earned,
+                "ai_band_score": ai_band_score,
+                "ai_rubric_scores": ai_rubric_scores,
+                "ai_feedback": ai_feedback,
+                "flagged": flagged,
+                "student_data": student_data,
+                "student_text": student_text,
+            })
+
+        # 3b. Enforce AI Grader quota & execute Writing AI grading tasks
+        if writing_ai_jobs:
+            raw_role = db.query(User.role).filter(User.id == user_id).scalar()
+            user_role = raw_role if isinstance(raw_role, (UserRole, str)) else None
+            await ai_grader_user_limiter.check_and_consume(user_id, user_role)
+
+            grading_tasks = [
+                ai_grade_service.ai_grade_writing(
+                    question=qb,
+                    task_type=task_type,
+                    answer=text_ans,
+                )
+                for _, qb, task_type, text_ans in writing_ai_jobs
+            ]
+            ai_results = await asyncio.gather(*grading_tasks, return_exceptions=True)
+            if all(isinstance(r, Exception) for r in ai_results):
+                await ai_grader_user_limiter.rollback(user_id)
+
+            for (item_idx, qb, _, text_ans), ai_result in zip(writing_ai_jobs, ai_results):
+                item = prepared_items[item_idx]
+                if isinstance(ai_result, Exception):
+                    print(f"AI Grading Error for Q {qb.id}: {ai_result}")
+                    # Không fail request, chỉ log lỗi, để teacher chấm tay hoàn toàn
+                    continue
+
+                raw = ai_result.get("raw", {})
+                ai_band_score = float(raw.get("overallScore", 0))
+                criteria = raw.get("criteriaScores", {}) or raw.get("rubricScores", {}) or {}
+                val_tr = float(criteria.get("taskResponse") or criteria.get("task_response") or 0.0)
+                val_cc = float(criteria.get("coherenceCohesion") or criteria.get("coherence_cohesion") or 0.0)
+                val_lr = float(criteria.get("lexicalResource") or criteria.get("lexical_resource") or 0.0)
+                val_gr = float(criteria.get("grammaticalRange") or criteria.get("grammatical_range") or 0.0)
+                item["ai_band_score"] = ai_band_score
+                item["ai_rubric_scores"] = {
+                    "task_response": val_tr,
+                    "taskResponse": val_tr,
+                    "coherence_cohesion": val_cc,
+                    "coherenceCohesion": val_cc,
+                    "lexical_resource": val_lr,
+                    "lexicalResource": val_lr,
+                    "grammatical_range": val_gr,
+                    "grammaticalRange": val_gr,
+                }
+                item["ai_feedback"] = raw.get("detailedFeedback")
+                if ai_band_score > 0:
+                    item["ai_points_earned"] = round((ai_band_score / 9.0) * item["max_points"], 2)
+                # NOTE: Points earned tạm thời để 0 chờ Teacher duyệt
+                item["points_earned"] = 0
+
+                merged_data: dict[str, Any] = dict(item["student_data"]) if isinstance(item["student_data"], dict) else {}
+                merged_data["word_count"] = len(text_ans.split())
+                if isinstance(raw.get("shortFeedback"), dict):
+                    merged_data["short_feedback"] = raw.get("shortFeedback")
+                if isinstance(raw.get("imageDescription"), str):
+                    merged_data["image_description"] = raw.get("imageDescription")
+                if isinstance(raw.get("corrections"), list):
+                    merged_data["corrections"] = raw.get("corrections")
+                if isinstance(raw.get("languageUpgrades"), list):
+                    merged_data["language_upgrades"] = raw.get("languageUpgrades")
+                if isinstance(raw.get("upgradedVersion"), str):
+                    merged_data["upgraded_version"] = raw.get("upgradedVersion")
+                item["student_data"] = merged_data
+
+        # 4. Save Response to DB & build Result List
+        for item in prepared_items:
+            if item["existing_resp"]:
                 # Update logic if needed, usually we overwrite or skip
-                pass 
+                pass
             else:
                 new_resp = TestResponse(
                     attempt_id=attempt.id,
-                    question_id=q_id,
-                    response_text=student_text,
-                    response_data=student_data,
-                    
+                    question_id=item["q_id"],
+                    response_text=item["student_text"],
+                    response_data=item["student_data"],
                     # Auto grade fields
-                    is_correct=is_correct,
-                    points_earned=points_earned,
-                    auto_graded=auto_graded,
-                    
+                    is_correct=item["is_correct"],
+                    points_earned=item["points_earned"],
+                    auto_graded=item["auto_graded"],
                     # AI fields (Suggestions)
-                    ai_points_earned=ai_points_earned,
-                    ai_band_score=ai_band_score,
-                    ai_rubric_scores=ai_rubric_scores,
-                    ai_feedback=ai_feedback,
-                    
-                    flagged_for_review=flagged
+                    ai_points_earned=item["ai_points_earned"],
+                    ai_band_score=item["ai_band_score"],
+                    ai_rubric_scores=item["ai_rubric_scores"],
+                    ai_feedback=item["ai_feedback"],
+                    flagged_for_review=item["flagged"],
                 )
                 db.add(new_resp)
-                
-            # 5. Add to Result List for Response
+
             question_results.append(
                 QuestionResult(
-                    question_id=q_id,
-                    answered=submission is not None,
-                    is_correct=is_correct,
-                    auto_graded=auto_graded,
-                    
-                    points_earned=points_earned,
-                    max_points=max_points,
+                    question_id=item["q_id"],
+                    answered=item["submission"] is not None,
+                    is_correct=item["is_correct"],
+                    auto_graded=item["auto_graded"],
+                    points_earned=item["points_earned"],
+                    max_points=item["max_points"],
                     band_score=None,
-                    
                     # AI info
-                    ai_points_earned=ai_points_earned,
-                    ai_band_score=ai_band_score,
-                    ai_rubric_scores=ai_rubric_scores,
-                    ai_feedback=ai_feedback
+                    ai_points_earned=item["ai_points_earned"],
+                    ai_band_score=item["ai_band_score"],
+                    ai_rubric_scores=item["ai_rubric_scores"],
+                    ai_feedback=item["ai_feedback"],
                 )
             )
 
@@ -1223,6 +1247,94 @@ class AttemptService:
             "status": AttemptStatus.CANCELLED.value,
         }
 
+    def list_guest_attempts_history(
+        self,
+        db: Session,
+        guest_session_id: str,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List unauthenticated guest test attempts ordered by started_at DESC."""
+        rows = (
+            db.query(
+                TestAttempt,
+                Test.title,
+                Test.time_limit_minutes,
+            )
+            .join(Test, Test.id == TestAttempt.test_id)
+            .filter(
+                TestAttempt.student_id.is_(None),
+                TestAttempt.guest_session_id == guest_session_id,
+                TestAttempt.deleted_at.is_(None),
+                Test.deleted_at.is_(None),
+            )
+            .order_by(TestAttempt.started_at.desc())
+            .limit(limit)
+            .all()
+        )
+        test_ids = list({attempt.test_id for attempt, _, _ in rows})
+        skill_map: dict[UUID, Optional[str]] = {}
+        if test_ids:
+            sections = (
+                db.query(TestSection.test_id, TestSection.skill_area)
+                .filter(
+                    TestSection.test_id.in_(test_ids),
+                    TestSection.deleted_at.is_(None),
+                )
+                .order_by(TestSection.order_number.asc())
+                .all()
+            )
+            for t_id, s_area in sections:
+                if t_id not in skill_map:
+                    skill_map[t_id] = self._safe_enum_str(s_area)
+
+        results: list[dict[str, Any]] = []
+        for attempt, test_title, time_limit_minutes in rows:
+            results.append(
+                {
+                    "id": attempt.id,
+                    "test_id": attempt.test_id,
+                    "test_title": test_title,
+                    "skill": skill_map.get(attempt.test_id),
+                    "status": attempt.status.value if hasattr(attempt.status, "value") else str(attempt.status),
+                    "score": float(attempt.total_score) if attempt.total_score is not None else None,
+                    "band_score": float(attempt.band_score) if attempt.band_score is not None else None,
+                    "started_at": attempt.started_at,
+                    "submitted_at": attempt.submitted_at,
+                    "time_limit_minutes": self._safe_int(time_limit_minutes),
+                    "time_taken_seconds": self._safe_int(attempt.time_taken_seconds),
+                }
+            )
+        return results
+
+    def get_guest_quota_session_summary(
+        self,
+        db: Session,
+        guest_session_id: str,
+    ) -> dict[str, Any]:
+        """Return guest session attempt summary for /public/quota without consuming quota."""
+        attempts_count = (
+            db.query(func.count(TestAttempt.id))
+            .join(Test, Test.id == TestAttempt.test_id)
+            .filter(
+                TestAttempt.student_id.is_(None),
+                TestAttempt.guest_session_id == guest_session_id,
+                TestAttempt.deleted_at.is_(None),
+                Test.deleted_at.is_(None),
+            )
+            .scalar()
+            or 0
+        )
+        recent_attempts = self.list_guest_attempts_history(db, guest_session_id=guest_session_id, limit=20)
+        in_progress_attempt = next(
+            (item for item in recent_attempts if item["status"] == AttemptStatus.IN_PROGRESS.value),
+            None,
+        )
+        return {
+            "attempts_count": int(attempts_count),
+            "in_progress_attempt": in_progress_attempt,
+            "recent_attempts": recent_attempts,
+        }
+
     def get_active_guest_attempt(
         self,
         db: Session,
@@ -1288,6 +1400,94 @@ class AttemptService:
         return {
             "attempt_id": str(attempt.id),
             "status": AttemptStatus.CANCELLED.value,
+        }
+
+    def list_guest_attempts_history(
+        self,
+        db: Session,
+        guest_session_id: str,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List unauthenticated guest test attempts ordered by started_at DESC."""
+        rows = (
+            db.query(
+                TestAttempt,
+                Test.title,
+                Test.time_limit_minutes,
+            )
+            .join(Test, Test.id == TestAttempt.test_id)
+            .filter(
+                TestAttempt.student_id.is_(None),
+                TestAttempt.guest_session_id == guest_session_id,
+                TestAttempt.deleted_at.is_(None),
+                Test.deleted_at.is_(None),
+            )
+            .order_by(TestAttempt.started_at.desc())
+            .limit(limit)
+            .all()
+        )
+        test_ids = list({attempt.test_id for attempt, _, _ in rows})
+        skill_map: dict[UUID, Optional[str]] = {}
+        if test_ids:
+            sections = (
+                db.query(TestSection.test_id, TestSection.skill_area)
+                .filter(
+                    TestSection.test_id.in_(test_ids),
+                    TestSection.deleted_at.is_(None),
+                )
+                .order_by(TestSection.order_number.asc())
+                .all()
+            )
+            for t_id, s_area in sections:
+                if t_id not in skill_map:
+                    skill_map[t_id] = self._safe_enum_str(s_area)
+
+        results: list[dict[str, Any]] = []
+        for attempt, test_title, time_limit_minutes in rows:
+            results.append(
+                {
+                    "id": attempt.id,
+                    "test_id": attempt.test_id,
+                    "test_title": test_title,
+                    "skill": skill_map.get(attempt.test_id),
+                    "status": attempt.status.value if hasattr(attempt.status, "value") else str(attempt.status),
+                    "score": float(attempt.total_score) if attempt.total_score is not None else None,
+                    "band_score": float(attempt.band_score) if attempt.band_score is not None else None,
+                    "started_at": attempt.started_at,
+                    "submitted_at": attempt.submitted_at,
+                    "time_limit_minutes": self._safe_int(time_limit_minutes),
+                    "time_taken_seconds": self._safe_int(attempt.time_taken_seconds),
+                }
+            )
+        return results
+
+    def get_guest_quota_session_summary(
+        self,
+        db: Session,
+        guest_session_id: str,
+    ) -> dict[str, Any]:
+        """Return guest session attempt summary for /public/quota without consuming quota."""
+        attempts_count = (
+            db.query(func.count(TestAttempt.id))
+            .join(Test, Test.id == TestAttempt.test_id)
+            .filter(
+                TestAttempt.student_id.is_(None),
+                TestAttempt.guest_session_id == guest_session_id,
+                TestAttempt.deleted_at.is_(None),
+                Test.deleted_at.is_(None),
+            )
+            .scalar()
+            or 0
+        )
+        recent_attempts = self.list_guest_attempts_history(db, guest_session_id=guest_session_id, limit=20)
+        in_progress_attempt = next(
+            (item for item in recent_attempts if item["status"] == AttemptStatus.IN_PROGRESS.value),
+            None,
+        )
+        return {
+            "attempts_count": int(attempts_count),
+            "in_progress_attempt": in_progress_attempt,
+            "recent_attempts": recent_attempts,
         }
     
     async def grade_attempt(

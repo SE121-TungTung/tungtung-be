@@ -9,6 +9,7 @@ from app.models.lead import Lead, LeadStatus
 from app.models.user import UserRole
 from app.dependencies import require_role
 from app.schemas.base_schema import ApiResponse, PaginationMetadata, PaginationResponse
+from app.services.system.lead_service import resolve_lead_user_ids
 from pydantic import BaseModel, ConfigDict
 from datetime import datetime
 
@@ -16,6 +17,7 @@ router = APIRouter(prefix="/leads", tags=["Admin Leads"])
 
 class LeadResponse(BaseModel):
     id: uuid.UUID
+    user_id: Optional[uuid.UUID] = None
     full_name: str
     email: str
     phone: Optional[str] = None
@@ -55,9 +57,16 @@ def get_leads(
         
     total = query.count()
     leads = query.order_by(desc(Lead.created_at)).offset((page - 1) * limit).limit(limit).all()
-    
+    resolved_user_ids = resolve_lead_user_ids(db, leads)
+
+    items = []
+    for lead in leads:
+        resp = LeadResponse.model_validate(lead)
+        resp.user_id = resolved_user_ids.get(lead.id)
+        items.append(resp)
+
     return PaginationResponse(
-        data=[LeadResponse.model_validate(lead) for lead in leads],
+        data=items,
         meta=PaginationMetadata(
             total=total,
             page=page,

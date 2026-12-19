@@ -62,6 +62,21 @@ def resolve_allowed_audiences(user_role: str | None) -> list[str]:
 
 
 class ChatbotService:
+    def __init__(self):
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=50)
+            )
+        return self._http_client
+
+    async def close(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None
+
     def _internal_headers(self) -> dict[str, str]:
         return {"x-api-key": CHATBOT_API_KEY} if CHATBOT_API_KEY else {}
     def _match_quick_chitchat(self, message: str) -> str | None:
@@ -102,6 +117,10 @@ class ChatbotService:
         user_id: str | None = None,
         auth_token: str | None = None,
         simulate_429: bool = False,
+        client_key: str | None = None,
+        catalog_snapshot: dict | None = None,
+        agent_rpm_exceeded: bool = False,
+        gateway_rpm_checked: bool = False,
     ):
         """
         Gửi tin nhắn sang Chatbot Service (trả về reply, danh sách sources trích dẫn, ui_actions và tool_calls).
@@ -131,25 +150,31 @@ class ChatbotService:
             "top_k": top_k,
             "auth_token": auth_token,
             "simulate_429": simulate_429,
+            "agent_rpm_exceeded": agent_rpm_exceeded,
+            "gateway_rpm_checked": gateway_rpm_checked,
         }
+        if client_key is not None:
+            payload["client_key"] = client_key
+        if catalog_snapshot is not None:
+            payload["catalog_snapshot"] = catalog_snapshot
 
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.post(
-                    url,
-                    json=payload,
-                    headers=self._internal_headers(),
-                    timeout=30.0,
-                )
+        client = self._get_http_client()
+        try:
+            response = await client.post(
+                url,
+                json=payload,
+                headers=self._internal_headers(),
+                timeout=45.0,
+            )
 
-                if response.status_code != 200:
-                    logger.error(f"Chatbot Error: {response.text}")
-                    return {"reply": "Xin lỗi, Chatbot đang gặp sự cố kỹ thuật.", "sources": []}
+            if response.status_code != 200:
+                logger.error(f"Chatbot Error: {response.text}")
+                return {"reply": "Xin lỗi, Chatbot đang gặp sự cố kỹ thuật.", "sources": []}
 
-                return response.json()
-            except httpx.RequestError as e:
-                logger.error(f"Connection Error: {e}")
-                raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
+            return response.json()
+        except httpx.RequestError as e:
+            logger.error(f"Connection Error: {e}")
+            raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
 
     async def ask_bot_stream(
         self,
@@ -161,6 +186,10 @@ class ChatbotService:
         user_id: str | None = None,
         auth_token: str | None = None,
         simulate_429: bool = False,
+        client_key: str | None = None,
+        catalog_snapshot: dict | None = None,
+        agent_rpm_exceeded: bool = False,
+        gateway_rpm_checked: bool = False,
     ):
         """
         Gửi tin nhắn dạng stream (SSE) sang Chatbot Service, bảo toàn cả token text,
@@ -185,64 +214,76 @@ class ChatbotService:
             "top_k": top_k,
             "auth_token": auth_token,
             "simulate_429": simulate_429,
+            "agent_rpm_exceeded": agent_rpm_exceeded,
+            "gateway_rpm_checked": gateway_rpm_checked,
         }
+        if client_key is not None:
+            payload["client_key"] = client_key
+        if catalog_snapshot is not None:
+            payload["catalog_snapshot"] = catalog_snapshot
 
         async def stream_generator():
             headers = self._internal_headers()
-            async with httpx.AsyncClient() as client:
-                try:
-                    async with client.stream("POST", url, json=payload, headers=headers, timeout=30.0) as response:
-                        if response.status_code != 200:
-                            logger.error(f"Chatbot Stream Error: Status {response.status_code}")
-                            yield {"text": "Xin lỗi, Chatbot đang gặp sự cố kỹ thuật stream."}
-                            return
-                        async for line in response.aiter_lines():
-                            if line.startswith("data: "):
-                                try:
-                                    data = json.loads(line[6:])
-                                    if any(
-                                        k in data
-                                        for k in ("sources", "text", "error", "tool_call", "ui_action", "done")
-                                    ):
-                                        yield data
-                                except json.JSONDecodeError:
-                                    continue
-                except httpx.RequestError as e:
-                    logger.error(f"Connection Error: {e}")
-                    yield {"text": "Không thể kết nối tới Chatbot Service"}
+            client = self._get_http_client()
+            try:
+                async with client.stream("POST", url, json=payload, headers=headers, timeout=60.0) as response:
+                    if response.status_code != 200:
+                        logger.error(f"Chatbot Stream Error: Status {response.status_code}")
+                        yield {"text": "Xin lỗi, Chatbot đang gặp sự cố kỹ thuật stream."}
+                        return
+                    async for line in response.aiter_lines():
+                        if line.startswith("data: "):
+                            try:
+                                data = json.loads(line[6:])
+                                if any(
+                                    k in data
+                                    for k in ("sources", "text", "error", "tool_call", "ui_action", "done")
+                                ):
+                                    yield data
+                            except json.JSONDecodeError:
+                                continue
+            except httpx.RequestError as e:
+                logger.error(f"Connection Error: {e}")
+                yield {"text": "Không thể kết nối tới Chatbot Service"}
 
         return stream_generator()
 
-    async def trigger_ragas_benchmark(self, sample_size: int | None = None):
+    async def trigger_ragas_benchmark(
+        self,
+        sample_size: int | None = None,
+        use_llm_judge: bool = True,
+    ):
         """
         Kích hoạt đánh giá định lượng RAGAs trên Chatbot Service.
         """
         url = f"{CHATBOT_SERVICE_URL}/evaluation/ragas-benchmark"
-        params = {"sample_size": sample_size} if sample_size else {}
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.post(url, params=params, headers=self._internal_headers(), timeout=180.0)
-                if response.status_code != 200:
-                    raise HTTPException(status_code=response.status_code, detail=response.text)
-                return response.json().get("data", response.json())
-            except httpx.RequestError as e:
-                logger.error(f"Connection Error triggering RAGAs benchmark: {e}")
-                raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
+        params: dict = {"use_llm_judge": str(bool(use_llm_judge)).lower()}
+        if sample_size:
+            params["sample_size"] = sample_size
+        client = self._get_http_client()
+        try:
+            response = await client.post(url, params=params, headers=self._internal_headers(), timeout=180.0)
+            if response.status_code != 200:
+                raise HTTPException(status_code=response.status_code, detail=response.text)
+            return response.json().get("data", response.json())
+        except httpx.RequestError as e:
+            logger.error(f"Connection Error triggering RAGAs benchmark: {e}")
+            raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
 
     async def get_ragas_results(self):
         """
         Lấy bảng số liệu đánh giá định lượng RAGAs từ Chatbot Service.
         """
         url = f"{CHATBOT_SERVICE_URL}/evaluation/results"
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.get(url, headers=self._internal_headers(), timeout=60.0)
-                if response.status_code != 200:
-                    raise HTTPException(status_code=response.status_code, detail=response.text)
-                return response.json().get("data", response.json())
-            except httpx.RequestError as e:
-                logger.error(f"Connection Error fetching RAGAs results: {e}")
-                raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
+        client = self._get_http_client()
+        try:
+            response = await client.get(url, headers=self._internal_headers(), timeout=60.0)
+            if response.status_code != 200:
+                raise HTTPException(status_code=response.status_code, detail=response.text)
+            return response.json().get("data", response.json())
+        except httpx.RequestError as e:
+            logger.error(f"Connection Error fetching RAGAs results: {e}")
+            raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
 
     async def upload_document(
         self,
@@ -269,13 +310,13 @@ class ChatbotService:
                 "file": (file.filename, file_content, file.content_type)
             }
 
-            async with httpx.AsyncClient() as client:
-                response = await client.post(url, files=files, headers=headers, params=params, timeout=60.0)
+            client = self._get_http_client()
+            response = await client.post(url, files=files, headers=headers, params=params, timeout=60.0)
 
-                if response.status_code != 200:
-                    raise HTTPException(status_code=response.status_code, detail=response.text)
+            if response.status_code != 200:
+                raise HTTPException(status_code=response.status_code, detail=response.text)
 
-                return response.json()
+            return response.json()
 
         except Exception as e:
             logger.error(f"Upload Error: {e}")
@@ -298,24 +339,24 @@ class ChatbotService:
         if not normalized_aud:
             raise HTTPException(status_code=400, detail="Danh sách audience không hợp lệ")
 
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.patch(
-                    url,
-                    json={"audience": normalized_aud, "audience_reviewed": bool(audience_reviewed)},
-                    headers=headers,
-                    timeout=30.0,
+        client = self._get_http_client()
+        try:
+            response = await client.patch(
+                url,
+                json={"audience": normalized_aud, "audience_reviewed": bool(audience_reviewed)},
+                headers=headers,
+                timeout=30.0,
+            )
+            if response.status_code != 200:
+                logger.error(f"Chatbot Update Audience Error: {response.text}")
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail="Lỗi khi cập nhật quyền truy cập tài liệu trên AI Server",
                 )
-                if response.status_code != 200:
-                    logger.error(f"Chatbot Update Audience Error: {response.text}")
-                    raise HTTPException(
-                        status_code=response.status_code,
-                        detail="Lỗi khi cập nhật quyền truy cập tài liệu trên AI Server",
-                    )
-                return response.json()
-            except httpx.RequestError as e:
-                logger.error(f"Connection Error updating document audience: {e}")
-                raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
+            return response.json()
+        except httpx.RequestError as e:
+            logger.error(f"Connection Error updating document audience: {e}")
+            raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
 
     async def delete_document(self, doc_id: str):
         """
@@ -323,16 +364,39 @@ class ChatbotService:
         """
         url = f"{CHATBOT_SERVICE_URL}/documents/{doc_id}"
         headers = self._internal_headers()
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.delete(url, headers=headers, timeout=30.0)
-                if response.status_code != 200:
-                    logger.error(f"Chatbot Error: {response.text}")
-                    raise HTTPException(status_code=response.status_code, detail="Lỗi khi xoá tài liệu trên AI Server")
-                return response.json()
-            except httpx.RequestError as e:
-                logger.error(f"Connection Error: {e}")
-                raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
+        client = self._get_http_client()
+        try:
+            response = await client.delete(url, headers=headers, timeout=30.0)
+            if response.status_code != 200:
+                logger.error(f"Chatbot Error: {response.text}")
+                raise HTTPException(status_code=response.status_code, detail="Lỗi khi xoá tài liệu trên AI Server")
+            return response.json()
+        except httpx.RequestError as e:
+            logger.error(f"Connection Error: {e}")
+            raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
+
+    async def sync_documents_metadata(self, documents: list[dict]):
+        """Đồng bộ metadata audience các tài liệu từ PostgreSQL sang Qdrant Cloud trên Chatbot Service."""
+        url = f"{CHATBOT_SERVICE_URL}/documents/sync-metadata"
+        headers = self._internal_headers()
+        client = self._get_http_client()
+        try:
+            response = await client.post(
+                url,
+                json={"documents": documents},
+                headers=headers,
+                timeout=30.0,
+            )
+            if response.status_code != 200:
+                logger.error(f"Chatbot Sync Metadata Error: {response.text}")
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail="Lỗi khi đồng bộ metadata tài liệu sang AI Server",
+                )
+            return response.json()
+        except httpx.RequestError as e:
+            logger.error(f"Connection Error syncing document metadata: {e}")
+            raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
 
 
 chatbot_service = ChatbotService()

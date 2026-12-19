@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        body {
+            font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            line-height: 1.6;
+            color: #1f2937;
+            background-color: #f8fafc;
+            margin: 0;
+            padding: 0;
+        }
+        .container {
+            max-width: 600px;
+            margin: 24px auto;
+            padding: 0 16px;
+        }
+        .card {
+            background-color: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 12px;
+            overflow: hidden;
+        }
+        .header {
+            background-color: #175676;
+            color: #ffffff;
+            padding: 28px 32px;
+            border-bottom: 4px solid #d62839;
+        }
+        .header h1 {
+            margin: 0;
+            font-size: 22px;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+        }
+        .header p {
+            margin: 6px 0 0;
+            font-size: 14px;
+            color: #e2e8f0;
+        }
+        .content {
+            padding: 32px;
+        }
+        .content h2 {
+            margin: 0 0 12px;
+            font-size: 18px;
+            font-weight: 600;
+            color: #0f172a;
+        }
+        .otp-box {
+            background-color: #f1f5f9;
+            border: 2px solid #175676;
+            color: #175676;
+            font-size: 38px;
+            font-weight: 700;
+            letter-spacing: 10px;
+            text-align: center;
+            padding: 22px 16px;
+            margin: 24px 0;
+            border-radius: 10px;
+        }
+        .notice {
+            background-color: #fef2f2;
+            border-left: 4px solid #d62839;
+            padding: 16px 20px;
+            border-radius: 6px;
+            margin: 20px 0;
+            font-size: 14px;
+            color: #334155;
+        }
+        .notice ul {
+            margin: 8px 0 0;
+            padding-left: 18px;
+        }
+        .footer {
+            text-align: center;
+            padding: 20px 32px;
+            background-color: #f8fafc;
+            border-top: 1px solid #e2e8f0;
+            color: #64748b;
+            font-size: 12px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="card">
+            <div class="header">
+                <h1>{{ app_name }}</h1>
+                <p>Xác thực email đăng ký tài khoản học viên</p>
+            </div>
+            <div class="content">
+                <h2>Xin chào {{ full_name }},</h2>
+                <p>Cảm ơn bạn đã đăng ký tài khoản tại {{ app_name }}. Vui lòng nhập mã OTP 6 chữ số bên dưới để hoàn tất xác minh email:</p>
+
+                <div class="otp-box">{{ otp_code }}</div>
+
+                <div class="notice">
+                    <strong>Lưu ý bảo mật:</strong>
+                    <ul>
+                        <li>Mã OTP có hiệu lực trong <strong>{{ expires_minutes }} phút</strong>.</li>
+                        <li>Bạn có tối đa <strong>5 lần</strong> nhập mã cho mỗi phiên xác thực.</li>
+                        <li>Không chia sẻ mã này với bất kỳ ai.</li>
+                        <li>Nếu bạn không yêu cầu đăng ký tài khoản, vui lòng bỏ qua email này.</li>
+                    </ul>
+                </div>
+            </div>
+            <div class="footer">
+                <p>Đây là email tự động từ hệ thống {{ app_name }}, vui lòng không phản hồi.</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

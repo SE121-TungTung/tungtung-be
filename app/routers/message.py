@@ -5,7 +5,12 @@ from typing import List, Optional
 import logging
 
 from app.core.database import get_db
-from app.dependencies import get_current_user, CommonQueryParams, require_non_guest
+from app.dependencies import (
+    CommonQueryParams,
+    get_current_active_user,
+    require_non_guest,
+    require_role,
+)
 from app.models.user import UserRole
 
 # Step 1: Import core components
@@ -27,6 +32,10 @@ from app.schemas.message.message import (
 )
 
 from app.services.infra.websocket import websocket_manager
+from app.services.message.center_support_service import (
+    assert_guest_messaging_allowed,
+    get_or_create_center_conversation,
+)
 from app.services.message.sender_service import message_sender_service
 from app.services.message.conversation_service import message_conversation_service
 from app.services.message.interaction_service import message_interaction_service
@@ -46,13 +55,14 @@ async def send_message_rest(
     message_data: MessageCreate,
     background_tasks: BackgroundTasks, 
     db: Session = Depends(get_db),
-    current_user = Depends(require_non_guest)
+    current_user = Depends(get_current_active_user)
 ):
     result = await message_sender_service.handle_new_message(
         db=db,
         sender_id=current_user.id,
         message_data=message_data,
-        background_tasks=background_tasks
+        background_tasks=background_tasks,
+        current_user=current_user,
     )
     return ApiResponse(data=result)
 
@@ -61,24 +71,60 @@ async def get_history(
     room_id: UUID,
     params: CommonQueryParams = Depends(),
     db: Session = Depends(get_db),
-    current_user = Depends(require_non_guest)
+    current_user = Depends(get_current_active_user)
 ):
     """Get chat history for a room with pagination"""
     return await message_conversation_service.get_chat_history(
-        db, room_id, current_user.id, params.page, params.limit
+        db,
+        room_id,
+        current_user.id,
+        params.page,
+        params.limit,
+        current_user_role=current_user.role,
     )
 
 # ============================================================
-# CONVERSATIONS
+# CONVERSATIONS & CENTER SUPPORT FANPAGE
 # ============================================================
+
+@router.get("/center-support", response_model=ApiResponse[ConversationResponse])
+async def get_or_create_my_center_support(
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_active_user),
+):
+    """Get or create the learner's direct conversation with Center Support (auto-welcome on first creation)."""
+    result = get_or_create_center_conversation(db, learner_user_id=current_user.id, for_admin=False)
+    return ApiResponse(data=result)
+
+@router.get("/center-inbox", response_model=PaginationResponse[ConversationResponse])
+async def list_center_inbox(
+    params: CommonQueryParams = Depends(),
+    db: Session = Depends(get_db),
+    current_user = Depends(require_role([UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN])),
+):
+    """Shared Center Support inbox listing all learner conversations."""
+    return await message_conversation_service.get_center_conversations(
+        db, page=params.page, limit=params.limit
+    )
+
+@router.post("/center-inbox/{learner_user_id}", response_model=ApiResponse[ConversationResponse])
+async def open_center_inbox_conversation(
+    learner_user_id: UUID,
+    db: Session = Depends(get_db),
+    current_user = Depends(require_role([UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN])),
+):
+    """Admin opens or creates a Center Support conversation with a specific learner."""
+    result = get_or_create_center_conversation(db, learner_user_id=learner_user_id, for_admin=True)
+    return ApiResponse(data=result)
 
 @router.get("/conversations/direct/{other_user_id}", response_model=ApiResponse[ConversationResponse])
 async def get_direct_conversation(
     other_user_id: UUID,
     db: Session = Depends(get_db),
-    current_user = Depends(require_non_guest)
+    current_user = Depends(get_current_active_user)
 ):
     """Get or create a direct conversation"""
+    assert_guest_messaging_allowed(db, current_user, target_user_id=other_user_id)
     result = await message_conversation_service.get_or_create_direct_conversation(
         db, current_user.id, other_user_id
     )
@@ -88,7 +134,7 @@ async def get_direct_conversation(
 async def get_conversations(
     params: CommonQueryParams = Depends(),
     db: Session = Depends(get_db),
-    current_user = Depends(require_non_guest)
+    current_user = Depends(get_current_active_user)
 ):
     """Get list of conversations for the current user"""
     result = await message_conversation_service.get_user_conversations(
@@ -103,10 +149,12 @@ async def get_conversations(
 async def mark_conversation_read(
     room_id: UUID,
     db: Session = Depends(get_db),
-    current_user = Depends(require_non_guest)
+    current_user = Depends(get_current_active_user)
 ):
     """Mark all messages in a conversation as read"""
-    result = await message_interaction_service.mark_conversation_as_read(db, room_id, current_user.id)
+    result = await message_interaction_service.mark_conversation_as_read(
+        db, room_id, current_user.id, user_role=current_user.role
+    )
     return ApiResponse(data=result)
 
 # ============================================================
@@ -253,7 +301,7 @@ async def search_messages(
 @router.get("/unread-count", response_model=ApiResponse[UnreadCountResponse])
 async def get_total_unread_count(
     db: Session = Depends(get_db),
-    current_user = Depends(require_non_guest)
+    current_user = Depends(get_current_active_user)
 ):
     count = message_interaction_service.get_total_unread_count(db, current_user.id)
     return ApiResponse(data=UnreadCountResponse(unread_count=count))
@@ -262,7 +310,7 @@ async def get_total_unread_count(
 async def mute_conversation(
     room_id: UUID,
     db: Session = Depends(get_db),
-    current_user = Depends(require_non_guest)
+    current_user = Depends(get_current_active_user)
 ):
     result = await message_interaction_service.toggle_mute(db, room_id, current_user.id, True)
     return ApiResponse(data=result)
@@ -271,7 +319,7 @@ async def mute_conversation(
 async def unmute_conversation(
     room_id: UUID,
     db: Session = Depends(get_db),
-    current_user = Depends(require_non_guest)
+    current_user = Depends(get_current_active_user)
 ):
     result = await message_interaction_service.toggle_mute(db, room_id, current_user.id, False)
     return ApiResponse(data=result)

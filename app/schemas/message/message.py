@@ -12,6 +12,7 @@ class MessageCreate(BaseModel):
     room_id: Optional[UUID] = None
     receiver_id: Optional[UUID] = None
     content: str = Field(..., min_length=1)
+    as_center: bool = False
     # attachment_ids: Optional[List[UUID]] = Field(default_factory=list)
 
 class GroupCreateRequest(BaseModel):
@@ -51,7 +52,8 @@ class ConversationResponse(BaseModel):
     avatar_url: Optional[str] = None
     description: Optional[str] = None
     member_count: int = 0
-    
+    is_center_support: bool = False
+
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
 class MemberResponse(BaseModel):
@@ -91,8 +93,10 @@ class MessageResponse(BaseModel):
     """Schema chi tiết của 1 tin nhắn (Dùng cho Lịch sử chat và Gửi tin nhắn)"""
     id: UUID
     sender_id: Optional[UUID] = None
+    acted_by_user_id: Optional[UUID] = None
     chat_room_id: Optional[UUID] = None
     sender: Optional[UserMiniResponse] = None
+    acted_by: Optional[UserMiniResponse] = None
 
     message_type: str
     content: str
@@ -121,3 +125,13 @@ class MessageReadResponse(BaseModel):
     success: bool
     room_id: UUID
     marked_count: int
+
+
+class CenterWelcomeConfigResponse(BaseModel):
+    enabled: bool
+    message: str
+
+
+class CenterWelcomeConfigUpdate(BaseModel):
+    enabled: bool
+    message: str = Field(..., min_length=1, max_length=2000)

@@ -1,3 +1,4 @@
+import io
 import os
 import uuid
 from datetime import datetime, date
@@ -14,15 +15,13 @@ from app.models.academic import Course, Class
 from app.schemas.academic.certificate import CertificateCreate
 from app.core.exceptions import APIException
 from app.core.config import settings
+from app.services.infra.cloudinary import upload_bytes_to_cloudinary
 
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
-# Setup media directory for certificates and register fonts
+# Register bundled fonts for Vietnamese rendering
 BACKEND_ROOT = str(Path(__file__).resolve().parents[3])
-CERTIFICATES_DIR = os.path.join(BACKEND_ROOT, "media", "certificates")
-os.makedirs(CERTIFICATES_DIR, exist_ok=True)
-
 FONT_DIR = os.path.join(BACKEND_ROOT, "media", "fonts")
 REGULAR_FONT_PATH = os.path.join(FONT_DIR, "Roboto-Regular.ttf")
 BOLD_FONT_PATH = os.path.join(FONT_DIR, "Roboto-Bold.ttf")
@@ -47,12 +46,12 @@ if os.path.exists(BOLD_FONT_PATH):
 class CertificateService:
     def _generate_pdf(self, student_name: str, course_name: str, issue_date: str, code: str) -> str:
         """
-        Generates a simple PDF certificate and returns the file path
+        Generates a PDF certificate in memory, uploads it to Cloudinary, and returns the secure URL.
         """
         filename = f"cert_{code}.pdf"
-        filepath = os.path.join(CERTIFICATES_DIR, filename)
-        
-        c = canvas.Canvas(filepath, pagesize=landscape(A4))
+        buffer = io.BytesIO()
+
+        c = canvas.Canvas(buffer, pagesize=landscape(A4))
         width, height = landscape(A4)
         
         # Border
@@ -97,9 +96,24 @@ class CertificateService:
         c.drawCentredString(width - 2.25 * inch, 1.3 * inch, "Director Signature")
         
         c.save()
-        
-        # Return a relative URL or path
-        return f"/media/certificates/{filename}"
+        pdf_bytes = buffer.getvalue()
+
+        try:
+            upload_info = upload_bytes_to_cloudinary(
+                file_bytes=pdf_bytes,
+                filename=filename,
+                folder_name="certificates",
+                resource_type="raw",
+                overwrite=True,
+            )
+        except Exception as exc:
+            raise APIException(
+                status_code=502,
+                code="CERTIFICATE_UPLOAD_FAILED",
+                message="Không thể tải chứng chỉ PDF lên Cloudinary.",
+            ) from exc
+
+        return upload_info["file_url"]
 
     def create_certificate(self, db: Session, data: CertificateCreate, current_user_id: uuid.UUID) -> Certificate:
         # Verify student
@@ -194,22 +208,23 @@ class CertificateService:
             created_by=current_user_id
         )
         db.add(cert)
-        db.commit()
-        db.refresh(cert)
+        db.flush()
 
-        # Generate PDF
-        pdf_url = self._generate_pdf(
-            student_name=student.full_name,
-            course_name=course.name,
-            issue_date=cert.issue_date.strftime("%B %d, %Y"),
-            code=cert.certificate_code
-        )
-        
-        # Update URL
-        cert.certificate_url = pdf_url
-        db.commit()
-        db.refresh(cert)
-        
+        # Generate PDF and upload to Cloudinary before committing so no orphan row is left on failure
+        try:
+            pdf_url = self._generate_pdf(
+                student_name=student.full_name,
+                course_name=course.name,
+                issue_date=cert.issue_date.strftime("%B %d, %Y"),
+                code=cert.certificate_code
+            )
+            cert.certificate_url = pdf_url
+            db.commit()
+            db.refresh(cert)
+        except Exception:
+            db.rollback()
+            raise
+
         return cert
 
     def get_student_certificates(self, db: Session, student_id: uuid.UUID):

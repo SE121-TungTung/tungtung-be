@@ -386,6 +386,20 @@ def get_active_guest_attempt(
     result = attempt_service.get_active_guest_attempt(db=db, guest_session_id=guest_session_id)
     return ApiResponse(data=result)
 
+@router.get("/attempts/guest/history", response_model=ApiResponse[List[dict]])
+def get_guest_attempts_history(
+    guest_session_id: str = Query(..., description="Unique session ID from localStorage"),
+    limit: int = Query(20, ge=1, le=50),
+    db: Session = Depends(get_db),
+):
+    """Lấy danh sách lịch sử làm bài của Guest theo guest_session_id."""
+    result = attempt_service.list_guest_attempts_history(
+        db=db,
+        guest_session_id=guest_session_id,
+        limit=limit,
+    )
+    return ApiResponse(data=result)
+
 @router.post("/attempts/guest/{attempt_id}/cancel", response_model=ApiResponse[dict])
 def cancel_guest_attempt(
     attempt_id: UUID,

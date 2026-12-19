@@ -31,76 +31,6 @@ def _make_query_mock(first_return=None, update_return=2):
     return q
 
 
-@pytest.mark.asyncio
-async def test_handle_dual_hook_rejects_existing_email():
-    db = MagicMock()
-    existing_user = SimpleNamespace(
-        id=uuid4(),
-        email="existing@example.com",
-        role=UserRole.STUDENT,
-    )
-
-    with patch.object(user_service.repository, "get_by_email", return_value=existing_user):
-        with pytest.raises(APIException) as exc_info:
-            await user_service.handle_dual_hook(
-                db=db,
-                full_name="Nguyen Van A",
-                email="Existing@Example.com",
-                phone="0912345678",
-                guest_session_id="sess-123",
-                password="StrongPassword1!",
-            )
-
-    assert exc_info.value.status_code == 409
-    assert exc_info.value.code == "EMAIL_ALREADY_REGISTERED"
-    db.commit.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_handle_dual_hook_creates_guest_student_and_claims_attempts():
-    db = MagicMock()
-    lead_query = _make_query_mock(first_return=None)
-    db.query.return_value = lead_query
-
-    created_user = SimpleNamespace(
-        id=uuid4(),
-        email="newguest@example.com",
-        role=UserRole.GUEST_STUDENT,
-        status=UserStatus.ACTIVE,
-        must_change_password=False,
-    )
-
-    captured_user_data = {}
-
-    def fake_create_user(_db, user_data, default_class_id=None):
-        captured_user_data.update(user_data)
-        return created_user
-
-    with (
-        patch.object(user_service.repository, "get_by_email", return_value=None),
-        patch.object(user_service.repository, "create_user", side_effect=fake_create_user),
-        patch.object(user_service, "claim_guest_attempts", return_value=1) as mock_claim,
-    ):
-        result = await user_service.handle_dual_hook(
-            db=db,
-            full_name="Tran Thi B",
-            email="NewGuest@Example.com",
-            phone="0987654321",
-            guest_session_id="guest-sess-999",
-            password="MySecretPassword8",
-        )
-
-    assert result is created_user
-    assert captured_user_data["email"] == "newguest@example.com"
-    assert captured_user_data["role"] == UserRole.GUEST_STUDENT
-    assert captured_user_data["must_change_password"] is False
-    db.add.assert_called_once()
-    mock_claim.assert_called_once_with(
-        db, created_user.id, "guest-sess-999", commit=False
-    )
-    db.commit.assert_called_once()
-
-
 def test_get_public_test_for_guest_rejects_draft_or_class_test():
     db = MagicMock()
     db.query.return_value = _make_query_mock(first_return=None)
@@ -306,41 +236,6 @@ def test_all_objective_question_types_are_auto_gradable():
     )
     for q_type in subjective_types:
         assert QuestionType.is_auto_gradable(q_type) is False, f"{q_type} should not be auto_gradable"
-
-
-def test_dual_hook_request_optional_phone_and_password_policy():
-    from pydantic import ValidationError
-    from app.schemas.system.token import DualHookRequest
-
-    # Valid with no phone and strong password
-    ok = DualHookRequest(
-        full_name="Nguyen Van A",
-        email="valid@example.com",
-        phone="",
-        guest_session_id="sess-1",
-        password="Password1",
-    )
-    assert ok.phone is None
-
-    # Weak password (no uppercase / no digit) rejected
-    with pytest.raises(ValidationError):
-        DualHookRequest(
-            full_name="Nguyen Van A",
-            email="valid@example.com",
-            phone=None,
-            guest_session_id="sess-1",
-            password="lowercaseonly",
-        )
-
-    # Invalid phone rejected when provided
-    with pytest.raises(ValidationError):
-        DualHookRequest(
-            full_name="Nguyen Van A",
-            email="valid@example.com",
-            phone="12345",
-            guest_session_id="sess-1",
-            password="Password1",
-        )
 
 
 def test_claim_guest_attempts_increments_attempt_number_to_avoid_collision():

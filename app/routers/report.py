@@ -191,13 +191,10 @@ async def get_export_job(
 ):
     from uuid import UUID
     from fastapi import HTTPException
-    from app.models.finance import ReportExportJob
     try:
         uuid_obj = UUID(job_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="ID không hợp lệ")
 
-    job = db.query(ReportExportJob).filter(ReportExportJob.id == uuid_obj).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu xuất báo cáo")
-    return ApiResponse(success=True, data=ExportJobResponse.model_validate(job), message="Thành công")
+    result = report_service.get_export_job(db=db, job_id=uuid_obj)
+    return ApiResponse(success=True, data=result, message="Thành công")

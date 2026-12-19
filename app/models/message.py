@@ -66,6 +66,7 @@ class Message(Base):
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=func.gen_random_uuid())
     sender_id = Column(UUID(as_uuid=True), ForeignKey('users.id', ondelete='CASCADE'))
+    acted_by_user_id = Column(UUID(as_uuid=True), ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
     
     chat_room_id = Column(
         UUID(as_uuid=True), 
@@ -96,12 +97,14 @@ class Message(Base):
     
     # Relationships
     sender = relationship("User", foreign_keys=[sender_id], backref="sent_messages")
+    acted_by = relationship("User", foreign_keys=[acted_by_user_id])
     chat_room = relationship("ChatRoom", back_populates="messages")  # ✅ THÊM
     recipients = relationship("MessageRecipient", back_populates="message", cascade="all, delete-orphan")
     
     __table_args__ = (
         Index('ix_messages_chat_room_created', 'chat_room_id', 'created_at'),
         Index('ix_messages_sender_created', 'sender_id', 'created_at'),
+        Index('idx_messages_acted_by_user_id', 'acted_by_user_id'),
     )
 
 # MessageRecipient - UPDATED

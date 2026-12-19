@@ -123,6 +123,33 @@ async def upload_and_save_metadata(
     
     return db_metadata
 
+def upload_bytes_to_cloudinary(
+    file_bytes: bytes,
+    filename: str,
+    folder_name: str = "certificates",
+    resource_type: str = "raw",
+    overwrite: bool = True,
+) -> dict:
+    """Upload raw bytes (e.g. generated PDF) directly to Cloudinary."""
+    try:
+        upload_result = cloudinary.uploader.upload(
+            file_bytes,
+            public_id=filename,
+            folder=folder_name,
+            resource_type=resource_type,
+            overwrite=overwrite,
+        )
+        return {
+            "file_url": upload_result["secure_url"],
+            "public_id": upload_result["public_id"],
+            "resource_type": upload_result["resource_type"],
+            "bytes": upload_result["bytes"],
+        }
+    except Exception as e:
+        logger.error(f"Cloudinary bytes upload failed for {folder_name}/{filename}: {e}")
+        raise
+
+
 def delete_cloudinary_file(public_id: str):
     """Xóa file khỏi Cloudinary bằng public ID."""
     try:
