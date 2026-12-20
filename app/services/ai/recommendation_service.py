@@ -29,65 +29,141 @@ class RecommendationService:
 
     # ─── Data Aggregation Queries ─────────────────────────────────────
 
-    def get_student_skill_scores(self, db: Session, student_id: UUID) -> Dict[str, float]:
+    @staticmethod
+    def _round_to_half(score: float) -> float:
+        clamped = max(0.0, min(9.0, float(score)))
+        return round(clamped * 2) / 2
+
+    @staticmethod
+    def _is_empty_onboarding_payload(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return True
+        if payload.get("recommendation_type") == "onboarding":
+            return True
+        learning_path = payload.get("learning_path")
+        milestones = learning_path.get("milestones") if isinstance(learning_path, dict) else None
+        return not milestones
+
+    def _compute_attempt_skill_scores(self, db: Session, student_id: UUID) -> List[Dict[str, Any]]:
         """
-        Query 3 bài test gần nhất PER SKILL, tính trung bình.
+        Compute normalized Band scores (0-9) per (attempt_id, skill), ordered newest first.
+        Includes GRADED attempts and SUBMITTED attempts that already have AI/teacher band scores.
         """
-        # Fetch all graded attempts for the student
-        attempts = db.query(TestAttempt.id)\
+        rows = (
+            db.query(
+                TestAttempt.id.label("attempt_id"),
+                TestAttempt.submitted_at,
+                TestAttempt.band_score.label("attempt_band_score"),
+                QuestionBank.skill_area,
+                TestResponse.teacher_band_score,
+                TestResponse.ai_band_score,
+                TestResponse.band_score,
+                TestResponse.points_earned,
+                TestResponse.auto_graded,
+                TestQuestion.points.label("max_points"),
+            )
+            .select_from(TestResponse)
+            .join(TestAttempt, TestAttempt.id == TestResponse.attempt_id)
+            .join(QuestionBank, QuestionBank.id == TestResponse.question_id)
+            .outerjoin(
+                TestQuestion,
+                (TestQuestion.test_id == TestAttempt.test_id)
+                & (TestQuestion.question_id == TestResponse.question_id),
+            )
             .filter(
                 TestAttempt.student_id == student_id,
-                TestAttempt.status == AttemptStatus.GRADED
-            )\
-            .order_by(desc(TestAttempt.submitted_at))\
+                TestAttempt.status.in_([AttemptStatus.GRADED, AttemptStatus.SUBMITTED]),
+                TestAttempt.deleted_at.is_(None),
+            )
+            .order_by(desc(TestAttempt.submitted_at))
             .all()
-            
-        attempt_ids = [a[0] for a in attempts]
-        if not attempt_ids:
-            return {}
+        )
 
-        # Fetch responses for these attempts, join with QuestionBank to get skill_area
-        responses = db.query(
-            QuestionBank.skill_area,
-            TestAttempt.submitted_at,
-            TestResponse.teacher_band_score,
-            TestResponse.ai_band_score,
-            TestResponse.band_score,
-            TestResponse.points_earned
-        ).select_from(TestResponse)\
-         .join(TestAttempt, TestAttempt.id == TestResponse.attempt_id)\
-         .join(QuestionBank, QuestionBank.id == TestResponse.question_id)\
-         .filter(TestAttempt.id.in_(attempt_ids))\
-         .order_by(desc(TestAttempt.submitted_at))\
-         .all()
+        grouped: Dict[tuple, Dict[str, Any]] = {}
+        attempt_skills: Dict[Any, set] = {}
 
-        skill_history = {}
-        for r in responses:
-            skill = r.skill_area.value if hasattr(r.skill_area, 'value') else str(r.skill_area)
-            # determine score: priority teacher > ai > band > points
-            score = r.teacher_band_score
-            if score is None:
-                score = r.ai_band_score
-            if score is None:
-                score = r.band_score
-            if score is None:
-                score = r.points_earned
-            
+        for r in rows:
+            skill = r.skill_area.value if hasattr(r.skill_area, "value") else str(r.skill_area)
+            key = (r.attempt_id, skill)
+            attempt_skills.setdefault(r.attempt_id, set()).add(skill)
+
+            bucket = grouped.setdefault(
+                key,
+                {
+                    "attempt_id": r.attempt_id,
+                    "submitted_at": r.submitted_at,
+                    "attempt_band_score": r.attempt_band_score,
+                    "skill": skill,
+                    "manual_items": [],  # (band, weight)
+                    "auto_earned": 0.0,
+                    "auto_max": 0.0,
+                    "has_auto": False,
+                },
+            )
+            weight = float(r.max_points) if r.max_points is not None and float(r.max_points) > 0 else 1.0
+
+            manual_band = r.teacher_band_score
+            if manual_band is None:
+                manual_band = r.ai_band_score
+            if manual_band is None:
+                manual_band = r.band_score
+
+            if manual_band is not None:
+                bucket["manual_items"].append((float(manual_band), weight))
+            elif r.auto_graded:
+                bucket["has_auto"] = True
+                bucket["auto_earned"] += float(r.points_earned or 0.0)
+                bucket["auto_max"] += weight
+
+        results: List[Dict[str, Any]] = []
+        for bucket in grouped.values():
+            score: Optional[float] = None
+            if bucket["manual_items"]:
+                total_weight = sum(w for _, w in bucket["manual_items"])
+                if total_weight > 0:
+                    weighted = sum(b * w for b, w in bucket["manual_items"]) / total_weight
+                    score = round(max(0.0, min(9.0, weighted)), 2)
+            elif bucket["has_auto"] and bucket["auto_max"] > 0:
+                if (
+                    len(attempt_skills.get(bucket["attempt_id"], set())) == 1
+                    and bucket["attempt_band_score"] is not None
+                ):
+                    score = self._round_to_half(float(bucket["attempt_band_score"]))
+                else:
+                    pct = bucket["auto_earned"] / bucket["auto_max"]
+                    score = self._round_to_half(pct * 9.0)
+
             if score is None:
                 continue
-                
-            if skill not in skill_history:
-                skill_history[skill] = []
-            
-            # We only want top 3 recent scores per skill
-            if len(skill_history[skill]) < 3:
-                skill_history[skill].append(float(score))
 
-        result = {}
-        for skill, scores in skill_history.items():
-            if scores:
-                result[skill] = round(sum(scores) / len(scores), 2)
-        return result
+            results.append(
+                {
+                    "attempt_id": bucket["attempt_id"],
+                    "submitted_at": bucket["submitted_at"],
+                    "skill": bucket["skill"],
+                    "score": score,
+                }
+            )
+
+        return results
+
+    def get_student_skill_scores(self, db: Session, student_id: UUID) -> Dict[str, float]:
+        """
+        Query 3 bài test gần nhất PER SKILL (bao gồm bài GRADED và bài SUBMITTED đã có điểm AI/GV), tính trung bình.
+        """
+        attempt_skill_entries = self._compute_attempt_skill_scores(db, student_id)
+        skill_history: Dict[str, List[float]] = {}
+        for entry in attempt_skill_entries:
+            skill = entry["skill"]
+            skill_history.setdefault(skill, [])
+            if len(skill_history[skill]) < 3:
+                skill_history[skill].append(float(entry["score"]))
+
+        return {
+            skill: round(sum(scores) / len(scores), 2)
+            for skill, scores in skill_history.items()
+            if scores
+        }
 
     def get_student_enrollment_data(self, db: Session, student_id: UUID) -> Dict[str, Any]:
         """
@@ -166,49 +242,31 @@ class RecommendationService:
 
     def get_score_history(self, db: Session, student_id: UUID) -> List[Dict[str, Any]]:
         """
-        Lấy lịch sử điểm (tất cả attempts, per skill): [{date, skill, score}]
+        Lấy lịch sử điểm (tất cả attempts đã có điểm, per skill): [{date, skill, score}]
         """
-        responses = db.query(
-            QuestionBank.skill_area,
-            TestAttempt.submitted_at,
-            TestResponse.teacher_band_score,
-            TestResponse.ai_band_score,
-            TestResponse.band_score,
-            TestResponse.points_earned
-        ).select_from(TestResponse)\
-         .join(TestAttempt, TestAttempt.id == TestResponse.attempt_id)\
-         .join(QuestionBank, QuestionBank.id == TestResponse.question_id)\
-         .filter(
-            TestAttempt.student_id == student_id,
-            TestAttempt.status == AttemptStatus.GRADED,
-            TestAttempt.submitted_at != None
-         )\
-         .order_by(TestAttempt.submitted_at)\
-         .all()
-
-        history = []
-        for r in responses:
-            skill = r.skill_area.value if hasattr(r.skill_area, 'value') else str(r.skill_area)
-            score = r.teacher_band_score or r.ai_band_score or r.band_score or r.points_earned
-            if score is None:
-                continue
-            history.append({
-                "date": r.submitted_at.isoformat(),
-                "skill": skill,
-                "score": float(score)
-            })
-        return history
+        entries = self._compute_attempt_skill_scores(db, student_id)
+        entries_with_date = [e for e in entries if e["submitted_at"] is not None]
+        entries_with_date.sort(key=lambda e: e["submitted_at"])
+        return [
+            {
+                "date": e["submitted_at"].isoformat(),
+                "skill": e["skill"],
+                "score": float(e["score"]),
+            }
+            for e in entries_with_date
+        ]
 
     def get_recent_ai_feedback(self, db: Session, student_id: UUID, limit: int = 5) -> List[str]:
         """
-        Query recent AI feedback from graded test responses.
+        Query recent AI feedback from graded or submitted (AI-scored) test responses.
         Returns list of feedback strings for LLM context.
         """
         feedbacks = db.query(TestResponse.ai_feedback)\
             .join(TestAttempt, TestAttempt.id == TestResponse.attempt_id)\
             .filter(
                 TestAttempt.student_id == student_id,
-                TestAttempt.status == AttemptStatus.GRADED,
+                TestAttempt.status.in_([AttemptStatus.GRADED, AttemptStatus.SUBMITTED]),
+                TestAttempt.deleted_at.is_(None),
                 TestResponse.ai_feedback != None,
                 TestResponse.ai_feedback != ''
             )\
@@ -521,18 +579,77 @@ class RecommendationService:
             "error_details": error_details[:10]  # Cap at 10 for response size
         }
 
-    async def get_today(self, db: Session, student_id: UUID) -> dict:
-        """Get today's recommendation. Check cache → DB → generate new."""
+    async def invalidate_student_recommendation_cache(
+        self,
+        db: Session,
+        student_id: Optional[UUID],
+    ) -> None:
+        """Invalidate today's Redis recommendation cache and DB log for a student."""
+        if not student_id:
+            return
         now = datetime.now(timezone.utc)
         today = now.date().isoformat()
         cache_key = f"rec:{student_id}:{today}"
-        
-        # 1. Check Redis cache
+
+        if redis_manager.redis_client:
+            try:
+                await redis_manager.redis_client.delete(cache_key)
+            except Exception as e:
+                logger.warning(f"Redis delete error for {cache_key}: {e}")
+
+        try:
+            start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            db.query(RecommendationLog).filter(
+                RecommendationLog.student_id == student_id,
+                RecommendationLog.generated_at >= start_of_day,
+            ).delete()
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            logger.warning(f"Failed to delete today's recommendation log for {student_id}: {e}")
+
+    @staticmethod
+    def _serialize_log(log: RecommendationLog) -> Dict[str, Any]:
+        return {
+            "id": str(log.id),
+            "student_id": str(log.student_id),
+            "generated_at": log.generated_at.isoformat() if log.generated_at else None,
+            "is_read": log.is_read,
+            "skill_scores": log.skill_scores,
+            "attendance_rate": float(log.attendance_rate) if log.attendance_rate is not None else None,
+            "target_band": float(log.target_band) if log.target_band is not None else None,
+            "target_cefr": log.target_cefr,
+            "predicted_band": float(log.predicted_band) if log.predicted_band is not None else None,
+            "predicted_cefr": log.predicted_cefr,
+            "weakest_skill": log.weakest_skill,
+            "estimated_weeks": log.estimated_weeks,
+            "recommendation_type": log.recommendation_type,
+            "recommendation_data": log.recommendation_data,
+            "learning_path": log.learning_path,
+        }
+
+    async def get_today(self, db: Session, student_id: UUID) -> dict:
+        """Get today's recommendation. Check cache → DB → generate new (with self-healing)."""
+        now = datetime.now(timezone.utc)
+        today = now.date().isoformat()
+        cache_key = f"rec:{student_id}:{today}"
+
+        # 1. Check Redis cache (unwrap legacy raw dict or {"data": ...})
         if redis_manager.redis_client:
             try:
                 cached = await redis_manager.redis_client.get(cache_key)
                 if cached:
-                    return json.loads(cached)
+                    parsed = json.loads(cached)
+                    payload = (
+                        parsed["data"]
+                        if (isinstance(parsed, dict) and isinstance(parsed.get("data"), dict))
+                        else parsed
+                    )
+                    if isinstance(payload, dict) and payload:
+                        if self._is_empty_onboarding_payload(payload) and self.get_student_skill_scores(db, student_id):
+                            await self.invalidate_student_recommendation_cache(db, student_id)
+                        else:
+                            return {"data": payload}
             except Exception as e:
                 logger.warning(f"Redis get error: {e}")
 
@@ -542,6 +659,12 @@ class RecommendationService:
             RecommendationLog.student_id == student_id,
             RecommendationLog.generated_at >= start_of_day
         ).order_by(desc(RecommendationLog.generated_at)).first()
+
+        # Self-heal stale onboarding log if student now has scored test data
+        if log and self._is_empty_onboarding_payload(self._serialize_log(log)):
+            if self.get_student_skill_scores(db, student_id):
+                await self.invalidate_student_recommendation_cache(db, student_id)
+                log = None
 
         if not log:
             # 3. Generate new recommendation from AI service, fallback to latest or baseline
@@ -589,23 +712,7 @@ class RecommendationService:
             }
             return {"data": result}
 
-        result = {
-            "id": str(log.id),
-            "student_id": str(log.student_id),
-            "generated_at": log.generated_at.isoformat() if log.generated_at else None,
-            "is_read": log.is_read,
-            "skill_scores": log.skill_scores,
-            "attendance_rate": float(log.attendance_rate) if log.attendance_rate else None,
-            "target_band": float(log.target_band) if log.target_band else None,
-            "target_cefr": log.target_cefr,
-            "predicted_band": float(log.predicted_band) if log.predicted_band else None,
-            "predicted_cefr": log.predicted_cefr,
-            "weakest_skill": log.weakest_skill,
-            "estimated_weeks": log.estimated_weeks,
-            "recommendation_type": log.recommendation_type,
-            "recommendation_data": log.recommendation_data,
-            "learning_path": log.learning_path
-        }
+        result = self._serialize_log(log)
 
         # 4. Cache to Redis (TTL 24h)
         if redis_manager.redis_client:
@@ -613,7 +720,7 @@ class RecommendationService:
                 await redis_manager.redis_client.setex(cache_key, 86400, json.dumps(result))
             except Exception as e:
                 logger.warning(f"Redis set error: {e}")
-                
+
         return {"data": result}
 
 
