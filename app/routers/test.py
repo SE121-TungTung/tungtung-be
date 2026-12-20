@@ -219,6 +219,11 @@ def get_grading_queue(
     class_id: Optional[UUID] = Query(None),
     test_id: Optional[UUID] = Query(None),
     search: Optional[str] = Query(None),
+    sort_by: str = Query(
+        "submitted_at",
+        description="submitted_at | score | student_name | test_title | status",
+    ),
+    sort_order: str = Query("asc", description="asc | desc"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -233,15 +238,16 @@ def get_grading_queue(
     ):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
 
-    from sqlalchemy import case, or_
+    from sqlalchemy import case, func, or_
     from app.models.academic import Class
     from app.models.test import AttemptStatus, Test, TestAttempt
     from app.models.user import User
 
-    base_query = (
-        db.query(TestAttempt, Test, User)
+    scope_query = (
+        db.query(TestAttempt, Test, User, Class.name.label("class_name"))
         .join(Test, Test.id == TestAttempt.test_id)
         .join(User, User.id == TestAttempt.student_id)
+        .outerjoin(Class, Class.id == Test.class_id)
         .filter(
             TestAttempt.deleted_at.is_(None),
             Test.deleted_at.is_(None),
@@ -264,12 +270,39 @@ def get_grading_queue(
             .all()
         ]
         if managed_class_ids:
-            base_query = base_query.filter(
+            scope_query = scope_query.filter(
                 or_(Test.created_by == current_user.id, Test.class_id.in_(managed_class_ids))
             )
         else:
-            base_query = base_query.filter(Test.created_by == current_user.id)
+            scope_query = scope_query.filter(Test.created_by == current_user.id)
 
+    # Collect filter options from scope before applying class/test/search filters
+    class_rows = (
+        scope_query.with_entities(Class.id, Class.name)
+        .filter(Class.id.isnot(None))
+        .distinct()
+        .order_by(Class.name.asc())
+        .all()
+    )
+    test_rows = (
+        scope_query.with_entities(Test.id, Test.title, Test.class_id)
+        .distinct()
+        .order_by(Test.title.asc())
+        .all()
+    )
+    filter_options = {
+        "classes": [{"id": str(cid), "name": cname} for cid, cname in class_rows],
+        "tests": [
+            {
+                "id": str(tid),
+                "title": ttitle,
+                "class_id": str(tcid) if tcid else None,
+            }
+            for tid, ttitle, tcid in test_rows
+        ],
+    }
+
+    base_query = scope_query
     if class_id:
         base_query = base_query.filter(Test.class_id == class_id)
     if test_id:
@@ -295,19 +328,55 @@ def get_grading_queue(
     elif status == "graded":
         filtered_query = filtered_query.filter(TestAttempt.status == AttemptStatus.GRADED)
 
+    is_desc = sort_order.lower() == "desc"
+    status_rank = case((TestAttempt.status == AttemptStatus.SUBMITTED, 0), else_=1)
+    effective_score = func.coalesce(TestAttempt.band_score, TestAttempt.total_score)
+
+    if sort_by == "score":
+        order_clauses = [
+            effective_score.desc().nullslast()
+            if is_desc
+            else effective_score.asc().nullslast(),
+            TestAttempt.submitted_at.asc().nullslast(),
+        ]
+    elif sort_by == "student_name":
+        order_clauses = [
+            User.first_name.desc().nullslast()
+            if is_desc
+            else User.first_name.asc().nullslast(),
+            User.last_name.desc().nullslast()
+            if is_desc
+            else User.last_name.asc().nullslast(),
+        ]
+    elif sort_by == "test_title":
+        order_clauses = [
+            Test.title.desc().nullslast()
+            if is_desc
+            else Test.title.asc().nullslast(),
+            TestAttempt.submitted_at.asc().nullslast(),
+        ]
+    elif sort_by == "status":
+        order_clauses = [
+            status_rank.desc() if is_desc else status_rank.asc(),
+            TestAttempt.submitted_at.asc().nullslast(),
+        ]
+    else:  # submitted_at (default)
+        order_clauses = [
+            TestAttempt.submitted_at.desc().nullslast()
+            if is_desc
+            else TestAttempt.submitted_at.asc().nullslast(),
+        ]
+
     filtered_total = filtered_query.count()
     rows = (
-        filtered_query.order_by(
-            case((TestAttempt.status == AttemptStatus.SUBMITTED, 0), else_=1),
-            TestAttempt.submitted_at.asc().nullslast(),
-        )
+        filtered_query.order_by(*order_clauses)
         .offset((page - 1) * limit)
         .limit(limit)
         .all()
     )
 
     items = []
-    for att, test_obj, student in rows:
+    for att, test_obj, student, class_name in rows:
         score_val = (
             float(att.band_score)
             if att.band_score is not None
@@ -319,6 +388,7 @@ def get_grading_queue(
                 "test_id": str(test_obj.id),
                 "test_title": test_obj.title,
                 "class_id": str(test_obj.class_id) if test_obj.class_id else None,
+                "class_name": class_name,
                 "student_id": str(student.id),
                 "student_name": student.full_name,
                 "student_email": student.email,
@@ -341,6 +411,7 @@ def get_grading_queue(
             "total": filtered_total,
             "page": page,
             "limit": limit,
+            "filter_options": filter_options,
         }
     )
 
