@@ -857,7 +857,9 @@ class GAScheduleService:
             ),
         )
 
-    def delete_teacher_unavailability(self, db: Session, record_id: UUID) -> Dict[str, Any]:
+    def delete_teacher_unavailability(
+        self, db: Session, record_id: UUID, owner_id: Optional[UUID] = None
+    ) -> Dict[str, Any]:
         """Soft delete a teacher unavailability record."""
         record = db.query(TeacherUnavailability).filter(
             TeacherUnavailability.id == record_id,
@@ -865,6 +867,9 @@ class GAScheduleService:
         ).first()
         if not record:
             raise HTTPException(404, "Teacher unavailability record not found")
+
+        if owner_id is not None and record.teacher_id != owner_id:
+            raise HTTPException(403, "Not enough permissions")
 
         record.deleted_at = datetime.now(timezone.utc)
         db.commit()
