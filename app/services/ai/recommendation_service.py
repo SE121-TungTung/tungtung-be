@@ -210,35 +210,375 @@ class RecommendationService:
         return {
             "target_band": prefs.get("target_band"),
             "target_cefr": prefs.get("target_cefr"),
-            "expected_exam_date": prefs.get("expected_exam_date")
+            "expected_exam_date": prefs.get("expected_exam_date"),
+            "daily_study_minutes": prefs.get("daily_study_minutes", 45),
         }
 
     def get_days_since_last_activity(self, db: Session, student_id: UUID) -> int:
         """
-        Tính số ngày kể từ lần cuối student có hoạt động: test hoặc attendance
+        Tính số ngày kể từ lần cuối student có hoạt động học tập bất kỳ:
+        test, điểm danh, flashcard, phát âm, sổ tay lỗi sai hoặc streak.
         """
-        last_test = db.query(func.max(TestAttempt.submitted_at))\
-            .filter(TestAttempt.student_id == student_id)\
-            .scalar()
-
-        # get last session attendance
         from app.models.session_attendance import AttendanceRecord
-        last_attendance = db.query(func.max(AttendanceRecord.check_in_time))\
-            .filter(AttendanceRecord.student_id == student_id)\
-            .scalar()
-            
-        times = []
-        if last_test:
-            times.append(last_test)
-        if last_attendance:
-            times.append(last_attendance)
-            
+        from app.models.flashcard import FlashcardReview
+        from app.models.pronunciation import PronunciationPractice
+        from app.models.self_study import StudentMistake
+        from app.models.streak import UserStreak
+
+        times: List[datetime] = []
+
+        for val in (
+            db.query(func.max(TestAttempt.submitted_at)).filter(TestAttempt.student_id == student_id).scalar(),
+            db.query(func.max(AttendanceRecord.check_in_time)).filter(AttendanceRecord.student_id == student_id).scalar(),
+            db.query(func.max(FlashcardReview.updated_at)).filter(FlashcardReview.user_id == student_id, FlashcardReview.deleted_at.is_(None)).scalar(),
+            db.query(func.max(PronunciationPractice.created_at)).filter(PronunciationPractice.student_id == student_id, PronunciationPractice.deleted_at.is_(None)).scalar(),
+            db.query(func.max(StudentMistake.updated_at)).filter(StudentMistake.user_id == student_id, StudentMistake.deleted_at.is_(None)).scalar(),
+        ):
+            if val is not None:
+                if val.tzinfo is None:
+                    val = val.replace(tzinfo=timezone.utc)
+                times.append(val)
+
+        streak_row = db.query(UserStreak.last_active_date).filter(UserStreak.user_id == student_id, UserStreak.deleted_at.is_(None)).first()
+        if streak_row and streak_row[0]:
+            times.append(datetime.combine(streak_row[0], datetime.min.time(), tzinfo=timezone.utc))
+
         if not times:
-            return -1  # never active
-            
+            return -1
+
         last_activity = max(times)
-        now = datetime.now(last_activity.tzinfo) if last_activity.tzinfo else datetime.now(timezone.utc)
-        return (now - last_activity).days
+        now = datetime.now(timezone.utc)
+        return max(0, (now - last_activity).days)
+
+    @staticmethod
+    def _band_to_cefr(band: Optional[float]) -> str:
+        if band is None:
+            return "N/A"
+        if band >= 8.5:
+            return "C2"
+        if band >= 7.0:
+            return "C1"
+        if band >= 5.5:
+            return "B2"
+        if band >= 4.0:
+            return "B1"
+        if band >= 3.0:
+            return "A2"
+        return "A1"
+
+    def get_student_learning_signals(self, db: Session, student_id: UUID, weakest_skill: str = "unknown") -> Dict[str, Any]:
+        """Gom tín hiệu học tập thật từ 6 nguồn để cá nhân hóa gợi ý & lộ trình."""
+        from app.models.adaptive_quiz import AdaptiveQuizSession, AdaptiveSessionStatus
+        from app.models.flashcard import FlashcardDeck, FlashcardReview
+        from app.models.pronunciation import PronunciationPhonemeMastery, PronunciationPractice
+        from app.models.self_study import StudentMistake
+        from app.models.streak import UserStreak
+        from app.models.test import TestSection
+
+        # 1. Adaptive Quiz baseline
+        adaptive_row = (
+            db.query(AdaptiveQuizSession)
+            .filter(
+                AdaptiveQuizSession.user_id == student_id,
+                AdaptiveQuizSession.status == AdaptiveSessionStatus.COMPLETED.value,
+                AdaptiveQuizSession.deleted_at.is_(None),
+            )
+            .order_by(desc(AdaptiveQuizSession.completed_at))
+            .first()
+        )
+        adaptive_signal = (
+            {
+                "estimated_band": float(adaptive_row.estimated_band) if adaptive_row.estimated_band is not None else None,
+                "theta": float(adaptive_row.theta_final) if adaptive_row.theta_final is not None else float(adaptive_row.theta_current),
+                "skill_area": adaptive_row.skill_area.value if hasattr(adaptive_row.skill_area, "value") else (str(adaptive_row.skill_area) if adaptive_row.skill_area else None),
+            }
+            if adaptive_row
+            else None
+        )
+
+        # 2. Student Mistakes
+        unresolved_rows = (
+            db.query(StudentMistake.skill, func.count(StudentMistake.id))
+            .filter(
+                StudentMistake.user_id == student_id,
+                StudentMistake.is_resolved.is_(False),
+                StudentMistake.deleted_at.is_(None),
+            )
+            .group_by(StudentMistake.skill)
+            .all()
+        )
+        unresolved_total = sum(int(cnt) for _, cnt in unresolved_rows)
+        top_mistake_skill = max(unresolved_rows, key=lambda r: r[1])[0] if unresolved_rows else None
+
+        # 3. Flashcards FSRS
+        now_utc = datetime.now(timezone.utc)
+        due_cards = (
+            db.query(func.count(FlashcardReview.id))
+            .filter(
+                FlashcardReview.user_id == student_id,
+                FlashcardReview.due_date <= now_utc,
+                FlashcardReview.deleted_at.is_(None),
+            )
+            .scalar()
+            or 0
+        )
+        suggested_decks_rows = (
+            db.query(FlashcardDeck)
+            .filter(FlashcardDeck.deleted_at.is_(None), FlashcardDeck.is_public.is_(True))
+            .order_by(desc(FlashcardDeck.card_count))
+            .limit(2)
+            .all()
+        )
+        suggested_decks = [
+            {
+                "id": str(d.id),
+                "title": d.title,
+                "card_count": int(d.card_count or 0),
+                "level": d.level.value if hasattr(d.level, "value") else (str(d.level) if d.level else None),
+                "topic_tag": d.topic_tag.value if hasattr(d.topic_tag, "value") else (str(d.topic_tag) if d.topic_tag else None),
+            }
+            for d in suggested_decks_rows
+        ]
+
+        # 4. Pronunciation
+        pron_avg_val = (
+            db.query(func.avg(PronunciationPractice.overall_score))
+            .filter(PronunciationPractice.student_id == student_id, PronunciationPractice.deleted_at.is_(None))
+            .scalar()
+        )
+        weak_ph_rows = (
+            db.query(PronunciationPhonemeMastery.phoneme, PronunciationPhonemeMastery.avg_score_7d)
+            .filter(
+                PronunciationPhonemeMastery.student_id == student_id,
+                PronunciationPhonemeMastery.deleted_at.is_(None),
+            )
+            .order_by(PronunciationPhonemeMastery.avg_score_7d.asc().nullslast())
+            .limit(3)
+            .all()
+        )
+        weak_phonemes = [
+            {"phoneme": p, "avg_score": round(float(sc), 1) if sc is not None else None}
+            for p, sc in weak_ph_rows
+        ]
+
+        # 5. Streak
+        streak_obj = (
+            db.query(UserStreak)
+            .filter(UserStreak.user_id == student_id, UserStreak.deleted_at.is_(None))
+            .first()
+        )
+
+        # 6. Concrete Suggested Tests (with title & duration)
+        skill_map = {
+            "reading": SkillArea.READING,
+            "listening": SkillArea.LISTENING,
+            "writing": SkillArea.WRITING,
+            "speaking": SkillArea.SPEAKING,
+        }
+        attempted_subq = db.query(TestAttempt.test_id).filter(TestAttempt.student_id == student_id).subquery()
+        test_query = (
+            db.query(Test)
+            .filter(
+                Test.deleted_at.is_(None),
+                Test.status.in_(["published", "active"]),
+                ~Test.id.in_(attempted_subq),
+            )
+        )
+        if weakest_skill in skill_map:
+            skill_tests = (
+                test_query.join(TestSection, TestSection.test_id == Test.id)
+                .filter(TestSection.skill_area == skill_map[weakest_skill])
+                .distinct()
+                .limit(3)
+                .all()
+            )
+        else:
+            skill_tests = []
+        if not skill_tests:
+            skill_tests = test_query.limit(3).all()
+
+        suggested_tests = [
+            {
+                "id": str(t.id),
+                "title": t.title,
+                "time_limit_minutes": t.time_limit_minutes,
+                "skill_area": weakest_skill if weakest_skill in skill_map else None,
+            }
+            for t in skill_tests
+        ]
+
+        return {
+            "adaptive_quiz": adaptive_signal,
+            "mistakes": {
+                "unresolved_count": int(unresolved_total),
+                "top_skill": top_mistake_skill,
+            },
+            "flashcards": {
+                "due_today": int(due_cards),
+                "suggested_decks": suggested_decks,
+            },
+            "pronunciation": {
+                "average_score": round(float(pron_avg_val), 1) if pron_avg_val is not None else None,
+                "weak_phonemes": weak_phonemes,
+            },
+            "streak": {
+                "current_streak": int(streak_obj.current_streak) if streak_obj else 0,
+                "longest_streak": int(streak_obj.longest_streak) if streak_obj else 0,
+            },
+            "suggested_tests": suggested_tests,
+        }
+
+    def _build_action_plan(
+        self,
+        weakest_skill: str,
+        skill_scores: Dict[str, float],
+        signals: Dict[str, Any],
+        daily_minutes: int,
+    ) -> List[Dict[str, Any]]:
+        actions: List[Dict[str, Any]] = []
+        skill_label = {
+            "reading": "Reading",
+            "listening": "Listening",
+            "writing": "Writing",
+            "speaking": "Speaking",
+        }.get(weakest_skill, "tổng hợp")
+
+        # 1. Suggested test for weakest skill or onboarding diagnostic
+        suggested_tests = signals.get("suggested_tests", [])
+        if not skill_scores:
+            actions.append({
+                "id": "diagnostic-cat",
+                "category": "assessment",
+                "title": "Làm bài Đánh giá năng lực thích ứng (CAT)",
+                "reason": "Chưa có đủ dữ liệu điểm thi IELTS để xác định kỹ năng yếu nhất.",
+                "duration_minutes": 10,
+                "action_url": "/student/adaptive-quiz",
+                "badge": "Bước 1",
+            })
+        elif suggested_tests:
+            top_test = suggested_tests[0]
+            actions.append({
+                "id": f"test-{top_test['id']}",
+                "category": "exam",
+                "title": f"Luyện đề: {top_test['title']}",
+                "reason": f"Kỹ năng {skill_label} hiện đang là điểm ưu tiên cần cải thiện nhất.",
+                "duration_minutes": min(int(top_test.get("time_limit_minutes") or 30), max(20, daily_minutes)),
+                "action_url": "/student/tests",
+                "badge": skill_label,
+            })
+
+        # 2. Unresolved mistakes
+        mistakes_info = signals.get("mistakes", {})
+        if mistakes_info.get("unresolved_count", 0) > 0:
+            cnt = mistakes_info["unresolved_count"]
+            top_sk = mistakes_info.get("top_skill") or "nhiều kỹ năng"
+            actions.append({
+                "id": "review-mistakes",
+                "category": "mistakes",
+                "title": f"Ôn lại {min(cnt, 10)} lỗi sai chưa khắc phục",
+                "reason": f"Bạn đang có {cnt} câu sai trong sổ tay (tập trung ở {top_sk}).",
+                "duration_minutes": 10,
+                "action_url": "/student/mistakes",
+                "badge": "Sổ tay lỗi sai",
+            })
+
+        # 3. Flashcards due today
+        fc_info = signals.get("flashcards", {})
+        due = fc_info.get("due_today", 0)
+        if due > 0:
+            actions.append({
+                "id": "flashcards-due",
+                "category": "vocabulary",
+                "title": f"Ôn {min(due, 20)} thẻ Flashcard đến hạn",
+                "reason": f"Thuật toán FSRS phát hiện {due} thẻ cần ôn ngay để tránh quên.",
+                "duration_minutes": 10,
+                "action_url": "/student/flashcards",
+                "badge": "Từ vựng FSRS",
+            })
+        elif fc_info.get("suggested_decks"):
+            deck = fc_info["suggested_decks"][0]
+            actions.append({
+                "id": f"deck-{deck['id']}",
+                "category": "vocabulary",
+                "title": f"Học từ vựng: {deck['title']}",
+                "reason": "Duy trì thói quen mở rộng vốn từ mỗi ngày.",
+                "duration_minutes": 10,
+                "action_url": f"/student/flashcards/{deck['id']}",
+                "badge": "Từ vựng",
+            })
+
+        # 4. Pronunciation weak phonemes
+        pron_info = signals.get("pronunciation", {})
+        weak_ph = pron_info.get("weak_phonemes", [])
+        if weak_ph:
+            ph_list = ", ".join(f"/{p['phoneme']}/" for p in weak_ph[:2])
+            actions.append({
+                "id": "pronunciation-weak",
+                "category": "pronunciation",
+                "title": f"Luyện phát âm âm vị yếu ({ph_list})",
+                "reason": "Điểm trung bình 7 ngày gần nhất của các âm vị này còn thấp.",
+                "duration_minutes": 8,
+                "action_url": "/student/pronunciation",
+                "badge": "Phát âm IPA",
+            })
+        elif weakest_skill == "speaking":
+            actions.append({
+                "id": "pronunciation-daily",
+                "category": "pronunciation",
+                "title": "Thực hành phát âm 5 câu chuẩn IELTS",
+                "reason": "Cải thiện độ rõ ràng và ngữ điệu cho kỹ năng Speaking.",
+                "duration_minutes": 8,
+                "action_url": "/student/pronunciation",
+                "badge": "Speaking",
+            })
+
+        return actions[:4]
+
+    def _build_roadmap_phases(
+        self,
+        current_band: Optional[float],
+        target_band: float,
+        estimated_weeks: int,
+        weakest_skill: str,
+        daily_minutes: int,
+    ) -> List[Dict[str, Any]]:
+        start = current_band if current_band and current_band > 0 else max(4.0, target_band - 1.5)
+        gap = max(0.5, target_band - start)
+        total_weeks = max(4, estimated_weeks or int(round(gap * 6)))
+        num_phases = 3 if total_weeks >= 8 else 2
+        weeks_per_phase = max(2, round(total_weeks / num_phases))
+
+        focus_map = {
+            "reading": ["Skimming & Scanning", "Matching Headings & T/F/NG", "Luyện tốc độ 60 phút"],
+            "listening": ["Nghe bắt từ khóa & Section 1-2", "Multiple Choice & Map Labeling", "Full Test áp lực thời gian"],
+            "writing": ["Cấu trúc Task 1 & Task 2", "Phát triển lập luận & từ vựng C1", "Chấm sửa chi tiết theo rubric"],
+            "speaking": ["Phát âm IPA & trôi chảy Part 1", "Mở rộng ý tưởng Part 2", "Lập luận nâng cao Part 3"],
+        }
+        focus_steps = focus_map.get(weakest_skill, ["Củng cố nền tảng 4 kỹ năng", "Luyện dạng bài trọng tâm", "Tổng duyệt Mock Exam"])
+
+        phases: List[Dict[str, Any]] = []
+        week_cursor = 1
+        for i in range(num_phases):
+            phase_target = round(min(9.0, start + gap * ((i + 1) / num_phases)) * 2) / 2
+            end_week = min(total_weeks, week_cursor + weeks_per_phase - 1) if i < num_phases - 1 else total_weeks
+            phase_focus = focus_steps[min(i, len(focus_steps) - 1)]
+            status = "in_progress" if i == 0 else "upcoming"
+            phases.append({
+                "phase_number": i + 1,
+                "title": f"Giai đoạn {i + 1}: {phase_focus}",
+                "weeks_range": f"Tuần {week_cursor}–{end_week}",
+                "target_band": phase_target,
+                "target_cefr": self._band_to_cefr(phase_target),
+                "status": status,
+                "focus_skill": weakest_skill if weakest_skill != "unknown" else "general",
+                "weekly_tasks": [
+                    f"Duy trì {daily_minutes} phút tự học mỗi ngày để giữ chuỗi streak.",
+                    f"Hoàn thành 2 bài luyện tập trọng tâm: {phase_focus}.",
+                    "Ôn lại toàn bộ lỗi sai phát sinh trong sổ tay và thẻ Flashcard đến hạn.",
+                ],
+            })
+            week_cursor = end_week + 1
+        return phases
 
     def get_score_history(self, db: Session, student_id: UUID) -> List[Dict[str, Any]]:
         """
@@ -465,8 +805,18 @@ class RecommendationService:
             elif weakest_score >= 4.0:
                 difficulty = "medium"
         
+        target_band_val = float(target.get("target_band") or 6.5)
+        daily_minutes = int(target.get("daily_study_minutes") or 45)
+        signals = self.get_student_learning_signals(db, student_id, weakest_skill=weakest_skill)
+
+        # Fallback baseline từ Adaptive Quiz nếu chưa có bài thi IELTS full
+        if not skill_scores and signals.get("adaptive_quiz") and signals["adaptive_quiz"].get("estimated_band"):
+            aq_skill = signals["adaptive_quiz"].get("skill_area") or "reading"
+            skill_scores = {aq_skill: float(signals["adaptive_quiz"]["estimated_band"])}
+            weakest_skill = aq_skill
+
         suggested_test_ids = self.get_suggested_test_ids(db, student_id, weakest_skill, difficulty)
-        
+
         student_data = {
             "student_id": str(student_id),
             "skill_scores": skill_scores,
@@ -479,11 +829,40 @@ class RecommendationService:
             "exam_type": "ielts",
             "days_since_last_activity": self.get_days_since_last_activity(db, student_id),
             "recent_ai_feedback": recent_ai_feedback,
-            "suggested_test_ids": suggested_test_ids
+            "suggested_test_ids": suggested_test_ids,
         }
-        
-        # 2. Call real AI service (no mock)
-        ai_resp = await self.call_ai_service(student_data)
+
+        # 2. Call AI service (with graceful real-data fallback if unreachable/unconfigured)
+        try:
+            ai_resp = await self.call_ai_service(student_data)
+        except APIException as exc:
+            logger.warning("Falling back to local DB recommendation builder: %s", exc.message)
+            current_avg = round(sum(skill_scores.values()) / len(skill_scores), 1) if skill_scores else None
+            gap_weeks = max(4, int(round(max(0.5, target_band_val - (current_avg or 5.0)) * 6))) if current_avg else 0
+            ai_resp = {
+                "predicted_band": current_avg,
+                "predicted_cefr": self._band_to_cefr(current_avg),
+                "weakest_skill": weakest_skill,
+                "estimated_weeks": gap_weeks,
+                "recommendation_type": "daily_practice" if current_avg else "onboarding",
+                "recommendation_data": {
+                    "title": f"Lộ trình cá nhân hóa hướng tới Band {target_band_val}",
+                    "skill": weakest_skill,
+                    "difficulty": difficulty,
+                    "suggested_test_ids": suggested_test_ids,
+                    "tips": {
+                        "reading": ["Đọc lướt câu hỏi trước khi quét ý chính trong đoạn văn."],
+                        "listening": ["Gạch chân từ khóa và dự đoán loại từ trước khi nghe."],
+                        "writing": ["Lập dàn ý rõ ràng 4 đoạn và kiểm soát thời gian Task 1/Task 2."],
+                        "speaking": ["Trả lời trực diện, mở rộng lý do và ví dụ ngắn gọn."],
+                    },
+                },
+                "learning_path": {
+                    "estimated_weeks": gap_weeks,
+                    "milestones": [],
+                    "narrative": "Lộ trình được tổng hợp trực tiếp từ dữ liệu học tập hiện tại của bạn.",
+                },
+            }
         
         # 3. Enhance recommendation with RAG Materials and Course Suggestion
         weak_skill = ai_resp.get("weakest_skill", weakest_skill)
@@ -526,8 +905,37 @@ class RecommendationService:
             ai_resp["recommendation_data"] = {}
             
         ai_resp["recommendation_data"]["materials"] = materials
+        ai_resp["recommendation_data"]["suggested_tests"] = signals.get("suggested_tests", [])
+        ai_resp["recommendation_data"]["signals"] = signals
+        ai_resp["recommendation_data"]["action_plan"] = self._build_action_plan(
+            weakest_skill=weak_skill,
+            skill_scores=skill_scores,
+            signals=signals,
+            daily_minutes=daily_minutes,
+        )
         if suggested_course:
             ai_resp["recommendation_data"]["suggested_course"] = suggested_course
+
+        est_weeks_val = int(ai_resp.get("estimated_weeks") or 0)
+        if not isinstance(ai_resp.get("learning_path"), dict):
+            ai_resp["learning_path"] = {"estimated_weeks": est_weeks_val, "milestones": [], "narrative": ""}
+        ai_resp["learning_path"]["phases"] = self._build_roadmap_phases(
+            current_band=float(pred_band) if pred_band is not None else None,
+            target_band=target_band_val,
+            estimated_weeks=est_weeks_val,
+            weakest_skill=weak_skill,
+            daily_minutes=daily_minutes,
+        )
+        if not ai_resp["learning_path"].get("milestones"):
+            ai_resp["learning_path"]["milestones"] = [
+                {
+                    "month": idx + 1,
+                    "target_band": ph["target_band"],
+                    "target_cefr": ph["target_cefr"],
+                    "focus": ph["title"],
+                }
+                for idx, ph in enumerate(ai_resp["learning_path"]["phases"])
+            ]
         
         # 4. Save log to DB
         log = RecommendationLog(
@@ -548,6 +956,35 @@ class RecommendationService:
         db.commit()
         db.refresh(log)
         return log
+
+    async def update_student_goal_and_refresh(
+        self,
+        db: Session,
+        student_id: UUID,
+        target_band: Optional[float] = None,
+        expected_exam_date: Optional[str] = None,
+        daily_study_minutes: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Cập nhật mục tiêu học tập của học viên, xóa cache và sinh lại lộ trình ngay."""
+        user = db.query(User).filter(User.id == student_id).first()
+        if not user:
+            raise APIException(status_code=404, code="USER_NOT_FOUND", message="Không tìm thấy người dùng.")
+
+        prefs = dict(user.preferences or {})
+        if target_band is not None:
+            prefs["target_band"] = max(4.0, min(9.0, float(target_band)))
+            prefs["target_cefr"] = self._band_to_cefr(prefs["target_band"])
+        if expected_exam_date is not None:
+            prefs["expected_exam_date"] = expected_exam_date.strip() or None
+        if daily_study_minutes is not None:
+            prefs["daily_study_minutes"] = max(15, min(240, int(daily_study_minutes)))
+
+        user.preferences = prefs
+        db.commit()
+
+        await self.invalidate_student_recommendation_cache(db, student_id)
+        log = await self.generate_recommendation(db, student_id)
+        return self._serialize_log(log)
 
     async def generate_batch(self, db: Session, student_ids: List[UUID]) -> Dict[str, int]:
         """
