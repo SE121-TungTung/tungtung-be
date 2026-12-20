@@ -12,8 +12,10 @@ Endpoints:
 
 from fastapi import APIRouter, Depends, UploadFile, File, Form, BackgroundTasks, Query
 from sqlalchemy.orm import Session
+from datetime import datetime
 from uuid import UUID
 from typing import List, Optional, Any
+import json
 
 from app.core.database import get_db
 from app.dependencies import get_current_active_user
@@ -22,7 +24,12 @@ from app.models.academic import Class, EnrollmentStatus
 from app.models.class_post import ClassPostType, MaterialCategory
 from app.repositories.class_post import class_post_repo
 from app.repositories.class_post_reaction import class_post_reaction_repo
-from app.schemas.class_post.class_post import ClassPostResponse, ClassPostUpdate, ClassPostPinRequest
+from app.schemas.class_post.class_post import (
+    ClassPostResponse,
+    ClassPostUpdate,
+    ClassPostPinRequest,
+    PostCompletionResponse,
+)
 from app.schemas.class_post.class_post_reaction import ReactionToggleRequest, ReactionToggleResponse, ReactionsSummary
 from app.schemas.class_post.class_post_view import RecordViewResponse, ViewersSummaryResponse, RecordDownloadRequest, RecordDownloadResponse, PostEngagementSummaryResponse
 from app.repositories.class_post_view import class_post_view_repo
@@ -86,19 +93,29 @@ async def create_class_post(
     content: Optional[str] = Form(None),
     post_type: str = Form("announcement"),
     material_category: Optional[str] = Form(None),
+    shared_resource_type: Optional[str] = Form(None),
+    shared_resource_id: Optional[UUID] = Form(None),
+    shared_resource_meta: Optional[str] = Form(None),
+    due_date: Optional[datetime] = Form(None),
     files: Optional[List[UploadFile]] = File(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    """Tạo bài viết / tài liệu cho lớp học.
+    """Tạo bài viết / tài liệu / chia sẻ bài luyện tập cho lớp học.
 
-    - Cho phép đính kèm tệp cho cả ANNOUNCEMENT và MATERIAL.
+    - Cho phép đính kèm tệp cho ANNOUNCEMENT, MATERIAL và PRACTICE_SHARE.
     - Áp dụng upload security policy (MIME, extension, size).
     """
     class_obj = _get_class_or_404(db, class_id)
 
     # Parse enums
-    post_type_enum = ClassPostType.MATERIAL if post_type == "material" else ClassPostType.ANNOUNCEMENT
+    if post_type == "material":
+        post_type_enum = ClassPostType.MATERIAL
+    elif post_type == "practice_share":
+        post_type_enum = ClassPostType.PRACTICE_SHARE
+    else:
+        post_type_enum = ClassPostType.ANNOUNCEMENT
+
     mat_cat_enum: Optional[MaterialCategory] = None
     if material_category and post_type_enum == ClassPostType.MATERIAL:
         try:
@@ -110,6 +127,19 @@ async def create_class_post(
                 message=f"material_category không hợp lệ: '{material_category}'.",
             )
 
+    parsed_meta: Optional[dict[str, Any]] = None
+    if shared_resource_meta:
+        try:
+            raw_obj = json.loads(shared_resource_meta)
+            if isinstance(raw_obj, dict):
+                parsed_meta = raw_obj
+        except (json.JSONDecodeError, TypeError):
+            raise APIException(
+                status_code=400,
+                code="VALIDATION_ERROR",
+                message="shared_resource_meta phải là chuỗi JSON hợp lệ.",
+            )
+
     post = await class_post_service.create_post(
         db=db,
         class_obj=class_obj,
@@ -119,6 +149,10 @@ async def create_class_post(
         post_type=post_type_enum,
         material_category=mat_cat_enum,
         files=files,
+        shared_resource_type=shared_resource_type,
+        shared_resource_id=shared_resource_id,
+        shared_resource_meta=parsed_meta,
+        due_date=due_date,
     )
 
     # Gửi notification cho học viên active (background)
@@ -129,7 +163,12 @@ async def create_class_post(
             if enroll.status == EnrollmentStatus.ACTIVE and enroll.deleted_at is None
         ]
         if active_student_ids:
-            post_type_text = "tài liệu học tập mới" if post_type == "material" else "thông báo mới"
+            if post_type_enum == ClassPostType.MATERIAL:
+                post_type_text = "tài liệu học tập mới"
+            elif post_type_enum == ClassPostType.PRACTICE_SHARE:
+                post_type_text = "bài luyện tập mới"
+            else:
+                post_type_text = "thông báo mới"
             background_tasks.add_task(
                 run_broadcast_task,
                 user_ids=active_student_ids,
@@ -177,7 +216,7 @@ def get_class_posts(
     class_id: UUID,
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
-    post_type: Optional[str] = Query(None, description="Filter: 'announcement' | 'material'"),
+    post_type: Optional[str] = Query(None, description="Filter: 'announcement' | 'material' | 'practice_share'"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -192,7 +231,7 @@ def get_class_posts(
     _check_class_access(current_user, class_obj)
 
     post_type_enum: Optional[ClassPostType] = None
-    if post_type in ("announcement", "material"):
+    if post_type in ("announcement", "material", "practice_share"):
         post_type_enum = ClassPostType(post_type)
 
     skip = (page - 1) * limit
@@ -599,5 +638,36 @@ def get_post_viewers(
 
     summary = class_post_view_repo.get_viewers_summary(db, post_id=post_id, class_id=class_id)
     return ApiResponse(data=summary, message="Lấy danh sách thống kê tương tác thành công.")
+
+
+# ─── GET /completion — Theo dõi tiến độ hoàn thành bài luyện tập chia sẻ ────
+
+@router.get(
+    "/{class_id}/posts/{post_id}/completion",
+    response_model=ApiResponse[PostCompletionResponse],
+)
+def get_post_completion(
+    class_id: UUID,
+    post_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Trả về danh sách học viên đã/chưa hoàn thành bài luyện tập chia sẻ trên bảng tin."""
+    class_obj = _get_class_or_404(db, class_id)
+    post = class_post_repo.get_active_post_by_id(db, post_id=post_id, class_id=class_id)
+    if not post:
+        raise APIException(
+            status_code=404,
+            code="POST_NOT_FOUND",
+            message="Bài viết không tồn tại hoặc đã bị xóa.",
+        )
+
+    result = class_post_service.get_post_completion(
+        db=db,
+        class_obj=class_obj,
+        post=post,
+        current_user=current_user,
+    )
+    return ApiResponse(data=result, message="Lấy tiến độ hoàn thành thành công.")
 
 

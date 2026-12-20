@@ -13,6 +13,13 @@ from app.models.base import BaseModel
 class ClassPostType(enum.Enum):
     ANNOUNCEMENT = "announcement"
     MATERIAL = "material"
+    PRACTICE_SHARE = "practice_share"
+
+
+class SharedResourceType(enum.Enum):
+    FLASHCARD_DECK = "flashcard_deck"
+    TEST = "test"
+    PRONUNCIATION = "pronunciation"
 
 
 class MaterialCategory(enum.Enum):
@@ -70,6 +77,12 @@ class ClassPost(BaseModel):
     # JSONB array of attachments:
     # [{"file_name": "xyz.pdf", "file_url": "https://...", "file_size": 1024, "mime_type": "application/pdf"}]
     attachments = Column(JSONB, default=list, nullable=False)
+
+    # ─── Shared Practice Resource (post_type = practice_share) ──────────────
+    shared_resource_type = Column(String(40), nullable=True, index=True)
+    shared_resource_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    shared_resource_meta = Column(JSONB, nullable=True)
+    due_date = Column(DateTime(timezone=True), nullable=True)
 
     # ─── Lifecycle / vòng đời bài viết ─────────────────────────────────────
     # Ghim bài (tối đa 3 bài/lớp)

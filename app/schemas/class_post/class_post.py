@@ -63,6 +63,12 @@ class ClassPostResponse(BaseModel):
     material_category: Optional[MaterialCategory] = None
     attachments:       List[AttachmentSchema]     = []
 
+    # Shared practice resource (post_type = practice_share)
+    shared_resource_type: Optional[str]           = None
+    shared_resource_id:   Optional[UUID]          = None
+    shared_resource_meta: Optional[dict[str, Any]] = None
+    due_date:             Optional[datetime]      = None
+
     # Lifecycle fields
     is_pinned:         bool
     pinned_at:         Optional[datetime]         = None
@@ -81,3 +87,20 @@ class ClassPostResponse(BaseModel):
     updated_at:        datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class StudentCompletionItem(BaseModel):
+    student_id:   UUID
+    student_name: str
+    completed:    bool
+    score:        Optional[float]    = None
+    completed_at: Optional[datetime] = None
+
+
+class PostCompletionResponse(BaseModel):
+    post_id:              UUID
+    shared_resource_type: str
+    total_students:       int
+    completed_count:      int
+    completion_rate:      float
+    students:             List[StudentCompletionItem] = []
