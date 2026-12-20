@@ -14,6 +14,7 @@ import uuid
 from typing import Optional, Dict, Any
 
 class AuditAction(enum.Enum):
+    INSERT = "INSERT"
     CREATE = "CREATE"
     UPDATE = "UPDATE"
     DELETE = "DELETE"
@@ -23,6 +24,9 @@ class AuditAction(enum.Enum):
     GRADE = "GRADE"
     LOGIN = "LOGIN"
     LOGOUT = "LOGOUT"
+    LOGIN_FAILED = "LOGIN_FAILED"
+    PASSWORD_CHANGE = "PASSWORD_CHANGE"
+    PERMISSION_CHANGE = "PERMISSION_CHANGE"
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"
@@ -30,8 +34,15 @@ class AuditLog(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=func.gen_random_uuid())
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
 
-    action = Column(Enum(AuditAction, values_callable=lambda obj: [e.value for e in obj], 
-        native_enum=False, name='user_status'), nullable=False)
+    action = Column(
+        Enum(
+            AuditAction,
+            values_callable=lambda obj: [e.value for e in obj],
+            native_enum=False,
+            name="audit_action",
+        ),
+        nullable=False,
+    )
 
     table_name = Column(String(100), nullable=False)
     record_id = Column(UUID(as_uuid=True), nullable=True)
