@@ -10,6 +10,7 @@ from app.routers import (
     chatbot, audit_log, recommendation, substitution, certificate, vocabulary, public,
     lead, class_posts, class_post_comments, wallet, pronunciation, dictionary, schedule_runs, self_study,
     system_config,
+    system_health,
 )
 from app.routers import flashcard, adaptive_quiz, streak
 from fastapi.middleware.cors import CORSMiddleware
@@ -127,5 +128,6 @@ api_router.include_router(self_study.router)
 api_router.include_router(adaptive_quiz.router)
 api_router.include_router(streak.router)
 api_router.include_router(system_config.router)
+api_router.include_router(system_health.router)
 
 app.include_router(api_router, prefix="/api/v1")
