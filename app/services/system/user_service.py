@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import HTTPException, status, BackgroundTasks, UploadFile
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, select
 
 from app.services.base import BaseService
 from app.core.config import settings
@@ -810,7 +810,7 @@ class UserService(BaseService):
 
         if role == UserRole.STUDENT:
             return self._get_student_stats(db, current_user.id, today)
-        elif role == UserRole.TEACHER:
+        elif role in [UserRole.TEACHER, UserRole.TA]:
             return self._get_teacher_stats(db, current_user.id, today)
         elif role in [UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN]:
             return self._get_center_admin_stats(db, today)
@@ -818,6 +818,12 @@ class UserService(BaseService):
             return self._get_system_admin_stats(db)
         
         return {}
+
+    _OPERATIONAL_CLASS_STATUSES = (
+        ClassStatus.ACTIVE,
+        ClassStatus.ONGOING,
+        ClassStatus.OPEN,
+    )
 
     def _get_student_stats(self, db: Session, student_id: UUID, today: date) -> dict:
         active_courses_count = (
@@ -857,25 +863,50 @@ class UserService(BaseService):
         }
 
     def _get_teacher_stats(self, db: Session, teacher_id: UUID, today: date) -> dict:
-        active_classes_count = db.query(Class).filter(
-            Class.teacher_id == teacher_id, 
-            Class.status == ClassStatus.ACTIVE
-        ).count()
+        assigned_class_filter = or_(
+            Class.teacher_id == teacher_id,
+            Class.ta_id == teacher_id,
+        )
+
+        teacher_class_ids_stmt = select(Class.id).where(
+            assigned_class_filter,
+            Class.deleted_at.is_(None),
+        )
+
+        active_classes_count = (
+            db.query(Class)
+            .filter(
+                assigned_class_filter,
+                Class.deleted_at.is_(None),
+                Class.status.in_(self._OPERATIONAL_CLASS_STATUSES),
+            )
+            .count()
+        )
 
         total_students = (
             db.query(ClassEnrollment.student_id)
             .join(Class, ClassEnrollment.class_id == Class.id)
-            .filter(Class.teacher_id == teacher_id, ClassEnrollment.status == EnrollmentStatus.ACTIVE)
+            .filter(
+                assigned_class_filter,
+                Class.deleted_at.is_(None),
+                Class.status.in_(self._OPERATIONAL_CLASS_STATUSES),
+                ClassEnrollment.status == EnrollmentStatus.ACTIVE,
+            )
             .distinct()
             .count()
         )
 
         sessions_today = (
             db.query(ClassSession)
+            .join(Class, ClassSession.class_id == Class.id)
             .filter(
-                ClassSession.teacher_id == teacher_id,
+                or_(
+                    ClassSession.teacher_id == teacher_id,
+                    Class.ta_id == teacher_id,
+                ),
+                Class.deleted_at.is_(None),
                 ClassSession.session_date == today,
-                ClassSession.status == SessionStatus.SCHEDULED
+                ClassSession.status != SessionStatus.CANCELLED,
             )
             .count()
         )
@@ -883,7 +914,14 @@ class UserService(BaseService):
         pending_grading = (
             db.query(TestAttempt)
             .join(Test, TestAttempt.test_id == Test.id)
-            .filter(Test.created_by == teacher_id, TestAttempt.status == AttemptStatus.SUBMITTED)
+            .filter(
+                or_(
+                    Test.created_by == teacher_id,
+                    Test.class_id.in_(teacher_class_ids_stmt),
+                ),
+                Test.deleted_at.is_(None),
+                TestAttempt.status == AttemptStatus.SUBMITTED,
+            )
             .count()
         )
 
@@ -899,20 +937,25 @@ class UserService(BaseService):
 
         total_students = db.query(User).filter(
             User.role == UserRole.STUDENT,
-            User.status == UserStatus.ACTIVE
+            User.status == UserStatus.ACTIVE,
+            User.deleted_at.is_(None),
         ).count()
 
         total_teachers = db.query(User).filter(
             User.role == UserRole.TEACHER,
-            User.status == UserStatus.ACTIVE
+            User.status == UserStatus.ACTIVE,
+            User.deleted_at.is_(None),
         ).count()
 
         active_classes = db.query(Class).filter(
-            Class.status == ClassStatus.ACTIVE
+            Class.status.in_(self._OPERATIONAL_CLASS_STATUSES),
+            Class.deleted_at.is_(None),
         ).count()
 
         sessions_today = db.query(ClassSession).join(Class).filter(
-            ClassSession.session_date == today
+            Class.deleted_at.is_(None),
+            ClassSession.session_date == today,
+            ClassSession.status != SessionStatus.CANCELLED,
         ).count()
 
         return {
@@ -930,10 +973,14 @@ class UserService(BaseService):
         total_courses = db.query(Course).filter(
             Course.deleted_at.is_(None)
         ).count()
-        active_classes = db.query(Class).filter(Class.status == ClassStatus.ACTIVE).count()
+        active_classes = db.query(Class).filter(
+            Class.status.in_(self._OPERATIONAL_CLASS_STATUSES),
+            Class.deleted_at.is_(None),
+        ).count()
         
         users_by_role = (
             db.query(User.role, func.count(User.id))
+            .filter(User.deleted_at.is_(None))
             .group_by(User.role)
             .all()
         )

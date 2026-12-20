@@ -11,15 +11,19 @@ Các trách nhiệm:
 import os
 import logging
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, List, Optional
 from uuid import UUID
 
 from fastapi import UploadFile
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import APIException
-from app.models.academic import Class
-from app.models.class_post import ClassPost, ClassPostType, MaterialCategory
+from app.models.academic import Class, EnrollmentStatus
+from app.models.class_post import ClassPost, ClassPostType, MaterialCategory, SharedResourceType
+from app.models.flashcard import Flashcard, FlashcardDeck, FlashcardReview
+from app.models.pronunciation import PronunciationPractice
+from app.models.test import AttemptStatus, Test, TestAttempt
 from app.models.user import User, UserRole
 from app.repositories.class_post import class_post_repo
 from app.services.infra.cloudinary import handle_cloudinary_upload
@@ -191,6 +195,103 @@ async def _validate_and_upload_files(files: List[UploadFile]) -> List[dict]:
 
 # ─── Service Functions ───────────────────────────────────────────────────────
 
+def _resolve_shared_resource_meta(
+    db: Session,
+    shared_resource_type: Optional[str],
+    shared_resource_id: Optional[UUID],
+    raw_meta: Optional[dict[str, Any]],
+) -> tuple[str, Optional[UUID], dict[str, Any]]:
+    """Validate và làm giàu metadata tài nguyên được chia sẻ lên bảng tin lớp."""
+    valid_types = {t.value for t in SharedResourceType}
+    if not shared_resource_type or shared_resource_type not in valid_types:
+        raise APIException(
+            status_code=400,
+            code="INVALID_SHARED_RESOURCE_TYPE",
+            message="Loại bài luyện tập không hợp lệ. Chỉ hỗ trợ flashcard_deck, test, pronunciation.",
+        )
+
+    meta: dict[str, Any] = dict(raw_meta or {})
+
+    if shared_resource_type == SharedResourceType.FLASHCARD_DECK.value:
+        if not shared_resource_id:
+            raise APIException(
+                status_code=400,
+                code="SHARED_RESOURCE_ID_REQUIRED",
+                message="Vui lòng chọn bộ thẻ Flashcard để chia sẻ.",
+            )
+        deck = (
+            db.query(FlashcardDeck)
+            .filter(FlashcardDeck.id == shared_resource_id, FlashcardDeck.deleted_at.is_(None))
+            .first()
+        )
+        if not deck:
+            raise APIException(
+                status_code=404,
+                code="FLASHCARD_DECK_NOT_FOUND",
+                message="Không tìm thấy bộ thẻ Flashcard.",
+            )
+        meta = {
+            "title": deck.title,
+            "card_count": deck.card_count or 0,
+            "level": deck.level.value if hasattr(deck.level, "value") else (str(deck.level) if deck.level else None),
+            "topic_tag": deck.topic_tag.value if hasattr(deck.topic_tag, "value") else (str(deck.topic_tag) if deck.topic_tag else None),
+        }
+        return shared_resource_type, deck.id, meta
+
+    if shared_resource_type == SharedResourceType.TEST.value:
+        if not shared_resource_id:
+            raise APIException(
+                status_code=400,
+                code="SHARED_RESOURCE_ID_REQUIRED",
+                message="Vui lòng chọn đề thi để chia sẻ.",
+            )
+        test_obj = (
+            db.query(Test)
+            .filter(Test.id == shared_resource_id, Test.deleted_at.is_(None))
+            .first()
+        )
+        if not test_obj:
+            raise APIException(
+                status_code=404,
+                code="TEST_NOT_FOUND",
+                message="Không tìm thấy đề thi.",
+            )
+        section_skills = sorted(
+            {
+                sec.skill_area.value if hasattr(sec.skill_area, "value") else str(sec.skill_area)
+                for sec in (test_obj.sections or [])
+                if sec.deleted_at is None and sec.skill_area is not None
+            }
+        )
+        meta = {
+            "title": test_obj.title,
+            "time_limit_minutes": test_obj.time_limit_minutes,
+            "test_type": test_obj.test_type.value if hasattr(test_obj.test_type, "value") else (str(test_obj.test_type) if test_obj.test_type else None),
+            "skill_area": section_skills[0] if len(section_skills) == 1 else (", ".join(section_skills) if section_skills else None),
+            "skills": section_skills,
+        }
+        return shared_resource_type, test_obj.id, meta
+
+    # Pronunciation share
+    target_text = str(meta.get("target_text") or "").strip()
+    if not target_text:
+        raise APIException(
+            status_code=400,
+            code="PRONUNCIATION_TARGET_REQUIRED",
+            message="Vui lòng nhập từ hoặc câu cần luyện phát âm.",
+        )
+    target_type = str(meta.get("target_type") or "sentence").strip().lower()
+    if target_type not in ("word", "sentence"):
+        target_type = "sentence"
+    clean_meta: dict[str, Any] = {
+        "target_text": target_text,
+        "target_type": target_type,
+        "topic_key": meta.get("topic_key"),
+        "ipa_hint": meta.get("ipa_hint"),
+    }
+    return shared_resource_type, None, clean_meta
+
+
 async def create_post(
     db: Session,
     class_obj: Class,
@@ -200,8 +301,12 @@ async def create_post(
     post_type: ClassPostType,
     material_category: Optional[MaterialCategory],
     files: Optional[List[UploadFile]],
+    shared_resource_type: Optional[str] = None,
+    shared_resource_id: Optional[UUID] = None,
+    shared_resource_meta: Optional[dict[str, Any]] = None,
+    due_date: Optional[datetime] = None,
 ) -> ClassPost:
-    """Tạo bài viết mới. Xử lý upload file cho cả ANNOUNCEMENT và MATERIAL."""
+    """Tạo bài viết mới. Hỗ trợ thông báo, tài liệu và chia sẻ bài luyện tập."""
     if not _is_authorized_to_post(current_user, class_obj):
         raise APIException(
             status_code=403,
@@ -209,7 +314,18 @@ async def create_post(
             message="Bạn không có quyền đăng bài trong lớp này.",
         )
 
-    # Upload file (cả 2 loại bài đều được đính kèm)
+    resolved_type: Optional[str] = None
+    resolved_id: Optional[UUID] = None
+    resolved_meta: Optional[dict[str, Any]] = None
+    if post_type == ClassPostType.PRACTICE_SHARE:
+        resolved_type, resolved_id, resolved_meta = _resolve_shared_resource_meta(
+            db=db,
+            shared_resource_type=shared_resource_type,
+            shared_resource_id=shared_resource_id,
+            raw_meta=shared_resource_meta,
+        )
+
+    # Upload file
     attachments: List[dict] = []
     if files:
         attachments = await _validate_and_upload_files(files)
@@ -222,6 +338,10 @@ async def create_post(
         post_type=post_type,
         material_category=material_category,
         attachments=attachments,
+        shared_resource_type=resolved_type,
+        shared_resource_id=resolved_id,
+        shared_resource_meta=resolved_meta,
+        due_date=due_date if post_type == ClassPostType.PRACTICE_SHARE else None,
         created_by=current_user.id,
         updated_by=current_user.id,
     )
@@ -229,6 +349,126 @@ async def create_post(
     db.commit()
     db.refresh(post)
     return post
+
+
+def get_post_completion(
+    db: Session,
+    class_obj: Class,
+    post: ClassPost,
+    current_user: User,
+) -> dict[str, Any]:
+    """Thống kê tiến độ hoàn thành của học viên đối với bài luyện tập được chia sẻ."""
+    if not _is_authorized_to_post(current_user, class_obj):
+        raise APIException(
+            status_code=403,
+            code="AUTH_PERMISSION_DENIED",
+            message="Chỉ Giáo viên / Trợ giảng / Quản trị viên mới có quyền xem tiến độ hoàn thành.",
+        )
+
+    if post.post_type != ClassPostType.PRACTICE_SHARE or not post.shared_resource_type:
+        raise APIException(
+            status_code=400,
+            code="POST_NOT_PRACTICE_SHARE",
+            message="Bài viết này không phải bài luyện tập được chia sẻ.",
+        )
+
+    active_enrollments = [
+        e for e in class_obj.enrollments
+        if e.status == EnrollmentStatus.ACTIVE and e.deleted_at is None and e.student is not None
+    ]
+    student_ids = [e.student_id for e in active_enrollments]
+
+    completion_map: dict[UUID, tuple[bool, Optional[float], Optional[datetime]]] = {}
+
+    if student_ids:
+        if post.shared_resource_type == SharedResourceType.FLASHCARD_DECK.value and post.shared_resource_id:
+            rows = (
+                db.query(
+                    FlashcardReview.user_id,
+                    func.max(FlashcardReview.updated_at).label("last_reviewed"),
+                )
+                .join(Flashcard, Flashcard.id == FlashcardReview.card_id)
+                .filter(
+                    Flashcard.deck_id == post.shared_resource_id,
+                    FlashcardReview.user_id.in_(student_ids),
+                    FlashcardReview.deleted_at.is_(None),
+                )
+                .group_by(FlashcardReview.user_id)
+                .all()
+            )
+            for user_id, last_reviewed in rows:
+                completion_map[user_id] = (True, None, last_reviewed)
+
+        elif post.shared_resource_type == SharedResourceType.TEST.value and post.shared_resource_id:
+            attempts = (
+                db.query(TestAttempt)
+                .filter(
+                    TestAttempt.test_id == post.shared_resource_id,
+                    TestAttempt.student_id.in_(student_ids),
+                    TestAttempt.status.in_([AttemptStatus.SUBMITTED, AttemptStatus.GRADED]),
+                    TestAttempt.deleted_at.is_(None),
+                )
+                .order_by(TestAttempt.submitted_at.desc().nullslast())
+                .all()
+            )
+            for att in attempts:
+                if att.student_id not in completion_map:
+                    score_val = (
+                        float(att.band_score)
+                        if att.band_score is not None
+                        else (float(att.total_score) if att.total_score is not None else None)
+                    )
+                    completion_map[att.student_id] = (True, score_val, att.submitted_at or att.updated_at)
+
+        elif post.shared_resource_type == SharedResourceType.PRONUNCIATION.value:
+            target_text = str((post.shared_resource_meta or {}).get("target_text") or "").strip().lower()
+            if target_text:
+                rows = (
+                    db.query(
+                        PronunciationPractice.student_id,
+                        func.max(PronunciationPractice.overall_score).label("best_score"),
+                        func.max(PronunciationPractice.created_at).label("last_practiced"),
+                    )
+                    .filter(
+                        PronunciationPractice.student_id.in_(student_ids),
+                        func.lower(PronunciationPractice.target_text) == target_text,
+                        PronunciationPractice.created_at >= post.created_at,
+                        PronunciationPractice.deleted_at.is_(None),
+                    )
+                    .group_by(PronunciationPractice.student_id)
+                    .all()
+                )
+                for student_id, best_score, last_practiced in rows:
+                    score_val = float(best_score) if best_score is not None else None
+                    completion_map[student_id] = (True, score_val, last_practiced)
+
+    students_list: List[dict[str, Any]] = []
+    completed_count = 0
+    for enroll in active_enrollments:
+        student = enroll.student
+        done, score_val, completed_at = completion_map.get(student.id, (False, None, None))
+        if done:
+            completed_count += 1
+        students_list.append({
+            "student_id": student.id,
+            "student_name": student.full_name,
+            "completed": done,
+            "score": score_val,
+            "completed_at": completed_at,
+        })
+
+    students_list.sort(key=lambda item: (not item["completed"], item["student_name"].lower()))
+    total_students = len(active_enrollments)
+    completion_rate = round((completed_count / total_students) * 100, 1) if total_students > 0 else 0.0
+
+    return {
+        "post_id": post.id,
+        "shared_resource_type": post.shared_resource_type,
+        "total_students": total_students,
+        "completed_count": completed_count,
+        "completion_rate": completion_rate,
+        "students": students_list,
+    }
 
 
 async def update_post(

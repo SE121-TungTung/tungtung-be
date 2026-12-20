@@ -26,6 +26,7 @@ from app.schemas.test.speaking import (
     OverallSpeakingScores
 )
 from app.services.system.audit_log_service import audit_service
+from app.services.ai.recommendation_service import recommendation_service
 from app.models.audit_log import AuditAction
 
 class SpeakingService:
@@ -438,6 +439,9 @@ class SpeakingService:
                 )
             
             db.commit()
+            await recommendation_service.invalidate_student_recommendation_cache(
+                db, attempt.student_id
+            )
         except Exception as e:
             print(f"Error in background speaking grading task: {e}")
         finally:

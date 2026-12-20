@@ -1,4 +1,6 @@
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel, Field
+from typing import Optional
 from sqlalchemy.orm import Session
 from uuid import UUID
 from app.core.database import get_db
@@ -21,11 +23,9 @@ async def get_today(db: Session = Depends(get_db), current_user: User = Depends(
 @router.get("/learning-path", response_model=ApiResponse[dict])
 async def get_learning_path(db: Session = Depends(get_db), current_user: User = Depends(get_current_active_user)):
     """Student xem learning path"""
-    log = db.query(RecommendationLog).filter(
-        RecommendationLog.student_id == current_user.id
-    ).order_by(desc(RecommendationLog.generated_at)).first()
-    
-    path = log.learning_path if log else {}
+    result = await recommendation_service.get_today(db, current_user.id)
+    data = result.get("data", {}) if isinstance(result, dict) else {}
+    path = data.get("learning_path") or {}
     return ApiResponse(data=path)
 
 @router.get("/history", response_model=ApiResponse[list])
@@ -51,6 +51,40 @@ async def get_history(params: CommonQueryParams = Depends(), db: Session = Depen
             "skill_scores": log.skill_scores
         })
     return ApiResponse(data=result)
+
+@router.post("/me/refresh", response_model=ApiResponse[dict])
+async def refresh_my_recommendation(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Học viên chủ động làm mới lộ trình và gợi ý học tập hôm nay."""
+    await recommendation_service.invalidate_student_recommendation_cache(db, current_user.id)
+    log = await recommendation_service.generate_recommendation(db, current_user.id)
+    return ApiResponse(data=recommendation_service._serialize_log(log), message="Đã cập nhật lộ trình học tập.")
+
+
+class StudyGoalUpdateRequest(BaseModel):
+    target_band: Optional[float] = Field(None, ge=4.0, le=9.0)
+    expected_exam_date: Optional[str] = None
+    daily_study_minutes: Optional[int] = Field(None, ge=15, le=240)
+
+
+@router.put("/me/goal", response_model=ApiResponse[dict])
+async def update_my_study_goal(
+    payload: StudyGoalUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Cập nhật mục tiêu Band / ngày thi / thời lượng học mỗi ngày và tính lại lộ trình."""
+    data = await recommendation_service.update_student_goal_and_refresh(
+        db=db,
+        student_id=current_user.id,
+        target_band=payload.target_band,
+        expected_exam_date=payload.expected_exam_date,
+        daily_study_minutes=payload.daily_study_minutes,
+    )
+    return ApiResponse(data=data, message="Đã lưu mục tiêu và cập nhật lộ trình.")
+
 
 @router.post("/generate", response_model=ApiResponse[dict])
 async def generate(student_id: UUID, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin_user)):
