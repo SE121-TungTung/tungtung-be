@@ -48,6 +48,7 @@ from app.services.system.notification_service import notification_service
 from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
 from app.services.test.test_grader_service import get_grader
+from app.services.ai.recommendation_service import recommendation_service
 from app.core.redis import redis_manager
 from app.core.rate_limit import ai_grader_user_limiter, guest_ai_grader_ip_limiter
 
@@ -437,6 +438,8 @@ class AttemptService:
 
         db.commit()
         db.refresh(attempt)
+
+        await recommendation_service.invalidate_student_recommendation_cache(db, user_id)
 
         return SubmitAttemptResponse(
             attempt_id=attempt.id,
@@ -1566,6 +1569,8 @@ class AttemptService:
         
         db.commit()
         db.refresh(attempt)
+
+        await recommendation_service.invalidate_student_recommendation_cache(db, attempt.student_id)
 
         noti = NotificationCreate(
             user_id=attempt.student_id,

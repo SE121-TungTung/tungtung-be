@@ -21,11 +21,9 @@ async def get_today(db: Session = Depends(get_db), current_user: User = Depends(
 @router.get("/learning-path", response_model=ApiResponse[dict])
 async def get_learning_path(db: Session = Depends(get_db), current_user: User = Depends(get_current_active_user)):
     """Student xem learning path"""
-    log = db.query(RecommendationLog).filter(
-        RecommendationLog.student_id == current_user.id
-    ).order_by(desc(RecommendationLog.generated_at)).first()
-    
-    path = log.learning_path if log else {}
+    result = await recommendation_service.get_today(db, current_user.id)
+    data = result.get("data", {}) if isinstance(result, dict) else {}
+    path = data.get("learning_path") or {}
     return ApiResponse(data=path)
 
 @router.get("/history", response_model=ApiResponse[list])
