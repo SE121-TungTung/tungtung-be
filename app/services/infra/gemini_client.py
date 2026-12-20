@@ -79,6 +79,87 @@ def _build_generation_config(
     return config
 
 
+async def call_gemini_multimodal_json(
+    prompt: str,
+    inline_parts: Optional[list[dict[str, Any]]] = None,
+    *,
+    temperature: float = 0.2,
+    timeout: float = 90.0,
+    max_models: Optional[int] = None,
+    thinking_budget: Optional[int] = 0,
+) -> Any:
+    """Gọi Gemini hỗ trợ multimodal (PDF/ảnh dạng inlineData) và trả về JSON đã parse."""
+    api_key = settings.GEMINI_API_KEY or os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        logger.error("GEMINI_API_KEY is not configured")
+        raise _ai_error("AI_NOT_CONFIGURED")
+
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    if inline_parts:
+        parts.extend(inline_parts)
+
+    models_to_try = _select_candidate_models(max_models=max_models)
+    base = settings.GEMINI_API_URL.rstrip("/").replace("v1beta1", "v1beta")
+
+    last_resp = None
+    for model_name in models_to_try:
+        endpoint = f"{base}/models/{model_name}:generateContent"
+        use_thinking_cfg = thinking_budget is not None and model_name.startswith("gemini-2.5")
+
+        for attempt in range(2 if use_thinking_cfg else 1):
+            payload = {
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": _build_generation_config(
+                    model_name=model_name,
+                    temperature=temperature,
+                    thinking_budget=thinking_budget,
+                    include_thinking=(attempt == 0 and use_thinking_cfg),
+                ),
+            }
+            try:
+                async with httpx.AsyncClient() as client:
+                    resp = await client.post(endpoint, params={"key": api_key}, json=payload, timeout=timeout)
+                    last_resp = resp
+            except httpx.HTTPError as e:
+                detail = str(e) or repr(e)
+                logger.error("Gemini multimodal connection error with %s (%s): %s", model_name, type(e).__name__, detail)
+                last_resp = None
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + _TRANSIENT_COOLDOWN_SEC
+                break
+
+            if resp is not None and resp.status_code == 200:
+                _MODEL_COOLDOWN_UNTIL.pop(model_name, None)
+                try:
+                    data = resp.json()
+                    text_result = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    if text_result.startswith("```"):
+                        text_result = text_result.strip("`")
+                        if text_result.lower().startswith("json"):
+                            text_result = text_result[4:]
+                    return json.loads(text_result.strip())
+                except (KeyError, IndexError, ValueError) as e:
+                    logger.error("Gemini multimodal parse error with %s: %s", model_name, e)
+                    break
+
+            if resp is not None and resp.status_code == 400 and attempt == 0 and use_thinking_cfg:
+                logger.warning("Gemini model %s rejected thinkingConfig (400), retrying without it...", model_name)
+                continue
+
+            if resp is not None and resp.status_code == 404:
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + _NOT_FOUND_COOLDOWN_SEC
+                break
+
+            if resp is not None and resp.status_code in (429, 500, 502, 503, 504):
+                _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + _TRANSIENT_COOLDOWN_SEC
+                break
+
+            break
+
+    if last_resp is not None and last_resp.status_code != 200:
+        logger.error("All Gemini multimodal models failed. Last status %s: %s", last_resp.status_code, last_resp.text[:300])
+    raise _ai_error("AI_FAILED")
+
+
 async def call_gemini_json(
     prompt: str,
     *,

@@ -11,6 +11,7 @@ from app.routers import (
     lead, class_posts, class_post_comments, wallet, pronunciation, dictionary, schedule_runs, self_study,
     system_config,
     system_health,
+    analytics,
 )
 from app.routers import flashcard, adaptive_quiz, streak
 from fastapi.middleware.cors import CORSMiddleware
@@ -129,5 +130,6 @@ api_router.include_router(adaptive_quiz.router)
 api_router.include_router(streak.router)
 api_router.include_router(system_config.router)
 api_router.include_router(system_health.router)
+api_router.include_router(analytics.router)
 
 app.include_router(api_router, prefix="/api/v1")

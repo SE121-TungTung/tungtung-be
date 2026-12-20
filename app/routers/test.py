@@ -171,6 +171,7 @@ async def generate_teacher_question_explanation(
 ):
     if current_user.role not in (
         UserRole.TEACHER,
+        UserRole.TA,
         UserRole.CENTER_ADMIN,
         UserRole.SYSTEM_ADMIN,
     ):
@@ -178,6 +179,170 @@ async def generate_teacher_question_explanation(
 
     data = await test_service.generate_question_explanation(payload)
     return ApiResponse(data=data)
+
+
+@router.post(
+    "/ai/import-from-file",
+    response_model=ApiResponse[dict],
+)
+async def import_test_from_file(
+    file: UploadFile = File(...),
+    skill_hint: Optional[str] = Form(None),
+    auto_explanations: bool = Form(True),
+    current_user=Depends(get_current_user),
+):
+    """AI Agent trích xuất đề thi từ PDF / DOCX / TXT / ảnh sang JSON bản nháp TestBuilder."""
+    if current_user.role not in (
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    ):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    from app.services.test.exam_ingestion_agent import extract_test_from_file
+
+    data = await extract_test_from_file(
+        file=file,
+        skill_hint=skill_hint,
+        auto_explanations=auto_explanations,
+    )
+    return ApiResponse(data=data, message="Đã trích xuất đề thi từ file thành công.")
+
+
+@router.get(
+    "/grading-queue",
+    response_model=ApiResponse[dict],
+)
+def get_grading_queue(
+    status: str = Query("all", description="all | submitted | graded"),
+    class_id: Optional[UUID] = Query(None),
+    test_id: Optional[UUID] = Query(None),
+    search: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Hàng đợi chấm bài tập trung cho Giáo viên / TA / Admin."""
+    if current_user.role not in (
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    ):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    from sqlalchemy import case, or_
+    from app.models.academic import Class
+    from app.models.test import AttemptStatus, Test, TestAttempt
+    from app.models.user import User
+
+    base_query = (
+        db.query(TestAttempt, Test, User)
+        .join(Test, Test.id == TestAttempt.test_id)
+        .join(User, User.id == TestAttempt.student_id)
+        .filter(
+            TestAttempt.deleted_at.is_(None),
+            Test.deleted_at.is_(None),
+            TestAttempt.status.in_([AttemptStatus.SUBMITTED, AttemptStatus.GRADED]),
+        )
+    )
+
+    if current_user.role in (UserRole.TEACHER, UserRole.TA):
+        managed_class_ids = [
+            row[0]
+            for row in db.query(Class.id)
+            .filter(
+                Class.deleted_at.is_(None),
+                or_(
+                    Class.teacher_id == current_user.id,
+                    Class.substitute_teacher_id == current_user.id,
+                    Class.ta_id == current_user.id,
+                ),
+            )
+            .all()
+        ]
+        if managed_class_ids:
+            base_query = base_query.filter(
+                or_(Test.created_by == current_user.id, Test.class_id.in_(managed_class_ids))
+            )
+        else:
+            base_query = base_query.filter(Test.created_by == current_user.id)
+
+    if class_id:
+        base_query = base_query.filter(Test.class_id == class_id)
+    if test_id:
+        base_query = base_query.filter(Test.id == test_id)
+    if search and search.strip():
+        kw = f"%{search.strip()}%"
+        base_query = base_query.filter(
+            or_(
+                Test.title.ilike(kw),
+                User.first_name.ilike(kw),
+                User.last_name.ilike(kw),
+                User.email.ilike(kw),
+            )
+        )
+
+    pending_count = base_query.filter(TestAttempt.status == AttemptStatus.SUBMITTED).count()
+    graded_count = base_query.filter(TestAttempt.status == AttemptStatus.GRADED).count()
+    total_all = pending_count + graded_count
+
+    filtered_query = base_query
+    if status == "submitted":
+        filtered_query = filtered_query.filter(TestAttempt.status == AttemptStatus.SUBMITTED)
+    elif status == "graded":
+        filtered_query = filtered_query.filter(TestAttempt.status == AttemptStatus.GRADED)
+
+    filtered_total = filtered_query.count()
+    rows = (
+        filtered_query.order_by(
+            case((TestAttempt.status == AttemptStatus.SUBMITTED, 0), else_=1),
+            TestAttempt.submitted_at.asc().nullslast(),
+        )
+        .offset((page - 1) * limit)
+        .limit(limit)
+        .all()
+    )
+
+    items = []
+    for att, test_obj, student in rows:
+        score_val = (
+            float(att.band_score)
+            if att.band_score is not None
+            else (float(att.total_score) if att.total_score is not None else None)
+        )
+        items.append(
+            {
+                "attempt_id": str(att.id),
+                "test_id": str(test_obj.id),
+                "test_title": test_obj.title,
+                "class_id": str(test_obj.class_id) if test_obj.class_id else None,
+                "student_id": str(student.id),
+                "student_name": student.full_name,
+                "student_email": student.email,
+                "status": att.status.value if hasattr(att.status, "value") else str(att.status),
+                "score": score_val,
+                "started_at": att.started_at.isoformat() if att.started_at else None,
+                "submitted_at": att.submitted_at.isoformat() if att.submitted_at else None,
+                "graded_at": att.graded_at.isoformat() if getattr(att, "graded_at", None) else None,
+            }
+        )
+
+    return ApiResponse(
+        data={
+            "summary": {
+                "total": total_all,
+                "pending_count": pending_count,
+                "graded_count": graded_count,
+            },
+            "items": items,
+            "total": filtered_total,
+            "page": page,
+            "limit": limit,
+        }
+    )
 
 
 # ============================================================
