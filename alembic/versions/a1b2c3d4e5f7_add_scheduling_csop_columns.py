@@ -23,38 +23,49 @@ def upgrade() -> None:
     with op.get_context().autocommit_block():
         op.execute("ALTER TYPE ga_run_status ADD VALUE IF NOT EXISTS 'no_feasible'")
 
+    bind = op.get_bind()
+    insp = sa.inspect(bind)
+    existing_cols = {
+        tbl: {c["name"] for c in insp.get_columns(tbl)}
+        for tbl in ("users", "rooms", "courses", "classes", "ga_runs")
+    }
+
+    def _add_col_if_missing(table: str, column: sa.Column) -> None:
+        if column.name not in existing_cols[table]:
+            op.add_column(table, column)
+
     # 2. users: teacher scheduling attributes
-    op.add_column('users', sa.Column('teacher_type', sa.String(length=20), nullable=True, server_default='local'))
-    op.add_column('users', sa.Column('contract_type', sa.String(length=20), nullable=True, server_default='full_time'))
-    op.add_column('users', sa.Column('scheduling_profile', postgresql.JSONB(astext_type=sa.Text()), nullable=True, server_default='{}'))
+    _add_col_if_missing('users', sa.Column('teacher_type', sa.String(length=20), nullable=True, server_default='local'))
+    _add_col_if_missing('users', sa.Column('contract_type', sa.String(length=20), nullable=True, server_default='full_time'))
+    _add_col_if_missing('users', sa.Column('scheduling_profile', postgresql.JSONB(astext_type=sa.Text()), nullable=True, server_default='{}'))
 
     # 3. rooms: changeover buffer (HC6)
-    op.add_column('rooms', sa.Column('changeover_buffer_minutes', sa.Integer(), nullable=False, server_default='0'))
+    _add_col_if_missing('rooms', sa.Column('changeover_buffer_minutes', sa.Integer(), nullable=False, server_default='0'))
 
     # 4. courses: session duration, room type/equipment, teacher quota (HC2, HC7, HC9)
-    op.add_column('courses', sa.Column('session_duration_minutes', sa.Integer(), nullable=False, server_default='120'))
-    op.add_column('courses', sa.Column('required_room_type', sa.String(length=50), nullable=True))
-    op.add_column('courses', sa.Column('required_equipment', postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default='[]'))
-    op.add_column('courses', sa.Column('teacher_quota', postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default='{}'))
+    _add_col_if_missing('courses', sa.Column('session_duration_minutes', sa.Integer(), nullable=False, server_default='120'))
+    _add_col_if_missing('courses', sa.Column('required_room_type', sa.String(length=50), nullable=True))
+    _add_col_if_missing('courses', sa.Column('required_equipment', postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default='[]'))
+    _add_col_if_missing('courses', sa.Column('teacher_quota', postgresql.JSONB(astext_type=sa.Text()), nullable=False, server_default='{}'))
 
     # 5. classes: weekly pattern, uniform start time, eligible teachers, shared student group (HC2, HC3, HC4)
-    op.add_column('classes', sa.Column('weekly_pattern', sa.String(length=32), nullable=True))
-    op.add_column('classes', sa.Column('enforce_same_start_time', sa.Boolean(), nullable=False, server_default='false'))
-    op.add_column('classes', sa.Column('eligible_teacher_ids', postgresql.ARRAY(postgresql.UUID(as_uuid=True)), nullable=True))
-    op.add_column('classes', sa.Column('shared_student_group_id', sa.String(length=64), nullable=True))
+    _add_col_if_missing('classes', sa.Column('weekly_pattern', sa.String(length=32), nullable=True))
+    _add_col_if_missing('classes', sa.Column('enforce_same_start_time', sa.Boolean(), nullable=False, server_default='false'))
+    _add_col_if_missing('classes', sa.Column('eligible_teacher_ids', postgresql.ARRAY(postgresql.UUID(as_uuid=True)), nullable=True))
+    _add_col_if_missing('classes', sa.Column('shared_student_group_id', sa.String(length=64), nullable=True))
 
     # 6. ga_runs: snapshot, algorithm, solver_status, penalty_breakdown, runtimes, optimality_gap
-    op.add_column('ga_runs', sa.Column('input_snapshot', postgresql.JSONB(astext_type=sa.Text()), nullable=True))
-    op.add_column('ga_runs', sa.Column('input_version', sa.String(length=64), nullable=True))
-    op.add_column('ga_runs', sa.Column('algorithm', sa.String(length=32), nullable=True, server_default='GA'))
-    op.add_column('ga_runs', sa.Column('solver_status', sa.String(length=32), nullable=True))
-    op.add_column('ga_runs', sa.Column('penalty_breakdown', postgresql.JSONB(astext_type=sa.Text()), nullable=True))
-    op.add_column('ga_runs', sa.Column('runtime_total', sa.Float(), nullable=True))
-    op.add_column('ga_runs', sa.Column('runtime_ga', sa.Float(), nullable=True))
-    op.add_column('ga_runs', sa.Column('runtime_cpsat', sa.Float(), nullable=True))
-    op.add_column('ga_runs', sa.Column('time_to_first_feasible', sa.Float(), nullable=True))
-    op.add_column('ga_runs', sa.Column('optimality_gap', sa.Float(), nullable=True))
-    op.add_column('ga_runs', sa.Column('cpsat_call_count', sa.Integer(), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('input_snapshot', postgresql.JSONB(astext_type=sa.Text()), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('input_version', sa.String(length=64), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('algorithm', sa.String(length=32), nullable=True, server_default='GA'))
+    _add_col_if_missing('ga_runs', sa.Column('solver_status', sa.String(length=32), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('penalty_breakdown', postgresql.JSONB(astext_type=sa.Text()), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('runtime_total', sa.Float(), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('runtime_ga', sa.Float(), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('runtime_cpsat', sa.Float(), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('time_to_first_feasible', sa.Float(), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('optimality_gap', sa.Float(), nullable=True))
+    _add_col_if_missing('ga_runs', sa.Column('cpsat_call_count', sa.Integer(), nullable=True))
 
 
 def downgrade() -> None:
