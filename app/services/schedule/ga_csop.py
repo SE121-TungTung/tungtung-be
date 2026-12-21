@@ -28,6 +28,7 @@ from app.services.schedule.evaluator import (
 )
 from app.services.schedule.models import (
     ClassInput,
+    DAY_NAMES,
     OperatingHoursConfig,
     PenaltyBreakdown,
     RoomInput,
@@ -35,6 +36,7 @@ from app.services.schedule.models import (
     SessionAssignment,
     SolverResult,
     TeacherInput,
+    UnavailabilityWindow,
     WEEKLY_PATTERN_DAYS,
     intervals_overlap,
 )
@@ -123,6 +125,46 @@ def _session_requirements(
     return reqs
 
 
+def _is_class_slot_blocked(
+    cls: ClassInput,
+    d: date,
+    s_m: int,
+    e_m: int,
+    slots: List[int],
+    op_hours: OperatingHoursConfig,
+) -> bool:
+    """Match evaluator.py HC5 class unavailable_slots check."""
+    if not cls.unavailable_slots:
+        return False
+    d_name = DAY_NAMES[d.weekday()]
+    dummy = SessionAssignment(cls.class_id, 0, cls.class_id, d, s_m, e_m, cls.class_id, list(slots))
+    for u in cls.unavailable_slots:
+        u_day = str(u.get("day", "")).lower()
+        u_slots = u.get("slots", [])
+        if u_day == d_name:
+            win = UnavailabilityWindow(day_of_week=d.weekday(), blocked_slots=u_slots or None)
+            if _window_blocks_assignment(win, dummy, op_hours):
+                return True
+    return False
+
+
+def _eligible_date_starts_for_class(
+    cls: ClassInput,
+    dates: List[date],
+    starts: List[Tuple[int, int, List[int]]],
+    op_hours: OperatingHoursConfig,
+) -> List[Tuple[date, Tuple[int, int, List[int]]]]:
+    pairs = [
+        (d, st)
+        for d in dates
+        for st in starts
+        if not _is_class_slot_blocked(cls, d, st[0], st[1], st[2], op_hours)
+    ]
+    if pairs:
+        return pairs
+    return [(d, st) for d in dates for st in starts]
+
+
 def _create_csop_individual(
     reqs: List[Tuple[UUID, int]],
     classes: Dict[UUID, ClassInput],
@@ -137,6 +179,10 @@ def _create_csop_individual(
     class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in classes.items()}
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in classes.items()}
     class_rooms = {cid: _eligible_rooms_for_class(c, rooms) for cid, c in classes.items()}
+    class_date_starts = {
+        cid: _eligible_date_starts_for_class(c, class_dates[cid], class_starts[cid], op_hours)
+        for cid, c in classes.items()
+    }
 
     # If enforce_same_start_time, pick one start time per class
     fixed_start_by_class: Dict[UUID, Tuple[int, int, List[int]]] = {}
@@ -146,11 +192,12 @@ def _create_csop_individual(
 
     for cid, idx in reqs:
         cls = classes[cid]
-        d = rng.choice(class_dates[cid])
         if cid in fixed_start_by_class:
             s_min, e_min, t_slots = fixed_start_by_class[cid]
+            valid_d = [d for d in class_dates[cid] if not _is_class_slot_blocked(cls, d, s_min, e_min, t_slots, op_hours)]
+            d = rng.choice(valid_d if valid_d else class_dates[cid])
         else:
-            s_min, e_min, t_slots = rng.choice(class_starts[cid])
+            d, (s_min, e_min, t_slots) = rng.choice(class_date_starts[cid])
         tid = rng.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else next(iter(teachers))
         rid = rng.choice(class_rooms[cid])
         ind.append(SessionAssignment(
@@ -180,6 +227,10 @@ def _repair_csop_individual(
     class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in classes.items()}
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in classes.items()}
     class_rooms = {cid: _eligible_rooms_for_class(c, rooms) for cid, c in classes.items()}
+    class_date_starts = {
+        cid: _eligible_date_starts_for_class(c, class_dates[cid], class_starts[cid], op_hours)
+        for cid, c in classes.items()
+    }
 
     teacher_intervals: Dict[UUID, List[Tuple[int, int]]] = defaultdict(list)
     teacher_day_mins: Dict[Tuple[UUID, date], int] = defaultdict(int)
@@ -193,7 +244,7 @@ def _repair_csop_individual(
         r_obj = rooms.get(a.room_id)
         buf = r_obj.changeover_buffer_minutes if r_obj else 0
 
-        def _is_valid(cand_t: UUID, cand_d: date, s_m: int, e_m: int, cand_r: UUID) -> bool:
+        def _is_valid(cand_t: UUID, cand_d: date, s_m: int, e_m: int, cand_r: UUID, cslots: List[int]) -> bool:
             abs_s = cand_d.toordinal() * 1440 + s_m
             abs_e = cand_d.toordinal() * 1440 + e_m
             # HC3: class / shared groups
@@ -213,25 +264,25 @@ def _repair_csop_individual(
             cbuf = cr.changeover_buffer_minutes if cr else 0
             if any(intervals_overlap(abs_s, abs_e, xs, xe, buffer=max(cbuf, xbuf)) for xs, xe, xbuf in room_intervals[cand_r]):
                 return False
-            # HC5: unavailability
-            dummy = SessionAssignment(a.class_id, a.session_index, cand_t, cand_d, s_m, e_m, cand_r)
+            # HC5: unavailability (teacher, room, class unavailable_slots)
+            if _is_class_slot_blocked(cls, cand_d, s_m, e_m, cslots, op_hours):
+                return False
+            dummy = SessionAssignment(a.class_id, a.session_index, cand_t, cand_d, s_m, e_m, cand_r, list(cslots))
             if ct and any(_window_blocks_assignment(w, dummy, op_hours) for w in ct.unavailability_windows):
                 return False
             if cr and (cr.status != "available" or any(_window_blocks_assignment(w, dummy, op_hours) for w in cr.unavailability_windows)):
                 return False
             return True
 
-        if not _is_valid(a.teacher_id, a.session_date, a.start_minute, a.end_minute, a.room_id):
+        if not _is_valid(a.teacher_id, a.session_date, a.start_minute, a.end_minute, a.room_id, a.time_slots):
             c_teachers = cls.eligible_teacher_ids or list(teachers.keys())
-            c_dates = class_dates[a.class_id]
-            c_starts = class_starts[a.class_id]
+            c_date_starts = class_date_starts[a.class_id]
             c_rooms = class_rooms[a.class_id]
             for _ in range(30):
                 ct_id = rng.choice(c_teachers)
-                cd = rng.choice(c_dates)
-                cs, ce, cslots = rng.choice(c_starts)
+                cd, (cs, ce, cslots) = rng.choice(c_date_starts)
                 cr_id = rng.choice(c_rooms)
-                if _is_valid(ct_id, cd, cs, ce, cr_id):
+                if _is_valid(ct_id, cd, cs, ce, cr_id, cslots):
                     a.teacher_id = ct_id
                     a.session_date = cd
                     a.start_minute = cs
@@ -369,6 +420,10 @@ def run_ga_csop(
     class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in class_map.items()}
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in class_map.items()}
     class_rooms = {cid: _eligible_rooms_for_class(c, room_map) for cid, c in class_map.items()}
+    class_date_starts = {
+        cid: _eligible_date_starts_for_class(c, class_dates[cid], class_starts[cid], op_hours)
+        for cid, c in class_map.items()
+    }
 
     rng = random.Random(config.solver_seed)
     population = [
@@ -474,8 +529,8 @@ def run_ga_csop(
                 for a in child:
                     if rng.random() < p_m:
                         cls = class_map[a.class_id]
-                        a.session_date = rng.choice(class_dates[a.class_id])
-                        s_m, e_m, slots = rng.choice(class_starts[a.class_id])
+                        cd, (s_m, e_m, slots) = rng.choice(class_date_starts[a.class_id])
+                        a.session_date = cd
                         a.start_minute, a.end_minute, a.time_slots = s_m, e_m, list(slots)
                         a.teacher_id = rng.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else a.teacher_id
                         a.room_id = rng.choice(class_rooms[a.class_id])
