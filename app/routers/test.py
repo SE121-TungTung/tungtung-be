@@ -219,6 +219,10 @@ def get_grading_queue(
     class_id: Optional[UUID] = Query(None),
     test_id: Optional[UUID] = Query(None),
     search: Optional[str] = Query(None),
+    include_auto_graded: bool = Query(
+        False,
+        description="Include auto-graded class attempts (Reading/Listening)",
+    ),
     sort_by: str = Query(
         "submitted_at",
         description="submitted_at | score | student_name | test_title | status",
@@ -238,7 +242,7 @@ def get_grading_queue(
     ):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
 
-    from sqlalchemy import case, func, or_
+    from sqlalchemy import and_, case, func, or_
     from app.models.academic import Class
     from app.models.test import AttemptStatus, Test, TestAttempt
     from app.models.user import User
@@ -251,9 +255,21 @@ def get_grading_queue(
         .filter(
             TestAttempt.deleted_at.is_(None),
             Test.deleted_at.is_(None),
+            Test.class_id.isnot(None),
             TestAttempt.status.in_([AttemptStatus.SUBMITTED, AttemptStatus.GRADED]),
         )
     )
+
+    if not include_auto_graded:
+        scope_query = scope_query.filter(
+            or_(
+                TestAttempt.status == AttemptStatus.SUBMITTED,
+                and_(
+                    TestAttempt.status == AttemptStatus.GRADED,
+                    TestAttempt.graded_by.isnot(None),
+                ),
+            )
+        )
 
     if current_user.role in (UserRole.TEACHER, UserRole.TA):
         managed_class_ids = [
@@ -393,6 +409,11 @@ def get_grading_queue(
                 "student_name": student.full_name,
                 "student_email": student.email,
                 "status": att.status.value if hasattr(att.status, "value") else str(att.status),
+                "grading_mode": (
+                    "pending"
+                    if att.status == AttemptStatus.SUBMITTED
+                    else ("manual" if att.graded_by is not None else "auto")
+                ),
                 "score": score_val,
                 "started_at": att.started_at.isoformat() if att.started_at else None,
                 "submitted_at": att.submitted_at.isoformat() if att.submitted_at else None,

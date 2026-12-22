@@ -223,6 +223,9 @@ class AttemptService:
         total_points_earned = 0.0
         max_total_points = 0.0
 
+        is_practice_test = (
+            attempt.test is not None and attempt.test.class_id is None
+        )
         any_manual_grading_required = False
         question_results = []
         prepared_items = []
@@ -277,8 +280,11 @@ class AttemptService:
 
             # --- B. MANUAL / AI GRADING (Writing) ---
             elif qb.question_type in [QuestionType.WRITING_TASK_1, QuestionType.WRITING_TASK_2]:
-                auto_graded = False
-                any_manual_grading_required = True
+                if is_practice_test:
+                    auto_graded = True
+                else:
+                    auto_graded = False
+                    any_manual_grading_required = True
                 max_total_points += max_points # Vẫn cộng vào tổng điểm tối đa
 
                 if submission and student_text.strip():
@@ -291,8 +297,14 @@ class AttemptService:
                 QuestionType.SPEAKING_PART_2,
                 QuestionType.SPEAKING_PART_3
             ]:
-                auto_graded = False
-                any_manual_grading_required = True
+                if is_practice_test:
+                    auto_graded = True
+                    if existing_resp and existing_resp.ai_points_earned is not None:
+                        points_earned = float(existing_resp.ai_points_earned)
+                        total_points_earned += points_earned
+                else:
+                    auto_graded = False
+                    any_manual_grading_required = True
                 max_total_points += max_points
                 # Speaking responses are usually submitted via submit_speaking endpoint
                 # If they exist here, it might be just text notes or placeholders
@@ -360,8 +372,13 @@ class AttemptService:
                 item["ai_feedback"] = raw.get("detailedFeedback")
                 if ai_band_score > 0:
                     item["ai_points_earned"] = round((ai_band_score / 9.0) * item["max_points"], 2)
-                # NOTE: Points earned tạm thời để 0 chờ Teacher duyệt
-                item["points_earned"] = 0
+                if is_practice_test:
+                    # Đề tự luyện ngoài thư viện: AI tự chốt điểm luôn, không đưa vào hàng đợi GV
+                    item["points_earned"] = float(item["ai_points_earned"] or 0.0)
+                    total_points_earned += item["points_earned"]
+                else:
+                    # Bài giao lớp: tạm để 0 chờ Teacher duyệt
+                    item["points_earned"] = 0
 
                 merged_data: dict[str, Any] = dict(item["student_data"]) if isinstance(item["student_data"], dict) else {}
                 merged_data["word_count"] = len(text_ans.split())

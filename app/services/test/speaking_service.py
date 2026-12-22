@@ -13,7 +13,7 @@ import asyncio
 import time
 
 from app.models.test import (
-    TestAttempt, TestQuestion, TestResponse,
+    Test, TestAttempt, TestQuestion, TestResponse,
     QuestionBank, QuestionType, AttemptStatus
 )
 from app.models.file_upload import FileUpload
@@ -318,10 +318,12 @@ class SpeakingService:
         from app.core.database import SessionLocal
         db = SessionLocal()
         try:
-            # 1. Fetch attempt
+            # 1. Fetch attempt & check if practice test (class_id IS NULL)
             attempt = db.query(TestAttempt).filter(TestAttempt.id == attempt_id).first()
             if not attempt:
                 return
+            test_obj = db.query(Test).filter(Test.id == attempt.test_id).first()
+            is_practice = bool(test_obj and test_obj.class_id is None)
             
             # 2. Fetch questions
             questions = db.query(QuestionBank).filter(
@@ -436,7 +438,39 @@ class SpeakingService:
                     speech_metrics=speech_metrics,
                     expected_ipa=expected_ipa,
                     actual_ipa=actual_ipa,
+                    is_practice=is_practice,
                 )
+
+            if is_practice and attempt.status in (
+                AttemptStatus.SUBMITTED,
+                AttemptStatus.GRADED,
+            ):
+                db.flush()
+                all_resps = (
+                    db.query(TestResponse)
+                    .filter(TestResponse.attempt_id == attempt_id)
+                    .all()
+                )
+                all_tqs = (
+                    db.query(TestQuestion)
+                    .filter(TestQuestion.test_id == attempt.test_id)
+                    .all()
+                )
+                earned = sum(float(r.points_earned or 0.0) for r in all_resps)
+                max_pts = sum(float(tq.points or 0.0) for tq in all_tqs)
+                if max_pts > 0:
+                    pct = round((earned / max_pts) * 100, 2)
+                    attempt.total_score = round((earned / max_pts) * 10, 2)
+                    attempt.percentage_score = pct
+                    attempt.band_score = round(((pct / 100) * 9) * 2) / 2
+                    passing = float(test_obj.passing_score or 60) if test_obj else 60.0
+                    attempt.passed = pct >= passing
+                else:
+                    attempt.total_score = 0.0
+                    attempt.percentage_score = 0.0
+                    attempt.band_score = 0.0
+                    attempt.passed = False
+                attempt.status = AttemptStatus.GRADED
             
             db.commit()
             await recommendation_service.invalidate_student_recommendation_cache(
@@ -551,6 +585,7 @@ class SpeakingService:
         speech_metrics: Dict = None,
         expected_ipa: str = None,
         actual_ipa: str = None,
+        is_practice: bool = False,
     ):
         """Save or update TestResponse"""
         
@@ -588,7 +623,8 @@ class SpeakingService:
             response.ai_feedback = ai_feedback
             response.ai_points_earned = ai_points_earned
             response.flagged_for_review = flagged
-            response.points_earned = 0  # Wait for teacher grading
+            response.points_earned = (ai_points_earned or 0) if is_practice else 0
+            response.auto_graded = is_practice
         else:
             # Create new
             response = TestResponse(
@@ -597,8 +633,8 @@ class SpeakingService:
                 response_data=response_data,
                 audio_response_url=audio_url,
                 response_text=transcript,
-                points_earned=0,  # Wait for teacher
-                auto_graded=False,
+                points_earned=(ai_points_earned or 0) if is_practice else 0,
+                auto_graded=is_practice,
                 ai_band_score=ai_band_score,
                 ai_rubric_scores=ai_rubric_scores,
                 ai_feedback=ai_feedback,

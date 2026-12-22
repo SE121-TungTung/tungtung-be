@@ -869,7 +869,11 @@ class UserService(BaseService):
         )
 
         teacher_class_ids_stmt = select(Class.id).where(
-            assigned_class_filter,
+            or_(
+                Class.teacher_id == teacher_id,
+                Class.substitute_teacher_id == teacher_id,
+                Class.ta_id == teacher_id,
+            ),
             Class.deleted_at.is_(None),
         )
 
@@ -919,7 +923,9 @@ class UserService(BaseService):
                     Test.created_by == teacher_id,
                     Test.class_id.in_(teacher_class_ids_stmt),
                 ),
+                Test.class_id.isnot(None),
                 Test.deleted_at.is_(None),
+                TestAttempt.deleted_at.is_(None),
                 TestAttempt.status == AttemptStatus.SUBMITTED,
             )
             .count()
