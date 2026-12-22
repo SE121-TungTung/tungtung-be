@@ -210,6 +210,46 @@ async def import_test_from_file(
     return ApiResponse(data=data, message="Đã trích xuất đề thi từ file thành công.")
 
 
+@router.post(
+    "/ai/suggest-answers",
+    response_model=ApiResponse[dict],
+)
+async def suggest_test_answers(
+    payload: dict,
+    current_user=Depends(get_current_user),
+):
+    """AI suy luận đáp án đúng kèm độ tin cậy & dẫn chứng cho 1 câu hoặc cả nhóm."""
+    if current_user.role not in (
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    ):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    from app.services.test.exam_ingestion_agent import suggest_answers_for_questions
+
+    questions = payload.get("questions") or []
+    if not isinstance(questions, list) or not questions:
+        raise APIException(
+            status_code=400,
+            code="EMPTY_QUESTIONS",
+            message="Cần ít nhất 1 câu hỏi để AI gợi ý đáp án.",
+        )
+
+    suggestions = await suggest_answers_for_questions(
+        questions=questions,
+        passage_title=payload.get("passage_title"),
+        passage_content=payload.get("passage_content"),
+        group_instructions=payload.get("group_instructions"),
+        group_options=payload.get("group_options"),
+    )
+    return ApiResponse(
+        data={"suggestions": suggestions},
+        message="Đã tạo gợi ý đáp án bằng AI.",
+    )
+
+
 @router.get(
     "/grading-queue",
     response_model=ApiResponse[dict],
