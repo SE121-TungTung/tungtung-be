@@ -9,7 +9,12 @@ from app.schemas.base_schema import ApiResponse
 from app.schemas.academic.substitution import SubstitutionRequestCreate, SubstitutionRequestResponse
 from app.services.academic.substitution_service import substitution_service
 from app.models.user import User, UserRole
-from app.dependencies import get_current_active_user, get_current_teacher_or_admin, get_current_admin_user
+from app.dependencies import (
+    get_current_active_user,
+    get_current_teacher_or_admin,
+    get_current_admin_user,
+    require_any_role,
+)
 
 router = APIRouter(route_class=ResponseWrapperRoute, prefix="/substitutions", tags=["Substitutions"])
 
@@ -28,13 +33,27 @@ def create_substitution_request(
 @router.get("", response_model=ApiResponse[List[SubstitutionRequestResponse]])
 def get_substitution_requests(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_teacher_or_admin)
+    current_user: User = Depends(
+        require_any_role(
+            UserRole.TEACHER,
+            UserRole.TA,
+            UserRole.OFFICE_ADMIN,
+            UserRole.CENTER_ADMIN,
+            UserRole.SYSTEM_ADMIN,
+        )
+    ),
 ):
     """
     Get substitution requests relevant to the user.
-    Admin sees all. Teacher sees requests they made or are targeted for.
+    Admin (office/center/system) sees all. Teacher sees requests they made, are targeted for, or open requests.
+    TA sees only requests they made or are targeted for.
     """
-    role = "admin" if current_user.role in [UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN] else "teacher"
+    if current_user.role in (UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
+        role = "admin"
+    elif current_user.role == UserRole.TA:
+        role = "ta"
+    else:
+        role = "teacher"
     requests = substitution_service.get_requests(db, current_user.id, role)
     return ApiResponse(data=[SubstitutionRequestResponse.model_validate(r) for r in requests])
 
@@ -68,7 +87,13 @@ def admin_approve_substitution(
     target_substitute_id: UUID = None,
     admin_note: str = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_admin_user)
+    current_user: User = Depends(
+        require_any_role(
+            UserRole.OFFICE_ADMIN,
+            UserRole.CENTER_ADMIN,
+            UserRole.SYSTEM_ADMIN,
+        )
+    ),
 ):
     """
     Admin approves a substitution request.
@@ -82,7 +107,13 @@ def admin_reject_substitution(
     request_id: UUID,
     admin_note: str = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_admin_user)
+    current_user: User = Depends(
+        require_any_role(
+            UserRole.OFFICE_ADMIN,
+            UserRole.CENTER_ADMIN,
+            UserRole.SYSTEM_ADMIN,
+        )
+    ),
 ):
     """
     Admin rejects a substitution request.

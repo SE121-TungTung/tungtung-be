@@ -57,6 +57,25 @@ from app.services.test.speaking_random_service import speaking_random_service
 
 router = APIRouter(tags=["Tests"], prefix="/tests", route_class=ResponseWrapperRoute)
 
+def _get_managed_class_ids(db: Session, user_id: UUID) -> List[UUID]:
+    from sqlalchemy import or_
+    from app.models.academic import Class
+
+    return [
+        row[0]
+        for row in db.query(Class.id)
+        .filter(
+            Class.deleted_at.is_(None),
+            or_(
+                Class.teacher_id == user_id,
+                Class.substitute_teacher_id == user_id,
+                Class.ta_id == user_id,
+            ),
+        )
+        .all()
+    ]
+
+
 # ============================================================
 # LIST TESTS
 # ============================================================
@@ -66,16 +85,38 @@ def list_tests(
     class_id: Optional[UUID] = None,
     status: Optional[str] = None,
     skill: Optional[str] = None,
+    search: Optional[str] = None,
+    test_type: Optional[str] = None,
+    kind: Optional[str] = Query(None, description="class | practice"),
+    scope: str = Query("mine", description="mine | all (áp dụng cho Teacher/TA)"),
+    sort_by: str = Query("created_at"),
+    sort_order: str = Query("desc"),
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user)
 ):
     if current_user.role not in (
         UserRole.TEACHER,
+        UserRole.TA,
         UserRole.OFFICE_ADMIN,
         UserRole.CENTER_ADMIN,
         UserRole.SYSTEM_ADMIN,
     ):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    scope_user_id: Optional[UUID] = None
+    managed_class_ids: Optional[List[UUID]] = None
+    viewer_id: Optional[UUID] = None
+    viewer_is_staff_limited = False
+    viewer_managed_class_ids: Optional[List[UUID]] = None
+
+    if current_user.role in (UserRole.TEACHER, UserRole.TA):
+        managed = _get_managed_class_ids(db, current_user.id)
+        viewer_id = current_user.id
+        viewer_is_staff_limited = True
+        viewer_managed_class_ids = managed
+        if scope == "mine":
+            scope_user_id = current_user.id
+            managed_class_ids = managed
 
     return test_service.list_tests(
         db=db,
@@ -83,7 +124,17 @@ def list_tests(
         limit=params.limit,
         class_id=class_id,
         status=status,
-        skill=skill
+        skill=skill,
+        search=search,
+        test_type=test_type,
+        kind=kind,
+        scope_user_id=scope_user_id,
+        managed_class_ids=managed_class_ids,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        viewer_id=viewer_id,
+        viewer_is_staff_limited=viewer_is_staff_limited,
+        viewer_managed_class_ids=viewer_managed_class_ids,
     )
 @router.get("/public", response_model=PaginationResponse[StudentTestListResponse])
 def list_tests_public(
@@ -312,19 +363,7 @@ def get_grading_queue(
         )
 
     if current_user.role in (UserRole.TEACHER, UserRole.TA):
-        managed_class_ids = [
-            row[0]
-            for row in db.query(Class.id)
-            .filter(
-                Class.deleted_at.is_(None),
-                or_(
-                    Class.teacher_id == current_user.id,
-                    Class.substitute_teacher_id == current_user.id,
-                    Class.ta_id == current_user.id,
-                ),
-            )
-            .all()
-        ]
+        managed_class_ids = _get_managed_class_ids(db, current_user.id)
         if managed_class_ids:
             scope_query = scope_query.filter(
                 or_(Test.created_by == current_user.id, Test.class_id.in_(managed_class_ids))
@@ -475,6 +514,39 @@ def get_grading_queue(
             "filter_options": filter_options,
         }
     )
+
+
+@router.get(
+    "/manage/overview",
+    response_model=ApiResponse[dict],
+)
+def get_manage_overview(
+    scope: str = Query("mine", description="mine | all (áp dụng cho Teacher/TA)"),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Dashboard KPI tổng hợp cho trang quản lý đề thi (Teacher/TA/Admin)."""
+    if current_user.role not in (
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.OFFICE_ADMIN,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    ):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    scope_user_id: Optional[UUID] = None
+    managed_class_ids: Optional[List[UUID]] = None
+    if current_user.role in (UserRole.TEACHER, UserRole.TA) and scope == "mine":
+        scope_user_id = current_user.id
+        managed_class_ids = _get_managed_class_ids(db, current_user.id)
+
+    data = test_service.get_manage_overview(
+        db=db,
+        scope_user_id=scope_user_id,
+        managed_class_ids=managed_class_ids,
+    )
+    return ApiResponse(data=data)
 
 
 # ============================================================

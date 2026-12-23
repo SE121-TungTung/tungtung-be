@@ -1090,7 +1090,11 @@ class AttemptService:
             is_authorized = (test.created_by == user_id)
             if not is_authorized and test.class_id:
                 cls = db.query(Class).filter(Class.id == test.class_id).first()
-                if cls and (cls.teacher_id == user_id or cls.substitute_teacher_id == user_id):
+                if cls and (
+                    cls.teacher_id == user_id
+                    or cls.substitute_teacher_id == user_id
+                    or cls.ta_id == user_id
+                ):
                     is_authorized = True
             if not is_authorized:
                 raise APIException(

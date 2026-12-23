@@ -181,6 +181,22 @@ class TeacherTestListResponse(TestListBase):
     """Schema dành cho API get list của Teacher/Admin"""
     pending_attempts_count: int = 0
     total_attempts_count: int = 0
+    class_id: Optional[UUID4] = None
+    class_name: Optional[str] = None
+    created_by_id: Optional[UUID4] = None
+    created_by_name: Optional[str] = None
+    updated_at: Optional[datetime] = None
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
+    total_points: float = 0.0
+    graded_attempts_count: int = 0
+    in_progress_attempts_count: int = 0
+    unique_students_count: int = 0
+    avg_percentage: Optional[float] = None
+    pass_rate: Optional[float] = None
+    last_attempt_at: Optional[datetime] = None
+    skills: List[str] = []
+    can_manage: bool = True
 
 
 class StudentTestListResponse(TestListBase):

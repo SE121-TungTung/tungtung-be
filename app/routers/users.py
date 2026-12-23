@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from app.core.database import get_db
 from app.dependencies import get_current_active_user, get_current_admin_user, get_current_user, CommonQueryParams, require_any_role, require_role
-from app.schemas.system.user import UserResponse, UserCreate, UserUpdate, UserPasswordUpdate, UserListResponse, BulkImportRequest, UserUpdateForm, ClassWithMembersResponse, TargetBandRequest
+from app.schemas.system.user import UserResponse, UserCreate, UserUpdate, UserPasswordUpdate, UserListResponse, BulkImportRequest, UserUpdateForm, ClassWithMembersResponse, TargetBandRequest, TeacherDirectoryItem
 from app.services.system.user_service import user_service
 from app.models.user import User, UserRole, UserStatus
 from app.models.academic import ClassEnrollment, Class
@@ -233,6 +233,45 @@ async def get_user_overview(
     """Get user overview statistics (adapts to student, teacher, or admin)"""
     data = user_service.get_user_overview(db, current_user=current_user)
     return ApiResponse(data=data)
+
+@router.get("/teachers", response_model=ApiResponse[List[TeacherDirectoryItem]])
+async def list_teacher_directory(
+    search: Optional[str] = Query(None, description="Search teachers by name or email"),
+    limit: int = Query(100, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_any_role(
+            UserRole.TEACHER,
+            UserRole.TA,
+            UserRole.OFFICE_ADMIN,
+            UserRole.CENTER_ADMIN,
+            UserRole.SYSTEM_ADMIN,
+        )
+    ),
+):
+    """Minimal active teacher directory for teaching workflows (e.g. substitution requests)."""
+    query = db.query(User).filter(
+        User.deleted_at.is_(None),
+        User.role == UserRole.TEACHER,
+        User.status == UserStatus.ACTIVE,
+    )
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                User.first_name.ilike(term),
+                User.last_name.ilike(term),
+                User.email.ilike(term),
+            )
+        )
+    teachers = (
+        query.order_by(User.first_name, User.last_name)
+        .limit(limit)
+        .all()
+    )
+    return ApiResponse(
+        data=[TeacherDirectoryItem.model_validate(u, from_attributes=True) for u in teachers]
+    )
 
 @router.get("/{user_id}", response_model=ApiResponse[UserResponse])
 async def get_user(

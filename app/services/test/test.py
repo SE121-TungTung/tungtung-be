@@ -1,10 +1,10 @@
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, case, cast
+from sqlalchemy import func, case, cast, distinct, or_
 from sqlalchemy.dialects.postgresql import JSONB
 from uuid import UUID
 from fastapi import HTTPException, UploadFile
-from typing import Optional, List, Dict, Any
-from datetime import datetime, timezone
+from typing import Optional, List, Dict, Any, Tuple
+from datetime import datetime, timezone, timedelta
 import json
 import logging
 import math
@@ -49,6 +49,75 @@ from app.models.test import (
     SkillArea
 )
 from app.models.file_upload import UploadType, AccessLevel
+
+
+ALLOWED_TEST_LIST_SORTS = {
+    "created_at",
+    "updated_at",
+    "title",
+    "status",
+    "total_attempts",
+    "pending",
+    "avg_score",
+    "last_attempt_at",
+}
+
+
+def normalize_test_list_sort(sort_by: Optional[str], sort_order: Optional[str]) -> Tuple[str, bool]:
+    key = (sort_by or "created_at").strip().lower()
+    if key not in ALLOWED_TEST_LIST_SORTS:
+        key = "created_at"
+    is_desc = (sort_order or "desc").strip().lower() != "asc"
+    return key, is_desc
+
+
+def compute_pass_rate(graded_count: int, passed_count: int) -> Optional[float]:
+    if not graded_count or graded_count <= 0:
+        return None
+    return round((passed_count / graded_count) * 100.0, 1)
+
+
+def compute_can_manage(
+    created_by: Optional[UUID],
+    class_id: Optional[UUID],
+    viewer_id: Optional[UUID],
+    managed_class_ids: Optional[List[UUID]],
+    is_staff_limited: bool,
+) -> bool:
+    if not is_staff_limited:
+        return True
+    if viewer_id is not None and created_by == viewer_id:
+        return True
+    if class_id is not None and managed_class_ids and class_id in managed_class_ids:
+        return True
+    return False
+
+
+def _extract_unique_skills(sections: List[Any]) -> List[str]:
+    seen = set()
+    ordered: List[str] = []
+    for sec in sorted(sections, key=lambda s: getattr(s, "order_number", 0) or 0):
+        raw = getattr(sec, "skill_area", None)
+        if not raw:
+            continue
+        val = raw.value if hasattr(raw, "value") else str(raw)
+        if val not in seen:
+            seen.add(val)
+            ordered.append(val)
+    return ordered
+
+
+def _apply_test_scope(query, scope_user_id: Optional[UUID], managed_class_ids: Optional[List[UUID]]):
+    if not scope_user_id:
+        return query
+    if managed_class_ids:
+        return query.filter(
+            or_(
+                Test.created_by == scope_user_id,
+                Test.class_id.in_(managed_class_ids),
+            )
+        )
+    return query.filter(Test.created_by == scope_user_id)
 
 
 OBJECTIVE_EXPLANATION_TYPES = {
@@ -977,15 +1046,35 @@ class TestService:
         limit: int = 20,
         class_id: Optional[UUID] = None,
         status: Optional[str] = None,
-        skill: Optional[str] = None
+        skill: Optional[str] = None,
+        search: Optional[str] = None,
+        test_type: Optional[str] = None,
+        kind: Optional[str] = None,
+        scope_user_id: Optional[UUID] = None,
+        managed_class_ids: Optional[List[UUID]] = None,
+        sort_by: str = "created_at",
+        sort_order: str = "desc",
+        viewer_id: Optional[UUID] = None,
+        viewer_is_staff_limited: bool = False,
+        viewer_managed_class_ids: Optional[List[UUID]] = None,
     ):
         try:
             # 1. BASE QUERY
             base_query = db.query(Test).filter(Test.deleted_at.is_(None))
+            base_query = _apply_test_scope(base_query, scope_user_id, managed_class_ids)
+
             if class_id:
                 base_query = base_query.filter(Test.class_id == class_id)
             if status:
                 base_query = base_query.filter(Test.status == status)
+            if test_type:
+                base_query = base_query.filter(Test.test_type == test_type)
+            if kind == "class":
+                base_query = base_query.filter(Test.class_id.isnot(None))
+            elif kind == "practice":
+                base_query = base_query.filter(Test.class_id.is_(None))
+            if search and search.strip():
+                base_query = base_query.filter(Test.title.ilike(f"%{search.strip()}%"))
             if skill:
                 base_query = base_query.filter(
                     Test.id.in_(
@@ -996,96 +1085,368 @@ class TestService:
 
             # 2. TOTAL COUNT
             total = base_query.count()
-            
+
             # Tính toán phân trang
             page = (skip // limit) + 1 if limit > 0 else 1
             total_pages = math.ceil(total / limit) if limit > 0 else 1
 
-            # Khởi tạo Metadata chuẩn
             meta = PaginationMetadata(
                 page=page,
                 limit=limit,
                 total=total,
-                total_pages=total_pages
+                total_pages=total_pages,
             )
 
-            # 3. DATA QUERY
-            tests = (
-                base_query
-                .options(
-                    joinedload(Test.sections),
-                    joinedload(Test.questions)
+            if total == 0:
+                return PaginationResponse(data=[], meta=meta)
+
+            # 3. ATTEMPT AGGREGATE SUBQUERY (for sorting + stats)
+            attempt_agg = (
+                db.query(
+                    TestAttempt.test_id.label("agg_test_id"),
+                    func.count(TestAttempt.id).label("total_attempts"),
+                    func.sum(
+                        case((TestAttempt.status == AttemptStatus.SUBMITTED, 1), else_=0)
+                    ).label("pending_attempts"),
+                    func.sum(
+                        case((TestAttempt.status == AttemptStatus.GRADED, 1), else_=0)
+                    ).label("graded_attempts"),
+                    func.sum(
+                        case((TestAttempt.status == AttemptStatus.IN_PROGRESS, 1), else_=0)
+                    ).label("in_progress_attempts"),
+                    func.count(distinct(TestAttempt.student_id)).label("unique_students"),
+                    func.avg(
+                        case(
+                            (TestAttempt.status == AttemptStatus.GRADED, TestAttempt.percentage_score),
+                            else_=None,
+                        )
+                    ).label("avg_percentage"),
+                    func.sum(
+                        case(
+                            (
+                                (TestAttempt.status == AttemptStatus.GRADED)
+                                & (TestAttempt.passed.is_(True)),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ).label("passed_attempts"),
+                    func.max(
+                        func.coalesce(TestAttempt.submitted_at, TestAttempt.started_at)
+                    ).label("last_attempt_at"),
                 )
-                .order_by(Test.created_at.desc())
+                .filter(TestAttempt.deleted_at.is_(None))
+                .group_by(TestAttempt.test_id)
+                .subquery()
+            )
+
+            sort_key, is_desc = normalize_test_list_sort(sort_by, sort_order)
+            sort_columns = {
+                "created_at": Test.created_at,
+                "updated_at": Test.updated_at,
+                "title": Test.title,
+                "status": Test.status,
+                "total_attempts": func.coalesce(attempt_agg.c.total_attempts, 0),
+                "pending": func.coalesce(attempt_agg.c.pending_attempts, 0),
+                "avg_score": attempt_agg.c.avg_percentage,
+                "last_attempt_at": attempt_agg.c.last_attempt_at,
+            }
+            sort_col = sort_columns[sort_key]
+            order_expr = (
+                sort_col.desc().nullslast() if is_desc else sort_col.asc().nullslast()
+            )
+
+            # 4. FETCH ORDERED PAGE OF TEST IDS + AGG STATS
+            id_rows = (
+                base_query.with_entities(
+                    Test.id,
+                    func.coalesce(attempt_agg.c.total_attempts, 0).label("total_attempts"),
+                    func.coalesce(attempt_agg.c.pending_attempts, 0).label("pending_attempts"),
+                    func.coalesce(attempt_agg.c.graded_attempts, 0).label("graded_attempts"),
+                    func.coalesce(attempt_agg.c.in_progress_attempts, 0).label("in_progress_attempts"),
+                    func.coalesce(attempt_agg.c.unique_students, 0).label("unique_students"),
+                    attempt_agg.c.avg_percentage.label("avg_percentage"),
+                    func.coalesce(attempt_agg.c.passed_attempts, 0).label("passed_attempts"),
+                    attempt_agg.c.last_attempt_at.label("last_attempt_at"),
+                )
+                .outerjoin(attempt_agg, attempt_agg.c.agg_test_id == Test.id)
+                .order_by(order_expr, Test.created_at.desc())
                 .offset(skip)
                 .limit(limit)
                 .all()
             )
 
-            # --- SỬA CHỖ NÀY: Trả về PaginationResponse nếu rỗng ---
-            if not tests:
+            if not id_rows:
                 return PaginationResponse(data=[], meta=meta)
 
-            test_ids = [t.id for t in tests]
-
-            # 4. BATCH ATTEMPT STATS (Giữ nguyên)
-            attempt_rows = (
-                db.query(
-                    TestAttempt.test_id,
-                    func.count(TestAttempt.id).label("total_attempts"),
-                    func.sum(
-                        case(
-                            (TestAttempt.status == AttemptStatus.SUBMITTED, 1),
-                            else_=0
-                        )
-                    ).label("pending_attempts")
-                )
-                .filter(TestAttempt.test_id.in_(test_ids))
-                .group_by(TestAttempt.test_id)
-                .all()
-            )
-
-            attempts_map = {
-                r.test_id: {
-                    "total": r.total_attempts,
-                    "pending": r.pending_attempts or 0
+            ordered_ids = [r[0] for r in id_rows]
+            stats_map = {
+                r[0]: {
+                    "total": int(r.total_attempts or 0),
+                    "pending": int(r.pending_attempts or 0),
+                    "graded": int(r.graded_attempts or 0),
+                    "in_progress": int(r.in_progress_attempts or 0),
+                    "unique_students": int(r.unique_students or 0),
+                    "avg_percentage": (
+                        round(float(r.avg_percentage), 1)
+                        if r.avg_percentage is not None
+                        else None
+                    ),
+                    "passed": int(r.passed_attempts or 0),
+                    "last_attempt_at": r.last_attempt_at,
                 }
-                for r in attempt_rows
+                for r in id_rows
             }
 
-            # 5. BUILD RESPONSE
+            tests = (
+                db.query(Test)
+                .options(
+                    joinedload(Test.sections),
+                    joinedload(Test.questions),
+                )
+                .filter(Test.id.in_(ordered_ids))
+                .all()
+            )
+            test_by_id = {t.id: t for t in tests}
+
+            # Batch lookup class names & creator names (avoid N+1)
+            from app.models.academic import Class
+            from app.models.user import User
+
+            class_ids = {t.class_id for t in tests if t.class_id}
+            class_name_map: Dict[UUID, str] = {}
+            if class_ids:
+                class_name_map = {
+                    cid: cname
+                    for cid, cname in db.query(Class.id, Class.name)
+                    .filter(Class.id.in_(class_ids))
+                    .all()
+                }
+
+            creator_ids = {t.created_by for t in tests if t.created_by}
+            creator_name_map: Dict[UUID, str] = {}
+            if creator_ids:
+                for uid, first_name, last_name, email in (
+                    db.query(User.id, User.first_name, User.last_name, User.email)
+                    .filter(User.id.in_(creator_ids))
+                    .all()
+                ):
+                    full = f"{first_name or ''} {last_name or ''}".strip()
+                    creator_name_map[uid] = full or (email.split("@")[0] if email else "")
+
+            # 5. BUILD RESPONSE (preserving ordered_ids order)
             results = []
-            for test in tests:
+            for tid in ordered_ids:
+                test = test_by_id.get(tid)
+                if not test:
+                    continue
+                skills = _extract_unique_skills(test.sections)
                 skill_area = (
                     test.sections[0].skill_area
                     if test.sections
                     else SkillArea.READING
                 )
-                attempt_info = attempts_map.get(test.id, {"total": 0, "pending": 0})
+                st = stats_map[tid]
+                results.append(
+                    TeacherTestListResponse(
+                        id=test.id,
+                        title=test.title,
+                        description=test.description,
+                        skill=skill_area,
+                        skills=skills,
+                        difficulty=DifficultyLevel.MEDIUM,
+                        test_type=(
+                            test.test_type.value
+                            if hasattr(test.test_type, "value")
+                            else test.test_type
+                        ),
+                        duration_minutes=test.time_limit_minutes or 0,
+                        total_questions=len(test.questions),
+                        total_points=float(test.total_points or 0),
+                        created_at=test.created_at,
+                        updated_at=test.updated_at,
+                        start_time=test.start_time,
+                        end_time=test.end_time,
+                        status=(
+                            test.status.value
+                            if hasattr(test.status, "value")
+                            else test.status
+                        ),
+                        class_id=test.class_id,
+                        class_name=class_name_map.get(test.class_id) if test.class_id else None,
+                        created_by_id=test.created_by,
+                        created_by_name=creator_name_map.get(test.created_by) if test.created_by else None,
+                        pending_attempts_count=st["pending"],
+                        total_attempts_count=st["total"],
+                        graded_attempts_count=st["graded"],
+                        in_progress_attempts_count=st["in_progress"],
+                        unique_students_count=st["unique_students"],
+                        avg_percentage=st["avg_percentage"],
+                        pass_rate=compute_pass_rate(st["graded"], st["passed"]),
+                        last_attempt_at=st["last_attempt_at"],
+                        can_manage=compute_can_manage(
+                            created_by=test.created_by,
+                            class_id=test.class_id,
+                            viewer_id=viewer_id,
+                            managed_class_ids=viewer_managed_class_ids,
+                            is_staff_limited=viewer_is_staff_limited,
+                        ),
+                    )
+                )
 
-                results.append(TeacherTestListResponse(
-                    id=test.id,
-                    title=test.title,
-                    description=test.description,
-                    skill=skill_area,
-                    difficulty=DifficultyLevel.MEDIUM,
-                    test_type=test.test_type.value if hasattr(test.test_type, 'value') else test.test_type,
-                    duration_minutes=test.time_limit_minutes or 0,
-                    total_questions=len(test.questions),
-                    created_at=test.created_at,
-                    status=test.status.value if hasattr(test.status, 'value') else test.status,
-                    
-                    pending_attempts_count=attempt_info["pending"],
-                    total_attempts_count=attempt_info["total"],
-                ))
-
-            return PaginationResponse(
-                data=results,
-                meta=meta
-            )
+            return PaginationResponse(data=results, meta=meta)
 
         except Exception as e:
+            logger.exception("Error listing tests for teacher/admin: %s", e)
             raise APIException(status_code=500, code="LIST_TESTS_ERROR", message=None)
+
+    def get_manage_overview(
+        self,
+        db: Session,
+        scope_user_id: Optional[UUID] = None,
+        managed_class_ids: Optional[List[UUID]] = None,
+    ) -> Dict[str, Any]:
+        """Dashboard KPI tổng hợp cho trang quản lý đề thi của Giáo viên/TA/Admin."""
+        now = datetime.now(timezone.utc)
+        seven_days_ago = now - timedelta(days=7)
+        three_days_later = now + timedelta(days=3)
+
+        scoped_tests = db.query(Test).filter(Test.deleted_at.is_(None))
+        scoped_tests = _apply_test_scope(scoped_tests, scope_user_id, managed_class_ids)
+
+        status_rows = (
+            scoped_tests.with_entities(Test.status, func.count(Test.id))
+            .group_by(Test.status)
+            .all()
+        )
+        status_counts: Dict[str, int] = {}
+        for st_val, cnt in status_rows:
+            key = st_val.value if hasattr(st_val, "value") else str(st_val)
+            status_counts[key] = int(cnt or 0)
+
+        total_tests = sum(status_counts.values())
+        class_tests = scoped_tests.filter(Test.class_id.isnot(None)).count()
+        practice_tests = max(0, total_tests - class_tests)
+
+        scoped_test_ids_subq = scoped_tests.with_entities(Test.id).subquery()
+
+        attempt_base = db.query(TestAttempt).filter(
+            TestAttempt.deleted_at.is_(None),
+            TestAttempt.test_id.in_(db.query(scoped_test_ids_subq.c.id)),
+        )
+
+        agg_row = attempt_base.with_entities(
+            func.count(TestAttempt.id).label("total"),
+            func.sum(
+                case((TestAttempt.started_at >= seven_days_ago, 1), else_=0)
+            ).label("last_7_days"),
+            func.sum(
+                case((TestAttempt.status == AttemptStatus.SUBMITTED, 1), else_=0)
+            ).label("pending_grading"),
+            func.sum(
+                case((TestAttempt.status == AttemptStatus.GRADED, 1), else_=0)
+            ).label("graded"),
+            func.sum(
+                case((TestAttempt.status == AttemptStatus.IN_PROGRESS, 1), else_=0)
+            ).label("in_progress"),
+            func.count(distinct(TestAttempt.student_id)).label("unique_students"),
+            func.avg(
+                case(
+                    (TestAttempt.status == AttemptStatus.GRADED, TestAttempt.percentage_score),
+                    else_=None,
+                )
+            ).label("avg_percentage"),
+            func.sum(
+                case(
+                    (
+                        (TestAttempt.status == AttemptStatus.GRADED)
+                        & (TestAttempt.passed.is_(True)),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("passed"),
+        ).first()
+
+        graded_cnt = int((agg_row.graded if agg_row else 0) or 0)
+        passed_cnt = int((agg_row.passed if agg_row else 0) or 0)
+        avg_pct = (
+            round(float(agg_row.avg_percentage), 1)
+            if agg_row and agg_row.avg_percentage is not None
+            else None
+        )
+
+        top_rows = (
+            scoped_tests.with_entities(
+                Test.id,
+                Test.title,
+                func.count(TestAttempt.id).label("total_attempts"),
+            )
+            .join(
+                TestAttempt,
+                (TestAttempt.test_id == Test.id) & (TestAttempt.deleted_at.is_(None)),
+            )
+            .group_by(Test.id, Test.title)
+            .order_by(func.count(TestAttempt.id).desc(), Test.created_at.desc())
+            .limit(5)
+            .all()
+        )
+
+        drafts_older_than_7_days = scoped_tests.filter(
+            Test.status == TestStatus.DRAFT,
+            Test.created_at < seven_days_ago,
+        ).count()
+
+        tests_with_attempts_subq = (
+            attempt_base.with_entities(TestAttempt.test_id).distinct().subquery()
+        )
+        published_without_attempts = scoped_tests.filter(
+            Test.status.in_([TestStatus.PUBLISHED, TestStatus.ACTIVE]),
+            ~Test.id.in_(db.query(tests_with_attempts_subq.c.test_id)),
+        ).count()
+
+        closing_within_3_days = scoped_tests.filter(
+            Test.status.in_([TestStatus.PUBLISHED, TestStatus.ACTIVE]),
+            Test.end_time.isnot(None),
+            Test.end_time >= now,
+            Test.end_time <= three_days_later,
+        ).count()
+
+        return {
+            "tests": {
+                "total": total_tests,
+                "draft": status_counts.get("draft", 0),
+                "published": status_counts.get("published", 0),
+                "active": status_counts.get("active", 0),
+                "closed": status_counts.get("closed", 0),
+                "archived": status_counts.get("archived", 0),
+                "class_tests": class_tests,
+                "practice_tests": practice_tests,
+            },
+            "attempts": {
+                "total": int((agg_row.total if agg_row else 0) or 0),
+                "last_7_days": int((agg_row.last_7_days if agg_row else 0) or 0),
+                "pending_grading": int((agg_row.pending_grading if agg_row else 0) or 0),
+                "graded": graded_cnt,
+                "in_progress": int((agg_row.in_progress if agg_row else 0) or 0),
+                "unique_students": int((agg_row.unique_students if agg_row else 0) or 0),
+                "avg_percentage": avg_pct,
+                "pass_rate": compute_pass_rate(graded_cnt, passed_cnt),
+            },
+            "top_tests": [
+                {
+                    "id": str(tid),
+                    "title": title,
+                    "total_attempts": int(cnt or 0),
+                }
+                for tid, title, cnt in top_rows
+            ],
+            "needs_attention": {
+                "drafts_older_than_7_days": drafts_older_than_7_days,
+                "published_without_attempts": published_without_attempts,
+                "closing_within_3_days": closing_within_3_days,
+            },
+        }
 
 
     def list_tests_for_student(

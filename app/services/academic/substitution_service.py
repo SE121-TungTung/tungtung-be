@@ -102,6 +102,12 @@ class SubstitutionService:
                 (SubstitutionRequest.target_substitute_id == user_id) |
                 (SubstitutionRequest.target_substitute_id == None) # Open requests
             )
+        elif role == "ta":
+            # TA only sees requests they created or are explicitly targeted for
+            query = query.filter(
+                (SubstitutionRequest.requesting_teacher_id == user_id) |
+                (SubstitutionRequest.target_substitute_id == user_id)
+            )
         # Admin can see all
         return query.order_by(SubstitutionRequest.created_at.desc()).all()
 

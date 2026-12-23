@@ -96,6 +96,21 @@ class UserMiniResponse(BaseModel):
         }
     }
 
+
+class TeacherDirectoryItem(BaseModel):
+    id: UUID
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    email: str
+    avatar_url: Optional[str] = None
+
+    model_config = {
+        "from_attributes": True,
+        "json_encoders": {
+            UUID: str
+        }
+    }
+
 class ClassSessionResponse(BaseModel):
     id: UUID
     class_id: UUID

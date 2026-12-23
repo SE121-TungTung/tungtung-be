@@ -197,7 +197,13 @@ def test_list_tests_filters(mock_db_session):
     t1.questions = [MagicMock(), MagicMock()] # 2 questions
     t1.test_type = TestType.QUIZ
     t1.time_limit_minutes = 30
+    t1.total_points = 10.0
     t1.created_at = datetime.now()
+    t1.updated_at = None
+    t1.start_time = None
+    t1.end_time = None
+    t1.class_id = None
+    t1.created_by = None
     t1.status = TestStatus.PUBLISHED
 
     t2 = MagicMock(spec=Test)
@@ -208,36 +214,80 @@ def test_list_tests_filters(mock_db_session):
     t2.questions = []
     t2.test_type = None
     t2.time_limit_minutes = None
+    t2.total_points = 0.0
     t2.created_at = datetime.now()
+    t2.updated_at = None
+    t2.start_time = None
+    t2.end_time = None
+    t2.class_id = None
+    t2.created_by = None
     t2.status = TestStatus.DRAFT
-    
-    mock_query = mock_db_session.query.return_value
-    # Setup chaining mocks
-    mock_query.filter.return_value = mock_query
-    mock_query.join.return_value = mock_query
-    mock_query.distinct.return_value = mock_query
-    mock_query.options.return_value = mock_query
-    mock_query.order_by.return_value = mock_query
-    mock_query.offset.return_value = mock_query
-    mock_query.limit.return_value = mock_query
-    mock_query.all.return_value = [t1, t2]
-    mock_query.count.return_value = 2
+
+    row1 = MagicMock(
+        total_attempts=4,
+        pending_attempts=1,
+        graded_attempts=2,
+        in_progress_attempts=1,
+        unique_students=3,
+        avg_percentage=75.0,
+        passed_attempts=2,
+        last_attempt_at=None,
+    )
+    row1.__getitem__ = lambda self, idx: t1.id
+    row2 = MagicMock(
+        total_attempts=0,
+        pending_attempts=0,
+        graded_attempts=0,
+        in_progress_attempts=0,
+        unique_students=0,
+        avg_percentage=None,
+        passed_attempts=0,
+        last_attempt_at=None,
+    )
+    row2.__getitem__ = lambda self, idx: t2.id
+
+    base_q = MagicMock()
+    base_q.filter.return_value = base_q
+    base_q.count.return_value = 2
+
+    id_q = MagicMock()
+    id_q.outerjoin.return_value = id_q
+    id_q.order_by.return_value = id_q
+    id_q.offset.return_value = id_q
+    id_q.limit.return_value = id_q
+    id_q.all.return_value = [row1, row2]
+    base_q.with_entities.return_value = id_q
+
+    subq = MagicMock()
+    subq.filter.return_value = subq
+    subq.group_by.return_value = subq
+    subq.subquery.return_value = MagicMock()
+
+    tests_q = MagicMock()
+    tests_q.options.return_value = tests_q
+    tests_q.filter.return_value = tests_q
+    tests_q.all.return_value = [t1, t2]
+
+    mock_db_session.query.side_effect = [base_q, subq, subq, tests_q]
 
     # --- Act ---
     result = test_service.list_tests(
-        db=mock_db_session, 
-        status=TestStatus.PUBLISHED.value, 
-        skill=SkillArea.READING.value
+        db=mock_db_session,
+        status=TestStatus.PUBLISHED.value,
+        skill=SkillArea.READING.value,
     )
 
     # --- Assert ---
     assert result.meta.total == 2
     assert len(result.data) == 2
+    assert result.data[0].total_attempts_count == 4
+    assert result.data[0].pass_rate == 100.0
+    assert len(result.data) == 2
     assert result.data[0].title == "Test 1"
     assert result.data[0].total_questions == 2
-    
+
     # Verify filters were called
-    assert mock_query.filter.call_count >= 1
+    assert base_q.filter.call_count >= 1
 
 # ==========================================
 # 4. TEST GET SUMMARY
