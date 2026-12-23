@@ -315,4 +315,8 @@ class SolverResult:
     u_room: float = 0.0
     f_room: float = 0.0
     population_updated_by_cpsat: bool = False
+    callback_eval_s: Optional[float] = None
+    z_ga_init: Optional[float] = None
+    z_cpsat: Optional[float] = None
+    sel_calls: List[Dict[str, Any]] = field(default_factory=list)
     trace: List[Dict[str, Any]] = field(default_factory=list)

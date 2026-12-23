@@ -128,7 +128,9 @@ def validate_hard_constraints(
             allowed_days = set(WEEKLY_PATTERN_DAYS[cls.weekly_pattern])
 
         start_minutes_seen: Set[int] = set()
+        sessions_per_day: Dict[date, int] = defaultdict(int)
         for a in cls_assigns:
+            sessions_per_day[a.session_date] += 1
             # Duration check in flexible mode
             if op_hours.scheduling_mode == "flexible":
                 dur = a.end_minute - a.start_minute
@@ -146,6 +148,16 @@ def validate_hard_constraints(
                     class_id=str(cid),
                 )
             start_minutes_seen.add(a.start_minute)
+
+        if cls.sessions_per_week <= 7:
+            for d_day, d_cnt in sessions_per_day.items():
+                if d_cnt > 1:
+                    for _ in range(d_cnt - 1):
+                        add_v(
+                            "HC2",
+                            f"Class {cls.class_name} has {d_cnt} > 1 sessions on {d_day}",
+                            class_id=str(cid),
+                        )
 
         if cls.enforce_same_start_time and len(start_minutes_seen) > 1:
             add_v(

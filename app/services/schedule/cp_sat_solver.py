@@ -327,6 +327,7 @@ class CPSATScheduleSolver:
         class_type_terms: Dict[Tuple[UUID, str], List[cp_model.IntVar]] = defaultdict(list)
         class_day_vars: Dict[Tuple[UUID, date], List[cp_model.IntVar]] = defaultdict(list)
         class_start_vars: Dict[Tuple[UUID, int], List[cp_model.IntVar]] = defaultdict(list)
+        fixed_class_start_minute: Dict[UUID, int] = {}
         teacher_day_active_vars: Dict[Tuple[UUID, date], List[cp_model.IntVar]] = defaultdict(list)
 
         session_bundles: List[Dict[str, Any]] = []
@@ -375,6 +376,8 @@ class CPSATScheduleSolver:
                 t_type = t_obj.teacher_type if t_obj else "local"
                 class_type_terms[(cid, t_type)].append(x)
                 class_day_vars[(cid, fa.session_date)].append(x)
+                if cls.enforce_same_start_time and cid not in fixed_class_start_minute:
+                    fixed_class_start_minute[cid] = fa.start_minute
                 teacher_day_active_vars[(fa.teacher_id, fa.session_date)].append(x)
                 fixed_records.append(fa)
                 continue
@@ -590,7 +593,13 @@ class CPSATScheduleSolver:
             if not cls.enforce_same_start_time:
                 continue
             starts_for_cls = [sm for (c_id, sm) in class_start_vars if c_id == cid]
-            if len(starts_for_cls) > 1:
+            if cid in fixed_class_start_minute:
+                req_sm = fixed_class_start_minute[cid]
+                for sm in starts_for_cls:
+                    if sm != req_sm:
+                        for xv in class_start_vars[(cid, sm)]:
+                            model.Add(xv == 0)
+            elif len(starts_for_cls) > 1:
                 chosen_start_bools = []
                 for sm in starts_for_cls:
                     b = model.NewBoolVar(f"same_start_{cid}_{sm}")
@@ -769,42 +778,58 @@ class CPSATScheduleSolver:
             assignments, self.rooms, self.classes, self.op_hours, self.date_range
         )
 
-        # K-A12: Build anytime trace
+        # BUG-06 & LOG-01: Evaluate z_full for every held solution in raw_points, measure eval time
         trace: List[Dict[str, Any]] = []
         raw_pts = cb.raw_points
+        t_cb_eval0 = _time.perf_counter()
         if raw_pts:
-            n_pts = len(raw_pts)
-            if n_pts <= 25:
-                eval_indices = set(range(n_pts))
-            else:
-                eval_indices = {0, n_pts - 1}
-                for k in range(1, 11):
-                    eval_indices.add(int(round(k * (n_pts - 1) / 11)))
-            for idx_pt, pt in enumerate(raw_pts):
-                if idx_pt in eval_indices and pt["assignments"] is not None:
+            for pt in raw_pts:
+                zp = round(pt["obj_internal"], 6)
+                if pt["assignments"] is not None:
                     pt_bd = evaluate_soft_objective(
                         pt["assignments"], self.teachers, self.rooms, self.classes, self.config, self.op_hours
                     )
+                    zf = round(pt_bd.z_total, 6)
                     trace.append({
                         "t_s": pt["t_s"],
-                        "Z": round(pt_bd.z_total, 6),
+                        "Z": zf,
+                        "z_full": zf,
+                        "z_partial": zp,
                         "phase": "cpsat",
                         "evaluated": True,
                     })
                 else:
                     trace.append({
                         "t_s": pt["t_s"],
-                        "Z": round(pt["obj_internal"], 6),
+                        "Z": zp,
+                        "z_full": None,
+                        "z_partial": zp,
                         "phase": "cpsat",
                         "evaluated": False,
                     })
+        callback_eval_s = _time.perf_counter() - t_cb_eval0
 
         final_t = round(runtime_cpsat, 4)
         final_z = round(bd.z_total, 6)
+        final_zp = round(float(solver.ObjectiveValue()) / OBJ_SCALE, 6)
         if not trace:
-            trace.append({"t_s": final_t, "Z": final_z, "phase": "cpsat", "evaluated": True})
+            trace.append({
+                "t_s": final_t,
+                "Z": final_z,
+                "z_full": final_z,
+                "z_partial": final_zp,
+                "phase": "cpsat",
+                "evaluated": True,
+            })
         else:
-            trace[-1] = {"t_s": max(trace[-1]["t_s"], final_t), "Z": final_z, "phase": "cpsat", "evaluated": True}
+            trace[-1] = {
+                "t_s": max(trace[-1]["t_s"], final_t),
+                "Z": final_z,
+                "z_full": final_z,
+                "z_partial": final_zp,
+                "phase": "cpsat",
+                "evaluated": True,
+            }
 
         obj_val = solver.ObjectiveValue()
         best_bound = solver.BestObjectiveBound()
@@ -836,6 +861,7 @@ class CPSATScheduleSolver:
             a_room=rm["A_room"],
             u_room=rm["U_room"],
             f_room=rm["F_room"],
+            callback_eval_s=round(callback_eval_s, 4),
             trace=trace,
         )
 

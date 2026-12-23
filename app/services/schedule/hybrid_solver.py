@@ -28,6 +28,7 @@ from app.services.schedule.evaluator import evaluate_room_metrics, evaluate_soft
 from app.services.schedule.ga_csop import (
     _build_date_list,
     _create_csop_individual,
+    _eligible_date_starts_for_class,
     _eligible_dates_for_class,
     _eligible_rooms_for_class,
     _evaluate_csop_individual,
@@ -113,6 +114,9 @@ def run_hybrid_seq(
     runtime_total = _time.perf_counter() - t_total_start
     unused_time = max(0.0, total_budget - runtime_total)
 
+    z_ga_init = round(ga_res.objective_z, 6) if hint_used else None
+    z_cpsat = round(cp_res.objective_z, 6) if cp_res.solver_status in ("OPTIMAL", "FEASIBLE") else None
+
     # Feasible-only fallback
     if cp_res.solver_status in ("OPTIMAL", "FEASIBLE") and cp_res.hard_violations == 0:
         ttff = ga_res.time_to_first_feasible
@@ -123,6 +127,8 @@ def run_hybrid_seq(
             merged_trace.append({
                 "t_s": round(runtime_ga + pt["t_s"], 4),
                 "Z": pt["Z"],
+                "z_full": pt.get("z_full"),
+                "z_partial": pt.get("z_partial"),
                 "phase": "cpsat",
                 "evaluated": pt.get("evaluated", True),
             })
@@ -134,6 +140,8 @@ def run_hybrid_seq(
         cp_res.ga_stop_reason = ga_res.ga_stop_reason
         cp_res.hint_used = hint_used
         cp_res.unused_time_s = unused_time
+        cp_res.z_ga_init = z_ga_init
+        cp_res.z_cpsat = z_cpsat
         cp_res.trace = merged_trace
         return cp_res
 
@@ -145,6 +153,8 @@ def run_hybrid_seq(
         ga_res.cpsat_call_count = 1
         ga_res.hint_used = hint_used
         ga_res.unused_time_s = unused_time
+        ga_res.z_ga_init = z_ga_init
+        ga_res.z_cpsat = z_cpsat
         return ga_res
 
     # Neither found feasible
@@ -160,6 +170,8 @@ def run_hybrid_seq(
         ga_stop_reason=ga_res.ga_stop_reason,
         hint_used=hint_used,
         unused_time_s=unused_time,
+        z_ga_init=z_ga_init,
+        z_cpsat=z_cpsat,
         num_search_workers=cp_res.num_search_workers,
         ortools_version=cp_res.ortools_version,
     )
@@ -189,6 +201,10 @@ def run_hybrid_sel(
     class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in class_map.items()}
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in class_map.items()}
     class_rooms = {cid: _eligible_rooms_for_class(c, room_map) for cid, c in class_map.items()}
+    class_date_starts = {
+        cid: _eligible_date_starts_for_class(c, class_dates[cid], class_starts[cid], op_hours)
+        for cid, c in class_map.items()
+    }
 
     rng = random.Random(config.solver_seed)
     population = [
@@ -204,6 +220,7 @@ def run_hybrid_sel(
     runtime_cpsat = 0.0
     cpsat_calls = 0
     rho_frees: List[float] = []
+    sel_calls: List[Dict[str, Any]] = []
     trace: List[Dict[str, Any]] = []
     population_updated_by_cpsat = False
     stagnation = 0
@@ -249,10 +266,13 @@ def run_hybrid_sel(
         if best_hard == 0 and time_to_first_feasible is None:
             time_to_first_feasible = _time.perf_counter() - t_total_start
 
-        if best_hard == 0 and (not trace or best_bd.z_total < trace[-1]["Z"] - 1e-12):
+        if best_hard == 0 and (not trace or abs(best_bd.z_total - trace[-1]["z_full"]) > 1e-12):
+            zf = round(best_bd.z_total, 6)
             trace.append({
                 "t_s": round(_time.perf_counter() - t_total_start, 4),
-                "Z": round(best_bd.z_total, 6),
+                "Z": zf,
+                "z_full": zf,
+                "z_partial": None,
                 "phase": "ga",
                 "evaluated": True,
             })
@@ -297,14 +317,20 @@ def run_hybrid_sel(
                     fixed_assignments=elite,
                     free_session_keys=free_keys,
                 )
-                runtime_cpsat += _time.perf_counter() - t_cp0
+                call_dt = _time.perf_counter() - t_cp0
+                runtime_cpsat += call_dt
                 cpsat_calls += 1
 
+                z_before = round(evals[idx][2].z_total, 6)
+                z_after = None
+                accepted = False
                 if lns_res.solver_status in ("OPTIMAL", "FEASIBLE") and lns_res.assignments:
                     lns_fit, lns_hard, lns_bd = _evaluate_csop_individual(
                         lns_res.assignments, teacher_map, room_map, class_map, config, op_hours, date_range
                     )
+                    z_after = round(lns_bd.z_total, 6)
                     if lns_fit > fits[idx]:
+                        accepted = True
                         if hint_direction != "record_only":
                             population[idx] = lns_res.assignments
                             fits[idx] = lns_fit
@@ -316,13 +342,25 @@ def run_hybrid_sel(
                             best_ind = copy.deepcopy(lns_res.assignments)
                             if best_hard == 0 and time_to_first_feasible is None:
                                 time_to_first_feasible = _time.perf_counter() - t_total_start
-                            if best_hard == 0 and (not trace or best_bd.z_total < trace[-1]["Z"] - 1e-12):
+                            if best_hard == 0 and (not trace or abs(best_bd.z_total - trace[-1]["z_full"]) > 1e-12):
+                                zf = round(best_bd.z_total, 6)
                                 trace.append({
                                     "t_s": round(_time.perf_counter() - t_total_start, 4),
-                                    "Z": round(best_bd.z_total, 6),
+                                    "Z": zf,
+                                    "z_full": zf,
+                                    "z_partial": None,
                                     "phase": f"sel_call_{cpsat_calls}",
                                     "evaluated": True,
                                 })
+                sel_calls.append({
+                    "call": cpsat_calls,
+                    "gen": gen,
+                    "status": lns_res.solver_status,
+                    "runtime_s": round(call_dt, 4),
+                    "z_before": z_before,
+                    "z_after": z_after,
+                    "accepted": accepted,
+                })
 
         # Adaptive mutation & next generation
         if enable_adaptive:
@@ -353,11 +391,24 @@ def run_hybrid_sel(
                 for a in child:
                     if rng.random() < p_m:
                         cls = class_map[a.class_id]
-                        a.session_date = rng.choice(class_dates[a.class_id])
-                        s_m, e_m, slots = rng.choice(class_starts[a.class_id])
+                        pool_ds = class_date_starts[a.class_id]
+                        if cls.sessions_per_week <= 7:
+                            other_dates = {x.session_date for x in child if x is not a and x.class_id == a.class_id}
+                            unused_ds = [ds for ds in pool_ds if ds[0] not in other_dates]
+                            if unused_ds:
+                                pool_ds = unused_ds
+                        if cls.enforce_same_start_time:
+                            other_starts = {x.start_minute for x in child if x is not a and x.class_id == a.class_id}
+                            if other_starts:
+                                same_s = [ds for ds in pool_ds if ds[1][0] in other_starts]
+                                if same_s:
+                                    pool_ds = same_s
+                        cd, (s_m, e_m, slots) = rng.choice(pool_ds)
+                        a.session_date = cd
                         a.start_minute, a.end_minute, a.time_slots = s_m, e_m, list(slots)
                         a.teacher_id = rng.choice(cls.eligible_teacher_ids) if cls.eligible_teacher_ids else a.teacher_id
-                        a.room_id = rng.choice(class_rooms[a.class_id])
+                        if class_rooms[a.class_id]:
+                            a.room_id = rng.choice(class_rooms[a.class_id])
                 if enable_repair:
                     _repair_csop_individual(child, class_map, teacher_map, room_map, op_hours, all_dates, rng=rng)
                 next_gen.append(child)
@@ -374,10 +425,13 @@ def run_hybrid_sel(
     runtime_total = _time.perf_counter() - t_total_start
     runtime_ga = max(0.0, runtime_total - runtime_cpsat)
     unused_time = max(0.0, config.time_limit_seconds - runtime_total) if config.time_limit_seconds > 0 else 0.0
-    if status == "FEASIBLE" and (not trace or abs(trace[-1]["Z"] - round(bd.z_total, 6)) > 1e-6):
+    if status == "FEASIBLE" and (not trace or abs(trace[-1]["z_full"] - round(bd.z_total, 6)) > 1e-6):
+        zf = round(bd.z_total, 6)
         trace.append({
             "t_s": round(runtime_total, 4),
-            "Z": round(bd.z_total, 6),
+            "Z": zf,
+            "z_full": zf,
+            "z_partial": None,
             "phase": "ga",
             "evaluated": True,
         })
@@ -406,6 +460,7 @@ def run_hybrid_sel(
         u_room=rm["U_room"],
         f_room=rm["F_room"],
         population_updated_by_cpsat=population_updated_by_cpsat,
+        sel_calls=sel_calls,
         trace=trace,
     )
 
