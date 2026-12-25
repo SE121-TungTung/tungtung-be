@@ -202,6 +202,16 @@ class ScheduleConfig:
     lns_time_limit_seconds: float = 3.0   # HYBRID_SEL: time limit per CP-SAT subproblem
     lns_window_days: int = 2              # HYBRID_SEL: neighborhood window size
 
+    # Reproducibility & solver threading (K-A7, K-A8)
+    solver_seed: Optional[int] = None
+    num_search_workers: int = 4
+    stop_on_first_feasible: bool = False
+
+    # Ablation & Hybrid direction flags (K-A15, K-A16)
+    enable_repair: bool = True
+    enable_adaptive_mutation: bool = True
+    hint_direction: str = "cpsat_to_population"  # 'cpsat_to_population' | 'record_only'
+
     # Reference baseline assignments for P_stab
     baseline_assignments: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -290,3 +300,23 @@ class SolverResult:
     optimality_gap: Optional[float] = None
     cpsat_call_count: int = 0
     generations_run: int = 0
+    num_search_workers: Optional[int] = None
+    ortools_version: Optional[str] = None
+    ga_stop_reason: Optional[str] = None
+    hint_used: Optional[bool] = None
+    unused_time_s: float = 0.0
+    rho_free_mean: Optional[float] = None
+    rho_free_min: Optional[float] = None
+    rho_free_max: Optional[float] = None
+    model_build_s: Optional[float] = None
+    n_bool_vars: Optional[int] = None
+    n_intervals: Optional[int] = None
+    a_room: float = 0.0
+    u_room: float = 0.0
+    f_room: float = 0.0
+    population_updated_by_cpsat: bool = False
+    callback_eval_s: Optional[float] = None
+    z_ga_init: Optional[float] = None
+    z_cpsat: Optional[float] = None
+    sel_calls: List[Dict[str, Any]] = field(default_factory=list)
+    trace: List[Dict[str, Any]] = field(default_factory=list)
