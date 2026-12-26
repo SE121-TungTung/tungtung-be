@@ -314,10 +314,41 @@ class ChatbotService:
             response = await client.post(url, files=files, headers=headers, params=params, timeout=60.0)
 
             if response.status_code != 200:
-                raise HTTPException(status_code=response.status_code, detail=response.text)
+                detail_msg = ""
+                try:
+                    err_json = response.json()
+                    if isinstance(err_json, dict):
+                        detail_msg = str(err_json.get("detail") or err_json.get("message") or "").strip()
+                except Exception:
+                    detail_msg = ""
+                if not detail_msg:
+                    detail_msg = response.text.strip() or "Lỗi khi upload tài liệu sang AI Server"
+                raise HTTPException(status_code=response.status_code, detail=detail_msg)
 
-            return response.json()
+            payload = response.json()
+            if isinstance(payload, dict) and (payload.get("status") == "error" or not payload.get("doc_id")):
+                err_msg = (
+                    str(payload.get("message") or payload.get("detail") or "").strip()
+                    or "AI Server không trả về mã tài liệu (doc_id)."
+                )
+                raise HTTPException(status_code=422, detail=err_msg)
 
+            return payload
+
+        except HTTPException:
+            raise
+        except httpx.TimeoutException as e:
+            logger.error(f"Upload Timeout Error: {e}")
+            raise HTTPException(
+                status_code=504,
+                detail="Hết thời gian chờ khi gửi tài liệu sang AI Server (timeout).",
+            )
+        except httpx.RequestError as e:
+            logger.error(f"Upload Connection Error: {e}")
+            raise HTTPException(
+                status_code=503,
+                detail="Không thể kết nối tới AI Server.",
+            )
         except Exception as e:
             logger.error(f"Upload Error: {e}")
             raise HTTPException(status_code=500, detail="Lỗi khi upload tài liệu sang AI Server")

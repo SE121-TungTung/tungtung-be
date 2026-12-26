@@ -1,3 +1,4 @@
+import asyncio
 import cloudinary
 import cloudinary.uploader
 from cloudinary.utils import cloudinary_url
@@ -159,3 +160,80 @@ def delete_cloudinary_file(public_id: str):
         logger.error(f"Failed to destroy file {public_id}: {e}")
         # Xử lý nếu file không tồn tại
         pass
+
+
+async def upload_many_and_save_metadata(
+    db: Session,
+    items: list[tuple[UploadFile, str]],
+    user_id: UUID,
+    folder: str = "test_material",
+    access_level_value: str = AccessLevel.PUBLIC.value,
+    max_concurrency: int = 4,
+) -> list[FileUpload]:
+    """Upload multiple files to Cloudinary in parallel (I/O bound) and persist FileUpload metadata sequentially."""
+    if not items:
+        return []
+
+    semaphore = asyncio.Semaphore(max_concurrency)
+    access_level_enum = AccessLevel(access_level_value)
+
+    async def _upload_one(
+        upload_file: UploadFile,
+        upload_type_value: str,
+    ) -> tuple[UploadFile, str, dict]:
+        file_content = await upload_file.read()
+        original_filename = upload_file.filename or ""
+        ext = ""
+        if "." in original_filename:
+            ext = "." + original_filename.rsplit(".", 1)[-1].lower()
+        public_id = f"{folder}/{uuid4()}{ext}"
+
+        async with semaphore:
+            upload_result = await asyncio.to_thread(
+                cloudinary.uploader.upload,
+                file_content,
+                public_id=public_id,
+                resource_type="auto",
+                folder=folder,
+            )
+
+        return (
+            upload_file,
+            upload_type_value,
+            {
+                "file_url": upload_result["secure_url"],
+                "public_id": upload_result["public_id"],
+                "resource_type": upload_result["resource_type"],
+                "bytes": upload_result["bytes"],
+            },
+        )
+
+    uploaded = await asyncio.gather(
+        *[_upload_one(uf, ut) for uf, ut in items]
+    )
+
+    records: list[FileUpload] = []
+    for upload_file, upload_type_value, upload_info in uploaded:
+        upload_type_enum = UploadType(upload_type_value)
+        db_metadata = FileUpload(
+            filename=upload_info["public_id"],
+            original_filename=upload_file.filename,
+            file_path=upload_info["file_url"],
+            file_size=upload_info["bytes"],
+            mime_type=upload_file.content_type,
+            upload_type=upload_type_enum.value,
+            uploaded_by=user_id,
+            is_processed=False,
+            processing_status=ProcessingStatus.PENDING.value,
+            virus_scan_status=ScanStatus.PENDING.value,
+            access_level=access_level_enum.value,
+            file_hash=None,
+            virus_scan_result=None,
+            associated_id=None,
+            expires_at=None,
+        )
+        db.add(db_metadata)
+        records.append(db_metadata)
+
+    db.commit()
+    return records

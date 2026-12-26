@@ -1,7 +1,7 @@
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import func, case, cast, distinct, or_
 from sqlalchemy.dialects.postgresql import JSONB
-from uuid import UUID
+from uuid import UUID, uuid4
 from fastapi import HTTPException, UploadFile
 from typing import Optional, List, Dict, Any, Tuple
 from datetime import datetime, timezone, timedelta
@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import re
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,10 @@ from app.core.exceptions import APIException
 
 from app.services.system.audit_log_service import audit_service
 from app.models.audit_log import AuditAction
-from app.services.infra.cloudinary import upload_and_save_metadata
+from app.services.infra.cloudinary import (
+    upload_and_save_metadata,
+    upload_many_and_save_metadata,
+)
 from app.services.infra.gemini_client import call_gemini_json
 
 from app.models.test import (
@@ -147,22 +151,24 @@ class TestService:
         if not files:
             return uploaded_map
 
+        upload_items: List[Tuple[UploadFile, str]] = []
         for file in files:
-            u_type = UploadType.AUDIO
+            u_type = UploadType.AUDIO.value
             if file.filename and (
                 "image" in file.filename.lower()
                 or any(ext in file.filename.lower() for ext in [".jpg", ".png", ".jpeg", ".webp"])
             ):
-                u_type = UploadType.IMAGE
+                u_type = UploadType.IMAGE.value
+            upload_items.append((file, u_type))
 
-            file_meta = await upload_and_save_metadata(
-                db=db,
-                uploaded_file=file,
-                user_id=user_id,
-                folder="test_material",
-                upload_type_value=u_type,
-                access_level_value=AccessLevel.PUBLIC,
-            )
+        records = await upload_many_and_save_metadata(
+            db=db,
+            items=upload_items,
+            user_id=user_id,
+            folder="test_material",
+            access_level_value=AccessLevel.PUBLIC.value,
+        )
+        for (file, _), file_meta in zip(upload_items, records):
             if not file_meta or not file_meta.file_path:
                 raise HTTPException(
                     status_code=500,
@@ -194,6 +200,7 @@ class TestService:
 
         for sec in sections_data:
             section = TestSection(
+                id=uuid4(),
                 test_id=test.id,
                 structure_section_id=sec.structure_section_id,
                 name=sec.name,
@@ -203,12 +210,12 @@ class TestService:
                 time_limit_minutes=sec.time_limit_minutes,
             )
             db.add(section)
-            db.flush()
 
             for part in sec.parts:
                 passage_id = part.passage_id
                 if not passage_id and part.passage:
                     new_passage = ContentPassage(
+                        id=uuid4(),
                         title=part.passage.title,
                         content_type=part.passage.content_type,
                         text_content=part.passage.text_content,
@@ -221,10 +228,10 @@ class TestService:
                         created_by=user_id,
                     )
                     db.add(new_passage)
-                    db.flush()
                     passage_id = new_passage.id
 
                 part_obj = TestSectionPart(
+                    id=uuid4(),
                     test_section_id=section.id,
                     structure_part_id=part.structure_part_id,
                     name=part.name,
@@ -237,10 +244,10 @@ class TestService:
                     instructions=part.instructions,
                 )
                 db.add(part_obj)
-                db.flush()
 
                 for group_data in part.question_groups:
                     group = QuestionGroup(
+                        id=uuid4(),
                         part_id=part_obj.id,
                         name=group_data.name,
                         order_number=group_data.order_number,
@@ -249,7 +256,6 @@ class TestService:
                         image_url=self._resolve_file_url(group_data.image_url, uploaded_map),
                     )
                     db.add(group)
-                    db.flush()
 
                     group_order = 1
                     for q in group_data.questions:
@@ -286,6 +292,7 @@ class TestService:
                             question.updated_by = user_id
                         else:
                             question = QuestionBank(
+                                id=uuid4(),
                                 title=q.title,
                                 question_text=q.question_text,
                                 question_type=q.question_type,
@@ -303,7 +310,6 @@ class TestService:
                                 created_by=user_id,
                             )
                             db.add(question)
-                            db.flush()
 
                         db.add(
                             TestQuestion(
@@ -319,6 +325,8 @@ class TestService:
                         global_order += 1
                         group_order += 1
 
+        db.flush()
+
     # ============================================================
     # CREATE TEST
     # ============================================================
@@ -330,7 +338,9 @@ class TestService:
         files: Optional[List[UploadFile]] = None
     ):
         try:
+            t0 = time.perf_counter()
             uploaded_map = await self._upload_test_files(db, files, created_by)
+            t1 = time.perf_counter()
 
             total_points = sum(
                 q.points for sec in data.sections 
@@ -387,6 +397,14 @@ class TestService:
 
             db.commit()
             db.refresh(test)
+            t2 = time.perf_counter()
+            logger.info(
+                "create_test(%s): upload=%.2fs db=%.2fs files=%d",
+                test.id,
+                t1 - t0,
+                t2 - t1,
+                len(files or []),
+            )
 
             return test
         except HTTPException as httpex:
@@ -404,7 +422,9 @@ class TestService:
         user_id: UUID,
         files: Optional[List[UploadFile]] = None
     ):
+        t0 = time.perf_counter()
         uploaded_map = await self._upload_test_files(db, files, user_id)
+        t1 = time.perf_counter()
         test = self.get_test_by_id(db, test_id)
 
         sections_payload = payload.sections
@@ -432,6 +452,31 @@ class TestService:
             setattr(test, field, value)
 
         if sections_payload is not None:
+            has_attempt = (
+                db.query(TestAttempt.id)
+                .filter(
+                    TestAttempt.test_id == test.id,
+                    TestAttempt.deleted_at.is_(None),
+                )
+                .first()
+            )
+            if has_attempt is not None:
+                existing_qids = {tq.question_id for tq in (test.questions or [])}
+                incoming_qids = {
+                    q.id
+                    for sec in sections_payload
+                    for part in sec.parts
+                    for group in part.question_groups
+                    for q in group.questions
+                    if q.id is not None
+                }
+                if existing_qids - incoming_qids:
+                    raise APIException(
+                        status_code=400,
+                        code="CANNOT_DELETE_ATTEMPTED_QUESTIONS",
+                        message="Không thể xóa câu hỏi hoặc phần thi khi bài thi đã có lượt làm bài. Bạn chỉ có thể sửa nội dung câu hiện có hoặc thêm câu mới.",
+                    )
+
             test.total_points = sum(
                 q.points
                 for sec in sections_payload
@@ -470,6 +515,14 @@ class TestService:
 
         db.commit()
         db.refresh(test)
+        t2 = time.perf_counter()
+        logger.info(
+            "update_test(%s): upload=%.2fs db=%.2fs files=%d",
+            test.id,
+            t1 - t0,
+            t2 - t1,
+            len(files or []),
+        )
         return test
 
     @staticmethod
@@ -986,6 +1039,14 @@ class TestService:
 
         db.commit()
         db.refresh(test)
+        t2 = time.perf_counter()
+        logger.info(
+            "update_test(%s): upload=%.2fs db=%.2fs files=%d",
+            test.id,
+            t1 - t0,
+            t2 - t1,
+            len(files or []),
+        )
         return test
     
     def delete_test(self, db: Session, test_id: UUID, user_id: UUID):
@@ -1457,10 +1518,12 @@ class TestService:
         skill: Optional[SkillArea] = None,
         tags: Optional[Dict[str, str]] = None,  # e.g. {"task_type": "writing_task_1", "chart_type": "bar_chart"}
         skip: int = 0,
-        limit: int = 20
+        limit: int = 20,
+        user_role: Optional[Any] = None,
     ):
         try:
             now = datetime.now(timezone.utc)
+            from app.repositories.test_repository import STAFF_ROLES, test_repository
 
             # ============================================================
             # 1. BASE QUERY
@@ -1475,7 +1538,28 @@ class TestService:
                 )
             )
 
-            if class_id:
+            is_staff = user_role in STAFF_ROLES if user_role is not None else False
+            if not is_staff:
+                enrolled_ids = test_repository.get_student_enrolled_class_ids(
+                    db, student_id, active_only=False
+                )
+                if class_id is not None:
+                    if class_id not in enrolled_ids:
+                        page = (skip // limit) + 1 if limit > 0 else 1
+                        return PaginationResponse(
+                            data=[],
+                            meta=PaginationMetadata(
+                                page=page, limit=limit, total=0, total_pages=0
+                            ),
+                        )
+                    base_query = base_query.filter(Test.class_id == class_id)
+                elif enrolled_ids:
+                    base_query = base_query.filter(
+                        or_(Test.class_id.is_(None), Test.class_id.in_(enrolled_ids))
+                    )
+                else:
+                    base_query = base_query.filter(Test.class_id.is_(None))
+            elif class_id:
                 base_query = base_query.filter(Test.class_id == class_id)
 
             if skill:
@@ -1795,15 +1879,14 @@ class TestService:
         query = (
             db.query(Test)
             .options(
-                joinedload(Test.sections)
-                .joinedload(TestSection.parts)
-                .joinedload(TestSectionPart.passage),  # ✅ FIX
-
-                joinedload(Test.sections)
-                .joinedload(TestSection.parts)
-                .joinedload(TestSectionPart.question_groups)
-                .joinedload(QuestionGroup.test_questions)
-                .joinedload(TestQuestion.question)
+                selectinload(Test.sections)
+                .selectinload(TestSection.parts)
+                .selectinload(TestSectionPart.passage),
+                selectinload(Test.sections)
+                .selectinload(TestSection.parts)
+                .selectinload(TestSectionPart.question_groups)
+                .selectinload(QuestionGroup.test_questions)
+                .selectinload(TestQuestion.question),
             )
             .filter(Test.id == test_id, Test.deleted_at.is_(None))
         )
@@ -1863,7 +1946,7 @@ class TestService:
                             "audio_url": qb.audio_url,
                             "tags": qb.tags,
 
-                            "points": int(tq.points or 0),
+                            "points": float(tq.points or 0),
                             "order_number": tq.order_number,
                             "group_order_number": tq.group_order_number,  # ✅ FIX
                             "status": qb.status.value if hasattr(qb.status, 'value') else str(qb.status),
@@ -1871,7 +1954,13 @@ class TestService:
                                 {
                                     k: v
                                     for k, v in extra_meta.items()
-                                    if k not in {"structured_explanation", "group_template", "group_metadata"}
+                                    if k not in {
+                                        "structured_explanation",
+                                        "group_template",
+                                        "group_metadata",
+                                        "sample_answer",
+                                        "ai_review_meta",
+                                    }
                                 }
                                 if extra_meta is not None
                                 else qb.extra_metadata
@@ -1966,8 +2055,8 @@ class TestService:
             db.query(Test)
             # Quan trọng: Load sẵn test_questions để tính tổng điểm ở hàm publish_test
             .options(
-                joinedload(Test.questions),
-                joinedload(Test.sections) 
+                selectinload(Test.questions),
+                selectinload(Test.sections),
             )
             .filter(
                 Test.id == test_id,

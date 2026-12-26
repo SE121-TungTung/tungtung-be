@@ -65,11 +65,14 @@ def _build_generation_config(
     temperature: float,
     thinking_budget: Optional[int],
     include_thinking: bool = True,
+    max_output_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     config: dict[str, Any] = {
         "temperature": temperature,
         "responseMimeType": "application/json",
     }
+    if max_output_tokens is not None and max_output_tokens > 0:
+        config["maxOutputTokens"] = max_output_tokens
     if (
         include_thinking
         and thinking_budget is not None
@@ -87,6 +90,7 @@ async def call_gemini_multimodal_json(
     timeout: float = 90.0,
     max_models: Optional[int] = None,
     thinking_budget: Optional[int] = 0,
+    max_output_tokens: Optional[int] = None,
 ) -> Any:
     """Gọi Gemini hỗ trợ multimodal (PDF/ảnh dạng inlineData) và trả về JSON đã parse."""
     api_key = settings.GEMINI_API_KEY or os.environ.get("GEMINI_API_KEY")
@@ -114,6 +118,7 @@ async def call_gemini_multimodal_json(
                     temperature=temperature,
                     thinking_budget=thinking_budget,
                     include_thinking=(attempt == 0 and use_thinking_cfg),
+                    max_output_tokens=max_output_tokens,
                 ),
             }
             try:
@@ -167,6 +172,7 @@ async def call_gemini_json(
     timeout: float = 45.0,
     max_models: Optional[int] = None,
     thinking_budget: Optional[int] = 0,
+    max_output_tokens: Optional[int] = None,
 ) -> Any:
     """Gọi Gemini, trả về JSON đã parse. Raise APIException(503) khi lỗi/thiếu key."""
     api_key = settings.GEMINI_API_KEY or os.environ.get("GEMINI_API_KEY")
@@ -190,6 +196,7 @@ async def call_gemini_json(
                     temperature=temperature,
                     thinking_budget=thinking_budget,
                     include_thinking=(attempt == 0 and use_thinking_cfg),
+                    max_output_tokens=max_output_tokens,
                 ),
             }
             try:

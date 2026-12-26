@@ -3,9 +3,9 @@
 from decimal import Decimal
 import math
 
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session, joinedload
-from fastapi import HTTPException, UploadFile
+from fastapi import BackgroundTasks, HTTPException, UploadFile
 from uuid import UUID
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -17,10 +17,9 @@ from app.models.test import (
     Test, TestAttempt, TestQuestion,
     TestResponse, QuestionBank, TestSection,
     QuestionGroup, TestSectionPart,
-    AttemptStatus, QuestionType, TestStatus
+    AttemptStatus, AIGradingStatus, QuestionType, TestStatus
 )
 from app.schemas.base_schema import PaginationMetadata, PaginationResponse
-from app.schemas.base_schema import PaginationResponse
 from app.services.test.ai_grade import ai_grade_service
 from app.schemas.test.test_attempt import (
     StartAttemptResponse,
@@ -30,7 +29,8 @@ from app.schemas.test.test_attempt import (
     QuestionResult,
     GradeAttemptRequest,
     TestAttemptSummaryResponse,
-    TestAttemptHistoryResponse
+    TestAttemptHistoryResponse,
+    AttemptGradingStatusResponse,
 )
 from app.schemas.test.test_read import (
     TestAttemptDetailResponse,
@@ -47,7 +47,13 @@ from app.models.audit_log import AuditAction
 from app.services.system.notification_service import notification_service
 from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
-from app.services.test.test_grader_service import get_grader
+from app.services.test.test_grader_service import (
+    compute_writing_band,
+    get_grader,
+    normalize_rubric_scores,
+    raw_score_to_ielts_band,
+    round_ielts_band,
+)
 from app.services.ai.recommendation_service import recommendation_service
 from app.core.redis import redis_manager
 from app.core.rate_limit import ai_grader_user_limiter, guest_ai_grader_ip_limiter
@@ -57,11 +63,38 @@ class AttemptService:
     # ============================================================
     # 1. START ATTEMPT
     # ============================================================
-    def start_attempt(self, db: Session, test_id: UUID, student_id: UUID) -> StartAttemptResponse:
+    def start_attempt(
+        self,
+        db: Session,
+        test_id: UUID,
+        student_id: UUID,
+        user_role: Optional[UserRole] = None,
+    ) -> StartAttemptResponse:
         # Load test
         test: Test = db.query(Test).filter(Test.id == test_id, Test.deleted_at.is_(None)).first()
         if not test:
             raise HTTPException(status_code=404, detail="Test not found")
+
+        # Enforce published status & class enrollment for non-staff callers
+        from app.repositories.test_repository import STAFF_ROLES, test_repository
+
+        if user_role is not None and user_role not in STAFF_ROLES:
+            if test.status != TestStatus.PUBLISHED:
+                raise APIException(
+                    status_code=403,
+                    code="TEST_NOT_PUBLISHED",
+                    message="Bài thi chưa được xuất bản.",
+                )
+            if test.class_id is not None:
+                enrolled_ids = test_repository.get_student_enrolled_class_ids(
+                    db, student_id, active_only=True
+                )
+                if test.class_id not in enrolled_ids:
+                    raise APIException(
+                        status_code=403,
+                        code="FORBIDDEN_CLASS_TEST",
+                        message="Bạn chưa ghi danh vào lớp học của bài thi này.",
+                    )
 
         # Check start/end time
         now = datetime.now(timezone.utc)
@@ -69,6 +102,14 @@ class AttemptService:
             raise HTTPException(status_code=400, detail="Test not started yet")
         if test.end_time and now > test.end_time:
             raise HTTPException(status_code=400, detail="Test has ended")
+
+        # Prevent concurrent duplicate attempt creation on PostgreSQL
+        bind = db.get_bind() if hasattr(db, "get_bind") else getattr(db, "bind", None)
+        if bind is not None and getattr(getattr(bind, "dialect", None), "name", None) == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": f"start_attempt:{test_id}:{student_id}"},
+            )
 
         # 1. Resume existing IN_PROGRESS attempt even if max_attempts == 1
         existing = db.query(TestAttempt).filter(
@@ -183,13 +224,13 @@ class AttemptService:
     # 2. SUBMIT ATTEMPT (Reading, Listening, Writing)
     # ============================================================
     async def submit_attempt(
-        self, 
-        db: Session, 
-        attempt_id: UUID, 
+        self,
+        db: Session,
+        attempt_id: UUID,
         data: SubmitAttemptRequest,
-        user_id: UUID
+        user_id: UUID,
+        background_tasks: Optional[BackgroundTasks] = None,
     ) -> SubmitAttemptResponse:
-        
         # 1. Validate Attempt
         attempt = db.query(TestAttempt).filter(TestAttempt.id == attempt_id).first()
         if not attempt:
@@ -201,102 +242,92 @@ class AttemptService:
 
         attempt.submitted_at = datetime.now(timezone.utc)
         attempt.time_taken_seconds = int((attempt.submitted_at - attempt.started_at).total_seconds())
-        
-        # 2. Prepare Data
-        # Fetch all questions in this test to get max_points and type
-        # Join TestQuestion to get overridden points
+
+        # Server-side time limit check (120s grace logged; class test > 300s overtime rejected)
+        is_late_submission = False
+        overtime_seconds = 0
+        test_obj = attempt.test
+        time_limit_raw = getattr(test_obj, "time_limit_minutes", None) if test_obj is not None else None
+        if isinstance(time_limit_raw, (int, float)) and time_limit_raw > 0 and attempt.started_at is not None:
+            limit_secs = int(time_limit_raw) * 60
+            elapsed_secs = float(attempt.time_taken_seconds)
+            if elapsed_secs > limit_secs:
+                overtime_seconds = int(elapsed_secs - limit_secs)
+            if getattr(test_obj, "class_id", None) is not None and elapsed_secs > limit_secs + 300:
+                attempt.status = AttemptStatus.EXPIRED
+                db.commit()
+                raise APIException(
+                    status_code=400,
+                    code="ATTEMPT_TIME_EXPIRED",
+                    message="Đã quá thời gian làm bài quy định.",
+                )
+            is_late_submission = elapsed_secs > limit_secs + 120
+
+        # 2. Prepare Data (single query for existing responses — eliminates N+1)
         questions_query = (
             db.query(QuestionBank, TestQuestion.points)
             .join(TestQuestion, TestQuestion.question_id == QuestionBank.id)
             .filter(TestQuestion.test_id == attempt.test_id)
             .all()
         )
-        
-        # Map: question_id -> (QuestionObj, max_points)
         q_map = {q.id: (q, float(pts)) for q, pts in questions_query}
-        
-        # Map: user submission dict
         answers_map = {item.question_id: item for item in data.responses}
-
-        import asyncio
+        existing_resps_map = {
+            r.question_id: r
+            for r in db.query(TestResponse).filter(TestResponse.attempt_id == attempt.id).all()
+        }
 
         total_points_earned = 0.0
         max_total_points = 0.0
-
-        is_practice_test = (
-            attempt.test is not None and attempt.test.class_id is None
-        )
+        is_practice_test = attempt.test is not None and attempt.test.class_id is None
         any_manual_grading_required = False
-        question_results = []
-        prepared_items = []
-        writing_ai_jobs = []
+        question_results: list[QuestionResult] = []
+        prepared_items: list[dict[str, Any]] = []
+        writing_ai_question_ids: list[UUID] = []
 
         # 3. Process Each Question
         for q_id, (qb, max_points) in q_map.items():
             submission = answers_map.get(q_id)
+            existing_resp = existing_resps_map.get(q_id)
 
-            # Check if response exists (e.g. from Speaking submission)
-            existing_resp = db.query(TestResponse).filter(
-                TestResponse.attempt_id == attempt.id,
-                TestResponse.question_id == q_id
-            ).first()
-
-            # --- Default Values ---
             points_earned = 0.0
             is_correct = None
             auto_graded = False
-
-            ai_points_earned = None
-            ai_band_score = None
-            ai_rubric_scores = None
-            ai_feedback = None
-
             flagged = submission.flagged_for_review if submission else False
-            student_data = submission.response_data if submission else None
+            student_data = dict(submission.response_data) if submission and isinstance(submission.response_data, dict) else (submission.response_data if submission else None)
+            student_text = (submission.response_text or "") if submission else ""
 
-            # Extract text answer if applicable (for AI grading/Feedback)
-            student_text = submission.response_text if submission else ""
-
-            # --- A. AUTO GRADING (Reading / Listening) ---
             if QuestionType.is_auto_gradable(qb.question_type):
                 auto_graded = True
                 if submission and qb.correct_answer:
-                    # Normalize submission structure
-                    user_answer = None
-                    if isinstance(student_data, dict):
-                        user_answer = student_data.get("selected")
-                    else:
-                        user_answer = student_text
-
+                    user_answer = student_data.get("selected") if isinstance(student_data, dict) else student_text
                     is_correct = self._check_answer_correctness(
                         user_answer=user_answer,
                         correct_answer=qb.correct_answer,
-                        question_type=qb.question_type
+                        question_type=qb.question_type,
                     )
                     points_earned = max_points if is_correct else 0.0
-
                 total_points_earned += points_earned
                 max_total_points += max_points
 
-            # --- B. MANUAL / AI GRADING (Writing) ---
-            elif qb.question_type in [QuestionType.WRITING_TASK_1, QuestionType.WRITING_TASK_2]:
+            elif qb.question_type in (QuestionType.WRITING_TASK_1, QuestionType.WRITING_TASK_2):
                 if is_practice_test:
                     auto_graded = True
                 else:
                     auto_graded = False
                     any_manual_grading_required = True
-                max_total_points += max_points # Vẫn cộng vào tổng điểm tối đa
-
+                max_total_points += max_points
                 if submission and student_text.strip():
-                    task_type = 2 if qb.question_type == QuestionType.WRITING_TASK_2 else 1
-                    writing_ai_jobs.append((len(prepared_items), qb, task_type, student_text))
+                    merged_w = dict(student_data) if isinstance(student_data, dict) else {}
+                    merged_w["word_count"] = len(student_text.split())
+                    student_data = merged_w
+                    writing_ai_question_ids.append(q_id)
 
-            # --- C. SPEAKING (Should be handled in separate API, but handle fallback) ---
-            elif qb.question_type in [
+            elif qb.question_type in (
                 QuestionType.SPEAKING_PART_1,
                 QuestionType.SPEAKING_PART_2,
-                QuestionType.SPEAKING_PART_3
-            ]:
+                QuestionType.SPEAKING_PART_3,
+            ):
                 if is_practice_test:
                     auto_graded = True
                     if existing_resp and existing_resp.ai_points_earned is not None:
@@ -306,8 +337,6 @@ class AttemptService:
                     auto_graded = False
                     any_manual_grading_required = True
                 max_total_points += max_points
-                # Speaking responses are usually submitted via submit_speaking endpoint
-                # If they exist here, it might be just text notes or placeholders
 
             prepared_items.append({
                 "q_id": q_id,
@@ -317,126 +346,104 @@ class AttemptService:
                 "points_earned": points_earned,
                 "is_correct": is_correct,
                 "auto_graded": auto_graded,
-                "ai_points_earned": ai_points_earned,
-                "ai_band_score": ai_band_score,
-                "ai_rubric_scores": ai_rubric_scores,
-                "ai_feedback": ai_feedback,
                 "flagged": flagged,
                 "student_data": student_data,
                 "student_text": student_text,
             })
 
-        # 3b. Enforce AI Grader quota & execute Writing AI grading tasks
-        if writing_ai_jobs:
-            raw_role = db.query(User.role).filter(User.id == user_id).scalar()
-            user_role = raw_role if isinstance(raw_role, (UserRole, str)) else None
-            await ai_grader_user_limiter.check_and_consume(user_id, user_role)
-
-            grading_tasks = [
-                ai_grade_service.ai_grade_writing(
-                    question=qb,
-                    task_type=task_type,
-                    answer=text_ans,
-                )
-                for _, qb, task_type, text_ans in writing_ai_jobs
-            ]
-            ai_results = await asyncio.gather(*grading_tasks, return_exceptions=True)
-            if all(isinstance(r, Exception) for r in ai_results):
-                await ai_grader_user_limiter.rollback(user_id)
-
-            for (item_idx, qb, _, text_ans), ai_result in zip(writing_ai_jobs, ai_results):
-                item = prepared_items[item_idx]
-                if isinstance(ai_result, Exception):
-                    print(f"AI Grading Error for Q {qb.id}: {ai_result}")
-                    # Không fail request, chỉ log lỗi, để teacher chấm tay hoàn toàn
-                    continue
-
-                raw = ai_result.get("raw", {})
-                ai_band_score = float(raw.get("overallScore", 0))
-                criteria = raw.get("criteriaScores", {}) or raw.get("rubricScores", {}) or {}
-                val_tr = float(criteria.get("taskResponse") or criteria.get("task_response") or 0.0)
-                val_cc = float(criteria.get("coherenceCohesion") or criteria.get("coherence_cohesion") or 0.0)
-                val_lr = float(criteria.get("lexicalResource") or criteria.get("lexical_resource") or 0.0)
-                val_gr = float(criteria.get("grammaticalRange") or criteria.get("grammatical_range") or 0.0)
-                item["ai_band_score"] = ai_band_score
-                item["ai_rubric_scores"] = {
-                    "task_response": val_tr,
-                    "taskResponse": val_tr,
-                    "coherence_cohesion": val_cc,
-                    "coherenceCohesion": val_cc,
-                    "lexical_resource": val_lr,
-                    "lexicalResource": val_lr,
-                    "grammatical_range": val_gr,
-                    "grammaticalRange": val_gr,
-                }
-                item["ai_feedback"] = raw.get("detailedFeedback")
-                if ai_band_score > 0:
-                    item["ai_points_earned"] = round((ai_band_score / 9.0) * item["max_points"], 2)
-                if is_practice_test:
-                    # Đề tự luyện ngoài thư viện: AI tự chốt điểm luôn, không đưa vào hàng đợi GV
-                    item["points_earned"] = float(item["ai_points_earned"] or 0.0)
-                    total_points_earned += item["points_earned"]
-                else:
-                    # Bài giao lớp: tạm để 0 chờ Teacher duyệt
-                    item["points_earned"] = 0
-
-                merged_data: dict[str, Any] = dict(item["student_data"]) if isinstance(item["student_data"], dict) else {}
-                merged_data["word_count"] = len(text_ans.split())
-                if isinstance(raw.get("shortFeedback"), dict):
-                    merged_data["short_feedback"] = raw.get("shortFeedback")
-                if isinstance(raw.get("imageDescription"), str):
-                    merged_data["image_description"] = raw.get("imageDescription")
-                if isinstance(raw.get("corrections"), list):
-                    merged_data["corrections"] = raw.get("corrections")
-                if isinstance(raw.get("languageUpgrades"), list):
-                    merged_data["language_upgrades"] = raw.get("languageUpgrades")
-                if isinstance(raw.get("upgradedVersion"), str):
-                    merged_data["upgraded_version"] = raw.get("upgradedVersion")
-                item["student_data"] = merged_data
-
-        # 4. Save Response to DB & build Result List
+        # 3b. Save all responses immediately so HTTP POST returns < 300ms
         for item in prepared_items:
-            if item["existing_resp"]:
-                # Update logic if needed, usually we overwrite or skip
-                pass
+            existing_resp = item["existing_resp"]
+            if existing_resp:
+                question_results.append(
+                    QuestionResult(
+                        question_id=item["q_id"],
+                        answered=True,
+                        is_correct=existing_resp.is_correct,
+                        auto_graded=existing_resp.auto_graded,
+                        points_earned=float(existing_resp.points_earned or 0),
+                        max_points=item["max_points"],
+                        band_score=float(existing_resp.ai_band_score) if existing_resp.ai_band_score is not None else None,
+                        ai_points_earned=float(existing_resp.ai_points_earned) if existing_resp.ai_points_earned is not None else None,
+                        ai_band_score=float(existing_resp.ai_band_score) if existing_resp.ai_band_score is not None else None,
+                        ai_rubric_scores=existing_resp.ai_rubric_scores,
+                        ai_feedback=existing_resp.ai_feedback,
+                    )
+                )
             else:
                 new_resp = TestResponse(
                     attempt_id=attempt.id,
                     question_id=item["q_id"],
                     response_text=item["student_text"],
                     response_data=item["student_data"],
-                    # Auto grade fields
                     is_correct=item["is_correct"],
                     points_earned=item["points_earned"],
                     auto_graded=item["auto_graded"],
-                    # AI fields (Suggestions)
-                    ai_points_earned=item["ai_points_earned"],
-                    ai_band_score=item["ai_band_score"],
-                    ai_rubric_scores=item["ai_rubric_scores"],
-                    ai_feedback=item["ai_feedback"],
                     flagged_for_review=item["flagged"],
                 )
                 db.add(new_resp)
-
-            question_results.append(
-                QuestionResult(
-                    question_id=item["q_id"],
-                    answered=item["submission"] is not None,
-                    is_correct=item["is_correct"],
-                    auto_graded=item["auto_graded"],
-                    points_earned=item["points_earned"],
-                    max_points=item["max_points"],
-                    band_score=None,
-                    # AI info
-                    ai_points_earned=item["ai_points_earned"],
-                    ai_band_score=item["ai_band_score"],
-                    ai_rubric_scores=item["ai_rubric_scores"],
-                    ai_feedback=item["ai_feedback"],
+                question_results.append(
+                    QuestionResult(
+                        question_id=item["q_id"],
+                        answered=item["submission"] is not None,
+                        is_correct=item["is_correct"],
+                        auto_graded=item["auto_graded"],
+                        points_earned=item["points_earned"],
+                        max_points=item["max_points"],
+                        band_score=None,
+                    )
                 )
-            )
 
-        # 6. Finalize Attempt Status & Score
-        ai_feedback, graded_by, teacher_feedback = self.finalize_score(attempt, total_points_earned, max_total_points, any_manual_grading_required)
+        db.flush()
+
+        # 4. Async Writing AI Grading queue vs immediate objective finalize
+        ai_enabled_for_test = not (
+            attempt.test is not None
+            and attempt.test.class_id is not None
+            and attempt.test.ai_grading_enabled is False
+        )
+        should_queue_writing = bool(writing_ai_question_ids) and ai_enabled_for_test
+        speaking_still_pending = (
+            attempt.ai_grading_status in (AIGradingStatus.QUEUED, AIGradingStatus.GRADING)
+        )
+
+        if should_queue_writing:
+            raw_role = db.query(User.role).filter(User.id == user_id).scalar()
+            user_role = raw_role if isinstance(raw_role, (UserRole, str)) else None
+            await ai_grader_user_limiter.check_and_consume(user_id, user_role)
+
+            # Calculate preliminary objective totals without finalizing as GRADED yet
+            self._recompute_attempt_scores(db, attempt)
+            attempt.status = AttemptStatus.SUBMITTED
+            attempt.band_score = None
+            attempt.passed = None
+            attempt.ai_grading_status = AIGradingStatus.QUEUED
+            attempt.ai_grading_error = None
+            attempt.ai_grading_progress = {
+                "total": len(writing_ai_question_ids),
+                "completed": 0,
+                "failed": 0,
+                "stage": "queued",
+            }
+        elif speaking_still_pending:
+            self._recompute_attempt_scores(db, attempt)
+            attempt.status = AttemptStatus.SUBMITTED
+            attempt.band_score = None
+            attempt.passed = None
+        else:
+            scores_summary = self._recompute_attempt_scores(db, attempt)
+            if writing_ai_question_ids and not ai_enabled_for_test:
+                attempt.ai_grading_status = AIGradingStatus.NONE
+                attempt.ai_grading_error = None
+                attempt.ai_grading_progress = None
+            if any_manual_grading_required or (writing_ai_question_ids and not ai_enabled_for_test):
+                attempt.status = AttemptStatus.SUBMITTED
+                attempt.band_score = None
+                attempt.passed = None
+            else:
+                attempt.status = AttemptStatus.GRADED
+                attempt.passed = float(attempt.percentage_score or 0.0) >= float(attempt.test.passing_score or 60.0)
+                attempt.band_score = scores_summary.get("effective_band")
 
         audit_service.log(
             db=db,
@@ -448,36 +455,225 @@ class AttemptService:
                 "attempt_id": str(attempt.id),
                 "student_id": str(attempt.student_id),
                 "status": attempt.status.value,
+                "ai_grading_status": attempt.ai_grading_status.value if hasattr(attempt.ai_grading_status, "value") else str(attempt.ai_grading_status),
                 "total_score": float(attempt.total_score or 0),
-                "percentage_score": float(attempt.percentage_score or 0)
-            }
+                "percentage_score": float(attempt.percentage_score or 0),
+                "is_late_submission": is_late_submission,
+                "overtime_seconds": overtime_seconds,
+            },
         )
 
         db.commit()
         db.refresh(attempt)
 
+        if should_queue_writing:
+            if background_tasks is not None:
+                background_tasks.add_task(
+                    self._grade_writing_in_background,
+                    attempt.id,
+                    writing_ai_question_ids,
+                    user_id,
+                    is_practice_test,
+                )
+            else:
+                import asyncio
+                asyncio.create_task(
+                    self._grade_writing_in_background(
+                        attempt.id,
+                        writing_ai_question_ids,
+                        user_id,
+                        is_practice_test,
+                    )
+                )
+
         await recommendation_service.invalidate_student_recommendation_cache(db, user_id)
+
+        ai_feedback = attempt.ai_feedback if isinstance(attempt.ai_feedback, dict) else None
+        graded_by = attempt.graded_by if isinstance(attempt.graded_by, UUID) else None
+        teacher_feedback = attempt.teacher_feedback if isinstance(attempt.teacher_feedback, str) else None
 
         return SubmitAttemptResponse(
             attempt_id=attempt.id,
             submitted_at=attempt.submitted_at,
             time_taken_seconds=int((attempt.submitted_at - attempt.started_at).total_seconds()),
-            
             status=attempt.status.value,
             total_score=float(attempt.total_score or 0),
             percentage_score=float(attempt.percentage_score or 0),
-            band_score=float(attempt.band_score) if attempt.band_score else None,
+            band_score=float(attempt.band_score) if attempt.band_score is not None else None,
+            ai_band_score=float(attempt.ai_band_score) if attempt.ai_band_score is not None else None,
+            teacher_band_score=float(attempt.teacher_band_score) if attempt.teacher_band_score is not None else None,
+            skill_bands=attempt.skill_bands,
+            ai_grading_status=attempt.ai_grading_status.value if hasattr(attempt.ai_grading_status, "value") else str(attempt.ai_grading_status),
+            ai_grading_error=attempt.ai_grading_error,
+            ai_grading_progress=attempt.ai_grading_progress,
             passed=attempt.passed,
-            
             graded_at=attempt.graded_at,
             graded_by=graded_by,
-            
-            # Feedback (Teacher feedback will be null initially)
-            ai_feedback=ai_feedback, 
+            ai_feedback=ai_feedback,
             teacher_feedback=teacher_feedback,
-            
-            question_results=question_results
+            question_results=question_results,
         )
+
+    async def _grade_writing_in_background(
+        self,
+        attempt_id: UUID,
+        question_ids: list[UUID],
+        user_id: UUID,
+        is_practice_test: bool,
+    ) -> None:
+        """Background task grading Writing essays with live status/progress updates & safe failure handling."""
+        from app.core.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            attempt = db.query(TestAttempt).filter(TestAttempt.id == attempt_id).first()
+            if not attempt:
+                return
+
+            total = len(question_ids)
+            attempt.ai_grading_status = AIGradingStatus.GRADING
+            attempt.ai_grading_error = None
+            attempt.ai_grading_progress = {
+                "total": total,
+                "completed": 0,
+                "failed": 0,
+                "stage": "grading_writing",
+            }
+            db.commit()
+
+            questions = db.query(QuestionBank).filter(QuestionBank.id.in_(question_ids)).all()
+            q_map = {q.id: q for q in questions}
+            test_questions = db.query(TestQuestion).filter(
+                TestQuestion.test_id == attempt.test_id,
+                TestQuestion.question_id.in_(question_ids),
+            ).all()
+            points_map = {tq.question_id: float(tq.points) for tq in test_questions}
+            resps_map = {
+                r.question_id: r
+                for r in db.query(TestResponse).filter(
+                    TestResponse.attempt_id == attempt_id,
+                    TestResponse.question_id.in_(question_ids),
+                ).all()
+            }
+
+            completed = 0
+            failed = 0
+            last_error = ""
+
+            for q_id in question_ids:
+                qb = q_map.get(q_id)
+                resp = resps_map.get(q_id)
+                if not qb or not resp or not (resp.response_text or "").strip():
+                    failed += 1
+                    continue
+
+                task_type = 2 if qb.question_type == QuestionType.WRITING_TASK_2 else 1
+                max_pts = points_map.get(q_id, 0.0)
+                try:
+                    ai_result = await ai_grade_service.ai_grade_writing(
+                        question=qb,
+                        task_type=task_type,
+                        answer=resp.response_text or "",
+                    )
+                    raw = ai_result.get("raw", {}) if isinstance(ai_result, dict) else {}
+                    ai_band = round_ielts_band(float(raw.get("overallScore", 0.0)))
+                    criteria = raw.get("criteriaScores", {}) or raw.get("rubricScores", {}) or {}
+                    norm_rubric = normalize_rubric_scores(criteria, "writing")
+
+                    resp.ai_band_score = ai_band
+                    resp.ai_rubric_scores = norm_rubric
+                    resp.ai_feedback = raw.get("detailedFeedback")
+                    ai_pts = round((ai_band / 9.0) * max_pts, 2) if ai_band > 0 else 0.0
+                    resp.ai_points_earned = ai_pts
+
+                    if is_practice_test:
+                        resp.points_earned = ai_pts
+                        resp.band_score = ai_band
+                        resp.rubric_scores = norm_rubric
+
+                    merged_data: dict[str, Any] = dict(resp.response_data) if isinstance(resp.response_data, dict) else {}
+                    merged_data["word_count"] = len((resp.response_text or "").split())
+                    if isinstance(raw.get("shortFeedback"), dict):
+                        merged_data["short_feedback"] = raw.get("shortFeedback")
+                    if isinstance(raw.get("imageDescription"), str):
+                        merged_data["image_description"] = raw.get("imageDescription")
+                    if isinstance(raw.get("corrections"), list):
+                        merged_data["corrections"] = raw.get("corrections")
+                    if isinstance(raw.get("languageUpgrades"), list):
+                        merged_data["language_upgrades"] = raw.get("languageUpgrades")
+                    if isinstance(raw.get("upgradedVersion"), str):
+                        merged_data["upgraded_version"] = raw.get("upgradedVersion")
+                    if isinstance(raw.get("feedbackSource"), str):
+                        merged_data["feedback_source"] = raw.get("feedbackSource")
+                    resp.response_data = merged_data
+                    completed += 1
+                except Exception as exc:
+                    failed += 1
+                    last_error = str(exc)
+
+                attempt.ai_grading_progress = {
+                    "total": total,
+                    "completed": completed,
+                    "failed": failed,
+                    "stage": "grading_writing",
+                }
+                db.commit()
+
+            # Finalize status safely — NEVER stamp 0.0 GRADED when AI failed
+            if completed == 0 and failed > 0:
+                await ai_grader_user_limiter.rollback(user_id)
+                attempt.ai_grading_status = AIGradingStatus.FAILED
+                attempt.ai_grading_error = (last_error or "AI grading failed")[:500]
+                attempt.ai_grading_progress = {
+                    "total": total,
+                    "completed": 0,
+                    "failed": failed,
+                    "stage": "failed",
+                }
+                attempt.status = AttemptStatus.SUBMITTED
+            elif failed > 0:
+                attempt.ai_grading_status = AIGradingStatus.PARTIAL
+                attempt.ai_grading_error = (last_error or f"{failed}/{total} câu chấm AI thất bại")[:500]
+                attempt.ai_grading_progress = {
+                    "total": total,
+                    "completed": completed,
+                    "failed": failed,
+                    "stage": "partial",
+                }
+                self._recompute_attempt_scores(db, attempt)
+                attempt.status = AttemptStatus.SUBMITTED
+            else:
+                attempt.ai_grading_status = AIGradingStatus.COMPLETED
+                attempt.ai_grading_error = None
+                attempt.ai_grading_progress = {
+                    "total": total,
+                    "completed": completed,
+                    "failed": 0,
+                    "stage": "completed",
+                }
+                scores_summary = self._recompute_attempt_scores(db, attempt)
+                if is_practice_test:
+                    test_obj = db.query(Test).filter(Test.id == attempt.test_id).first()
+                    passing = float(test_obj.passing_score or 60.0) if test_obj else 60.0
+                    attempt.status = AttemptStatus.GRADED
+                    attempt.passed = float(attempt.percentage_score or 0.0) >= passing
+                    attempt.band_score = scores_summary.get("effective_band")
+
+            db.commit()
+            await recommendation_service.invalidate_student_recommendation_cache(db, attempt.student_id)
+        except Exception as exc:
+            print(f"Error in background writing grading task for attempt {attempt_id}: {exc}")
+            try:
+                attempt = db.query(TestAttempt).filter(TestAttempt.id == attempt_id).first()
+                if attempt:
+                    attempt.ai_grading_status = AIGradingStatus.FAILED
+                    attempt.ai_grading_error = str(exc)[:500]
+                    attempt.status = AttemptStatus.SUBMITTED
+                    db.commit()
+            except Exception:
+                db.rollback()
+        finally:
+            db.close()
 
     async def submit_guest_attempt(
         self, 
@@ -499,6 +695,26 @@ class AttemptService:
 
         attempt.submitted_at = datetime.now(timezone.utc)
         attempt.time_taken_seconds = int((attempt.submitted_at - attempt.started_at).total_seconds())
+
+        # Server-side time limit check (120s grace logged; class test > 300s overtime rejected)
+        is_late_submission = False
+        overtime_seconds = 0
+        test_obj = attempt.test
+        time_limit_raw = getattr(test_obj, "time_limit_minutes", None) if test_obj is not None else None
+        if isinstance(time_limit_raw, (int, float)) and time_limit_raw > 0 and attempt.started_at is not None:
+            limit_secs = int(time_limit_raw) * 60
+            elapsed_secs = float(attempt.time_taken_seconds)
+            if elapsed_secs > limit_secs:
+                overtime_seconds = int(elapsed_secs - limit_secs)
+            if getattr(test_obj, "class_id", None) is not None and elapsed_secs > limit_secs + 300:
+                attempt.status = AttemptStatus.EXPIRED
+                db.commit()
+                raise APIException(
+                    status_code=400,
+                    code="ATTEMPT_TIME_EXPIRED",
+                    message="Đã quá thời gian làm bài quy định.",
+                )
+            is_late_submission = elapsed_secs > limit_secs + 120
         
         # 2. Prepare Data
         questions_query = (
@@ -607,36 +823,26 @@ class AttemptService:
                 resp = db.query(TestResponse).filter(TestResponse.attempt_id == attempt.id, TestResponse.question_id == q_id).first()
                 if resp:
                     if isinstance(result, Exception):
-                        resp.ai_feedback = json.dumps({"error": str(result)})
+                        resp.ai_feedback = f"AI grading failed: {result}"
                         any_manual_grading_required = True
                     else:
-                        resp.ai_feedback = json.dumps(result)
+                        raw_data = result.get("raw", {}) if isinstance(result, dict) else {}
+                        resp.ai_feedback = str(raw_data.get("detailedFeedback") or "")
                         resp.auto_graded = True
-                        # Parse score and rubric from AI
-                        raw_data = result.get("raw", {})
                         if "overallScore" in raw_data:
-                            band = float(raw_data["overallScore"])
+                            band = round_ielts_band(float(raw_data["overallScore"]))
                             resp.ai_band_score = band
+                            resp.band_score = band
                             resp.ai_points_earned = round((band / 9.0) * max_pts, 2)
                             resp.points_earned = resp.ai_points_earned
                             total_points_earned += resp.points_earned
 
                         criteria = raw_data.get("criteriaScores") or raw_data.get("rubricScores") or {}
                         if isinstance(criteria, dict) and criteria:
-                            val_tr = float(criteria.get("taskResponse") or criteria.get("task_response") or 0.0)
-                            val_cc = float(criteria.get("coherenceCohesion") or criteria.get("coherence_cohesion") or 0.0)
-                            val_lr = float(criteria.get("lexicalResource") or criteria.get("lexical_resource") or 0.0)
-                            val_gr = float(criteria.get("grammaticalRange") or criteria.get("grammatical_range") or 0.0)
-                            resp.ai_rubric_scores = {
-                                "task_response": val_tr,
-                                "taskResponse": val_tr,
-                                "coherence_cohesion": val_cc,
-                                "coherenceCohesion": val_cc,
-                                "lexical_resource": val_lr,
-                                "lexicalResource": val_lr,
-                                "grammatical_range": val_gr,
-                                "grammaticalRange": val_gr,
-                            }
+                            skill_guess = "speaking" if "pronunciation" in criteria or "fluencyCoherence" in criteria or "fluency_coherence" in criteria else "writing"
+                            norm_rubric = normalize_rubric_scores(criteria, skill_guess)
+                            resp.ai_rubric_scores = norm_rubric
+                            resp.rubric_scores = norm_rubric
 
                         if isinstance(raw_data, dict) and raw_data:
                             merged_data = dict(resp.response_data) if isinstance(resp.response_data, dict) else {}
@@ -778,7 +984,9 @@ class AttemptService:
     def get_attempt_detail_for_teacher(
         self,
         db: Session,
-        attempt_id: UUID
+        attempt_id: UUID,
+        viewer_id: Optional[UUID] = None,
+        viewer_role: Optional[UserRole] = None,
     ):
         attempt = db.query(TestAttempt).options(
             joinedload(TestAttempt.test),
@@ -787,6 +995,13 @@ class AttemptService:
 
         if not attempt:
             raise HTTPException(404, "Attempt not found")
+
+        if viewer_id is not None and viewer_role is not None:
+            from types import SimpleNamespace
+            from app.repositories.test_repository import test_repository
+            test_repository.assert_teacher_can_access_attempt(
+                db, attempt, SimpleNamespace(id=viewer_id, role=viewer_role)
+            )
 
         return self._build_full_attempt_response(db=db, attempt=attempt, is_teacher_view=True)
 
@@ -1271,94 +1486,6 @@ class AttemptService:
             "status": AttemptStatus.CANCELLED.value,
         }
 
-    def list_guest_attempts_history(
-        self,
-        db: Session,
-        guest_session_id: str,
-        limit: int = 20,
-    ) -> list[dict[str, Any]]:
-        """List unauthenticated guest test attempts ordered by started_at DESC."""
-        rows = (
-            db.query(
-                TestAttempt,
-                Test.title,
-                Test.time_limit_minutes,
-            )
-            .join(Test, Test.id == TestAttempt.test_id)
-            .filter(
-                TestAttempt.student_id.is_(None),
-                TestAttempt.guest_session_id == guest_session_id,
-                TestAttempt.deleted_at.is_(None),
-                Test.deleted_at.is_(None),
-            )
-            .order_by(TestAttempt.started_at.desc())
-            .limit(limit)
-            .all()
-        )
-        test_ids = list({attempt.test_id for attempt, _, _ in rows})
-        skill_map: dict[UUID, Optional[str]] = {}
-        if test_ids:
-            sections = (
-                db.query(TestSection.test_id, TestSection.skill_area)
-                .filter(
-                    TestSection.test_id.in_(test_ids),
-                    TestSection.deleted_at.is_(None),
-                )
-                .order_by(TestSection.order_number.asc())
-                .all()
-            )
-            for t_id, s_area in sections:
-                if t_id not in skill_map:
-                    skill_map[t_id] = self._safe_enum_str(s_area)
-
-        results: list[dict[str, Any]] = []
-        for attempt, test_title, time_limit_minutes in rows:
-            results.append(
-                {
-                    "id": attempt.id,
-                    "test_id": attempt.test_id,
-                    "test_title": test_title,
-                    "skill": skill_map.get(attempt.test_id),
-                    "status": attempt.status.value if hasattr(attempt.status, "value") else str(attempt.status),
-                    "score": float(attempt.total_score) if attempt.total_score is not None else None,
-                    "band_score": float(attempt.band_score) if attempt.band_score is not None else None,
-                    "started_at": attempt.started_at,
-                    "submitted_at": attempt.submitted_at,
-                    "time_limit_minutes": self._safe_int(time_limit_minutes),
-                    "time_taken_seconds": self._safe_int(attempt.time_taken_seconds),
-                }
-            )
-        return results
-
-    def get_guest_quota_session_summary(
-        self,
-        db: Session,
-        guest_session_id: str,
-    ) -> dict[str, Any]:
-        """Return guest session attempt summary for /public/quota without consuming quota."""
-        attempts_count = (
-            db.query(func.count(TestAttempt.id))
-            .join(Test, Test.id == TestAttempt.test_id)
-            .filter(
-                TestAttempt.student_id.is_(None),
-                TestAttempt.guest_session_id == guest_session_id,
-                TestAttempt.deleted_at.is_(None),
-                Test.deleted_at.is_(None),
-            )
-            .scalar()
-            or 0
-        )
-        recent_attempts = self.list_guest_attempts_history(db, guest_session_id=guest_session_id, limit=20)
-        in_progress_attempt = next(
-            (item for item in recent_attempts if item["status"] == AttemptStatus.IN_PROGRESS.value),
-            None,
-        )
-        return {
-            "attempts_count": int(attempts_count),
-            "in_progress_attempt": in_progress_attempt,
-            "recent_attempts": recent_attempts,
-        }
-
     def get_active_guest_attempt(
         self,
         db: Session,
@@ -1514,18 +1641,304 @@ class AttemptService:
             "recent_attempts": recent_attempts,
         }
     
+    def _recompute_attempt_scores(self, db: Session, attempt: TestAttempt) -> dict[str, Any]:
+        """Recompute total_score, percentage_score, skill_bands, ai_band_score, teacher_band_score across ALL responses."""
+        test_questions = (
+            db.query(TestQuestion)
+            .options(
+                joinedload(TestQuestion.question),
+                joinedload(TestQuestion.group)
+                .joinedload(QuestionGroup.part)
+                .joinedload(TestSectionPart.test_section),
+            )
+            .filter(TestQuestion.test_id == attempt.test_id)
+            .all()
+        )
+        responses_map = {
+            r.question_id: r
+            for r in db.query(TestResponse).filter(TestResponse.attempt_id == attempt.id).all()
+        }
+
+        total_points_earned = 0.0
+        max_total_points = 0.0
+
+        obj_earned = {"reading": 0.0, "listening": 0.0}
+        obj_max = {"reading": 0.0, "listening": 0.0}
+
+        w_ai: dict[str, Optional[float]] = {"task1": None, "task2": None}
+        w_teacher: dict[str, Optional[float]] = {"task1": None, "task2": None}
+        sp_ai: list[float] = []
+        sp_teacher: list[float] = []
+        has_any_teacher_subjective = False
+
+        for tq in test_questions:
+            max_pts = float(tq.points or 0.0)
+            max_total_points += max_pts
+            resp = responses_map.get(tq.question_id)
+            qb = tq.question or (resp.question if resp else None)
+            q_type = getattr(qb, "question_type", None) if qb else None
+
+            if resp is not None:
+                total_points_earned += float(resp.points_earned or 0.0)
+
+            group = getattr(tq, "group", None)
+            part = getattr(group, "part", None) if group else None
+            section = getattr(part, "test_section", None) if part else None
+            sec_skill = self._safe_enum_str(getattr(section, "skill_area", None)) if section else None
+            qb_skill = self._safe_enum_str(getattr(qb, "skill_area", None)) if qb else None
+            skill = sec_skill or qb_skill
+
+            if q_type is not None and QuestionType.is_auto_gradable(q_type):
+                bucket = "listening" if skill == "listening" else "reading"
+                obj_max[bucket] += max_pts
+                if resp is not None:
+                    obj_earned[bucket] += float(resp.points_earned or 0.0)
+            elif q_type == QuestionType.WRITING_TASK_1 and resp is not None:
+                if resp.ai_band_score is not None:
+                    w_ai["task1"] = float(resp.ai_band_score)
+                if resp.teacher_band_score is not None:
+                    w_teacher["task1"] = float(resp.teacher_band_score)
+                    has_any_teacher_subjective = True
+            elif q_type == QuestionType.WRITING_TASK_2 and resp is not None:
+                if resp.ai_band_score is not None:
+                    w_ai["task2"] = float(resp.ai_band_score)
+                if resp.teacher_band_score is not None:
+                    w_teacher["task2"] = float(resp.teacher_band_score)
+                    has_any_teacher_subjective = True
+            elif q_type in (
+                QuestionType.SPEAKING_PART_1,
+                QuestionType.SPEAKING_PART_2,
+                QuestionType.SPEAKING_PART_3,
+            ) and resp is not None:
+                if resp.ai_band_score is not None:
+                    sp_ai.append(float(resp.ai_band_score))
+                if resp.teacher_band_score is not None:
+                    sp_teacher.append(float(resp.teacher_band_score))
+                    has_any_teacher_subjective = True
+
+        # Fallback if test_questions wasn't mocked/loaded properly
+        if max_total_points == 0.0 and responses_map:
+            total_points_earned = sum(float(r.points_earned or 0.0) for r in responses_map.values())
+
+        reading_band = raw_score_to_ielts_band(obj_earned["reading"], obj_max["reading"], "reading") if obj_max["reading"] > 0 else None
+        listening_band = raw_score_to_ielts_band(obj_earned["listening"], obj_max["listening"], "listening") if obj_max["listening"] > 0 else None
+        writing_ai_band = compute_writing_band(w_ai["task1"], w_ai["task2"])
+        writing_teacher_band = compute_writing_band(w_teacher["task1"], w_teacher["task2"])
+        speaking_ai_band = round_ielts_band(sum(sp_ai) / len(sp_ai)) if sp_ai else None
+        speaking_teacher_band = round_ielts_band(sum(sp_teacher) / len(sp_teacher)) if sp_teacher else None
+
+        skill_bands: dict[str, Optional[float]] = {
+            "reading": reading_band,
+            "listening": listening_band,
+            "writing_ai": writing_ai_band,
+            "writing_teacher": writing_teacher_band,
+            "speaking_ai": speaking_ai_band,
+            "speaking_teacher": speaking_teacher_band,
+        }
+
+        ai_components = [b for b in (reading_band, listening_band, writing_ai_band, speaking_ai_band) if b is not None]
+        has_subjective_ai = writing_ai_band is not None or speaking_ai_band is not None
+        overall_ai_band = round_ielts_band(sum(ai_components) / len(ai_components)) if has_subjective_ai and ai_components else None
+
+        teacher_components = [
+            b for b in (reading_band, listening_band, writing_teacher_band, speaking_teacher_band) if b is not None
+        ]
+        overall_teacher_band = (
+            round_ielts_band(sum(teacher_components) / len(teacher_components))
+            if has_any_teacher_subjective and teacher_components
+            else None
+        )
+
+        obj_only_components = [b for b in (reading_band, listening_band) if b is not None]
+        effective_band = (
+            overall_teacher_band
+            if overall_teacher_band is not None
+            else (
+                overall_ai_band
+                if overall_ai_band is not None
+                else (round_ielts_band(sum(obj_only_components) / len(obj_only_components)) if obj_only_components else 0.0)
+            )
+        )
+
+        if max_total_points > 0:
+            attempt.total_score = round((total_points_earned / max_total_points) * 10.0, 2)
+            attempt.percentage_score = round((total_points_earned / max_total_points) * 100.0, 2)
+        else:
+            attempt.total_score = 0.0
+            attempt.percentage_score = 0.0
+
+        attempt.skill_bands = skill_bands
+        if overall_ai_band is not None:
+            attempt.ai_band_score = overall_ai_band
+        if overall_teacher_band is not None:
+            attempt.teacher_band_score = overall_teacher_band
+
+        return {
+            "total_points_earned": total_points_earned,
+            "max_total_points": max_total_points,
+            "skill_bands": skill_bands,
+            "ai_band_score": overall_ai_band,
+            "teacher_band_score": overall_teacher_band,
+            "effective_band": effective_band,
+        }
+
+    def get_grading_status(
+        self,
+        db: Session,
+        attempt_id: UUID,
+        user_id: UUID,
+        user_role: UserRole,
+    ) -> AttemptGradingStatusResponse:
+        attempt = db.query(TestAttempt).filter(TestAttempt.id == attempt_id, TestAttempt.deleted_at.is_(None)).first()
+        if not attempt:
+            raise HTTPException(404, "Attempt not found")
+        is_staff = user_role in (UserRole.TEACHER, UserRole.TA, UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN)
+        if not is_staff:
+            if attempt.student_id != user_id:
+                raise HTTPException(403, "Not authorized to view grading status")
+        elif user_role in (UserRole.TEACHER, UserRole.TA):
+            from types import SimpleNamespace
+            from app.repositories.test_repository import test_repository
+            test_repository.assert_teacher_can_access_attempt(
+                db, attempt, SimpleNamespace(id=user_id, role=user_role)
+            )
+        return AttemptGradingStatusResponse(
+            attempt_id=attempt.id,
+            status=attempt.status.value if hasattr(attempt.status, "value") else str(attempt.status),
+            ai_grading_status=attempt.ai_grading_status.value if hasattr(attempt.ai_grading_status, "value") else str(attempt.ai_grading_status),
+            ai_grading_error=attempt.ai_grading_error,
+            ai_grading_progress=attempt.ai_grading_progress,
+            band_score=float(attempt.band_score) if attempt.band_score is not None else None,
+            ai_band_score=float(attempt.ai_band_score) if attempt.ai_band_score is not None else None,
+            teacher_band_score=float(attempt.teacher_band_score) if attempt.teacher_band_score is not None else None,
+            skill_bands=attempt.skill_bands,
+            graded_at=attempt.graded_at,
+        )
+
+    async def retry_ai_grading(
+        self,
+        db: Session,
+        attempt_id: UUID,
+        user_id: UUID,
+        user_role: UserRole,
+        background_tasks: Optional[BackgroundTasks] = None,
+        force: bool = False,
+    ) -> AttemptGradingStatusResponse:
+        """Re-queue AI grading for Writing and/or Speaking responses that failed or have no AI score."""
+        attempt = (
+            db.query(TestAttempt)
+            .options(
+                joinedload(TestAttempt.test),
+                joinedload(TestAttempt.responses).joinedload(TestResponse.question),
+            )
+            .filter(TestAttempt.id == attempt_id, TestAttempt.deleted_at.is_(None))
+            .first()
+        )
+        if not attempt:
+            raise HTTPException(404, "Attempt not found")
+        is_staff = user_role in (UserRole.TEACHER, UserRole.TA, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN)
+        if not is_staff:
+            if attempt.student_id != user_id:
+                raise HTTPException(403, "Not authorized to retry AI grading")
+        elif user_role in (UserRole.TEACHER, UserRole.TA):
+            from types import SimpleNamespace
+            from app.repositories.test_repository import test_repository
+            test_repository.assert_teacher_can_access_attempt(
+                db, attempt, SimpleNamespace(id=user_id, role=user_role)
+            )
+        if attempt.ai_grading_status in (AIGradingStatus.QUEUED, AIGradingStatus.GRADING):
+            return self.get_grading_status(db, attempt_id, user_id, user_role)
+
+        writing_qids: list[UUID] = []
+        speaking_file_map: dict[str, str] = {}
+        speaking_flags: dict[str, bool] = {}
+        speaking_qids: list[UUID] = []
+
+        for resp in attempt.responses or []:
+            qb = resp.question
+            if not qb:
+                continue
+            needs_ai = force or resp.ai_band_score is None
+            if not needs_ai:
+                continue
+            if qb.question_type in (QuestionType.WRITING_TASK_1, QuestionType.WRITING_TASK_2):
+                if (resp.response_text or "").strip():
+                    writing_qids.append(qb.id)
+            elif qb.question_type in (
+                QuestionType.SPEAKING_PART_1,
+                QuestionType.SPEAKING_PART_2,
+                QuestionType.SPEAKING_PART_3,
+            ):
+                f_id = resp.response_data.get("file_upload_id") if isinstance(resp.response_data, dict) else None
+                if f_id:
+                    speaking_qids.append(qb.id)
+                    speaking_file_map[str(qb.id)] = str(f_id)
+                    speaking_flags[str(qb.id)] = bool(resp.flagged_for_review)
+
+        total_jobs = len(writing_qids) + len(speaking_qids)
+        if total_jobs == 0:
+            raise HTTPException(400, "Không có câu hỏi Writing/Speaking nào cần chấm lại bằng AI.")
+
+        is_practice = attempt.test is not None and attempt.test.class_id is None
+        attempt.ai_grading_status = AIGradingStatus.QUEUED
+        attempt.ai_grading_error = None
+        attempt.ai_grading_progress = {
+            "total": total_jobs,
+            "completed": 0,
+            "failed": 0,
+            "stage": "queued",
+        }
+        db.commit()
+
+        from app.services.test.speaking_service import speaking_service
+        import asyncio
+
+        def _enqueue(fn, *args):
+            if background_tasks is not None:
+                background_tasks.add_task(fn, *args)
+            else:
+                asyncio.create_task(fn(*args))
+
+        owner_id = attempt.student_id or user_id
+        if writing_qids:
+            _enqueue(self._grade_writing_in_background, attempt.id, writing_qids, owner_id, is_practice)
+        if speaking_qids:
+            _enqueue(
+                speaking_service._grade_speaking_in_background,
+                attempt.id,
+                speaking_qids,
+                speaking_file_map,
+                speaking_flags,
+                owner_id,
+            )
+
+        return AttemptGradingStatusResponse(
+            attempt_id=attempt.id,
+            status=attempt.status.value if hasattr(attempt.status, "value") else str(attempt.status),
+            ai_grading_status=attempt.ai_grading_status.value,
+            ai_grading_error=None,
+            ai_grading_progress=attempt.ai_grading_progress,
+            band_score=float(attempt.band_score) if attempt.band_score is not None else None,
+            ai_band_score=float(attempt.ai_band_score) if attempt.ai_band_score is not None else None,
+            teacher_band_score=float(attempt.teacher_band_score) if attempt.teacher_band_score is not None else None,
+            skill_bands=attempt.skill_bands,
+            graded_at=attempt.graded_at,
+        )
+
     async def grade_attempt(
         self,
         db: Session,
         attempt_id: UUID,
         teacher_id: UUID,
-        data: GradeAttemptRequest
+        data: GradeAttemptRequest,
+        viewer_role: Optional[UserRole] = None,
     ):
         attempt = (
             db.query(TestAttempt)
+            .options(joinedload(TestAttempt.test))
             .filter(
                 TestAttempt.id == attempt_id,
-                TestAttempt.status == AttemptStatus.SUBMITTED
+                TestAttempt.status.in_([AttemptStatus.SUBMITTED, AttemptStatus.GRADED]),
             )
             .first()
         )
@@ -1533,40 +1946,76 @@ class AttemptService:
         if not attempt:
             raise HTTPException(404, "Attempt not found or not ready for grading")
 
-        total_points = 0
-        max_points = 0
+        if viewer_role is not None:
+            from types import SimpleNamespace
+            from app.repositories.test_repository import test_repository
+            test_repository.assert_teacher_can_access_attempt(
+                db, attempt, SimpleNamespace(id=teacher_id, role=viewer_role)
+            )
 
-        # Fetch all TestQuestion records once
         test_questions = db.query(TestQuestion).filter(
             TestQuestion.test_id == attempt.test_id
         ).all()
         points_map = {tq.question_id: float(tq.points) for tq in test_questions}
-        
-        # Fetch all responses once
+
         responses_map = {
-            resp.question_id: resp 
-            for resp in db.query(TestResponse).filter(
-            TestResponse.attempt_id == attempt_id
-            ).all()
+            resp.question_id: resp
+            for resp in db.query(TestResponse)
+            .options(joinedload(TestResponse.question))
+            .filter(TestResponse.attempt_id == attempt_id)
+            .all()
         }
-        
+
         for item in data.questions:
             resp = responses_map.get(item.question_id)
             if not resp:
                 continue
 
-            max_q_points = points_map.get(item.question_id, 0)
-            max_points += max_q_points
+            qb = resp.question
+            q_type = getattr(qb, "question_type", None) if qb else None
+            is_speaking = q_type in (
+                QuestionType.SPEAKING_PART_1,
+                QuestionType.SPEAKING_PART_2,
+                QuestionType.SPEAKING_PART_3,
+            )
+            skill_name = "speaking" if is_speaking else "writing"
 
-            resp.teacher_points_earned = item.teacher_points_earned
-            resp.teacher_band_score = item.teacher_band_score
-            resp.teacher_rubric_scores = item.teacher_rubric_scores
+            norm_teacher_rubric = normalize_rubric_scores(item.teacher_rubric_scores, skill_name)
+            teacher_band = item.teacher_band_score
+            if teacher_band is None and norm_teacher_rubric:
+                keys = (
+                    ("fluency_coherence", "lexical_resource", "grammatical_range", "pronunciation")
+                    if is_speaking
+                    else ("task_response", "coherence_cohesion", "lexical_resource", "grammatical_range")
+                )
+                vals = [norm_teacher_rubric[k] for k in keys if k in norm_teacher_rubric]
+                if vals:
+                    teacher_band = round_ielts_band(sum(vals) / len(vals))
+            elif teacher_band is not None:
+                teacher_band = round_ielts_band(float(teacher_band))
+
+            max_q_points = points_map.get(item.question_id, 0.0)
+            teacher_pts = item.teacher_points_earned
+            if max_q_points > 0:
+                teacher_pts = max(0.0, min(max_q_points, float(teacher_pts)))
+
+            resp.teacher_points_earned = teacher_pts
+            resp.teacher_band_score = teacher_band
+            resp.teacher_rubric_scores = norm_teacher_rubric
             resp.teacher_feedback = item.teacher_feedback
 
-            resp.points_earned = item.teacher_points_earned
-            total_points += item.teacher_points_earned
-        
-        self.finalize_score(attempt, total_points, max_points, False)
+            # Sync effective columns without ever touching ai_* columns
+            resp.points_earned = teacher_pts
+            if teacher_band is not None:
+                resp.band_score = teacher_band
+            if norm_teacher_rubric is not None:
+                resp.rubric_scores = norm_teacher_rubric
+
+        # Recompute scores across ALL responses (preserves Reading/Listening points!)
+        scores_summary = self._recompute_attempt_scores(db, attempt)
+        attempt.band_score = scores_summary.get("effective_band")
+        passing_score = float(attempt.test.passing_score or 60.0) if attempt.test else 60.0
+        attempt.passed = float(attempt.percentage_score or 0.0) >= passing_score
 
         attempt.teacher_feedback = data.overall_feedback
         attempt.graded_by = teacher_id
@@ -1584,40 +2033,42 @@ class AttemptService:
                 "graded_by": str(teacher_id),
                 "total_score": float(attempt.total_score or 0),
                 "percentage_score": float(attempt.percentage_score or 0),
-                "band_score": float(attempt.band_score or 0)
+                "band_score": float(attempt.band_score or 0),
+                "ai_band_score": float(attempt.ai_band_score) if attempt.ai_band_score is not None else None,
+                "teacher_band_score": float(attempt.teacher_band_score) if attempt.teacher_band_score is not None else None,
             }
         )
-        
+
         db.commit()
         db.refresh(attempt)
 
         await recommendation_service.invalidate_student_recommendation_cache(db, attempt.student_id)
 
-        noti = NotificationCreate(
-            user_id=attempt.student_id,
-            title="Kết quả bài kiểm tra đã có",
-            content=(
-                f"Bài kiểm tra của bạn đã được chấm. "
-                f"Band score: {attempt.band_score}, "
-                f"{'Đạt' if attempt.passed else 'Chưa đạt'}."
-            ),
-            notification_type=NotificationType.GRADE_AVAILABLE,
-            priority=NotificationPriority.NORMAL,
-            action_url=f"/student/tests/results/{attempt.id}",
-        )
+        if attempt.student_id:
+            noti = NotificationCreate(
+                user_id=attempt.student_id,
+                title="Kết quả bài kiểm tra đã có",
+                content=(
+                    f"Bài kiểm tra của bạn đã được chấm. "
+                    f"Band score: {attempt.band_score}, "
+                    f"{'Đạt' if attempt.passed else 'Chưa đạt'}."
+                ),
+                notification_type=NotificationType.GRADE_AVAILABLE,
+                priority=NotificationPriority.NORMAL,
+                action_url=f"/student/tests/results/{attempt.id}",
+            )
 
-        await notification_service.send_notification(
-            db=db,
-            noti_info=noti
-        )
+            await notification_service.send_notification(
+                db=db,
+                noti_info=noti
+            )
 
-        # Reload attempt with relationships for proper response
         attempt = db.query(TestAttempt).options(
             joinedload(TestAttempt.test),
             joinedload(TestAttempt.responses).joinedload(TestResponse.question)
         ).filter(TestAttempt.id == attempt_id).first()
 
-        return self._build_full_attempt_response(db=db, attempt=attempt)
+        return self._build_full_attempt_response(db=db, attempt=attempt, is_teacher_view=True)
 
 
 
@@ -1638,23 +2089,9 @@ class AttemptService:
         # 2. Thực hiện chấm điểm
         return grader.check(user_answer, correct_answer)
 
-    def _calculate_band_score(self, percentage: float) -> float:
-        """
-        Convert percentage to IELTS band score (0-9, step 0.5)
-        Rough conversion for reading/listening simulation
-        """
-        if percentage < 0:
-            return 0.0
-        if percentage >= 100:
-            return 9.0
-        
-        # Simple linear conversion table simulation
-        # 0-9 scale mapping
-        score = (percentage / 100) * 9
-        
-        # Round to nearest 0.5
-        band = round(score * 2) / 2
-        return band
+    def _calculate_band_score(self, percentage: float, skill: str = "listening") -> float:
+        """Convert score ratio to IELTS band score (0-9, step 0.5) using Cambridge 40-question lookup table."""
+        return raw_score_to_ielts_band(percentage, 100.0, skill=skill)
     
     def finalize_score(self, attempt, total_points_earned, max_total_points, any_manual_grading_required):
         # Calculate percentage and scale total_score to max = 10
@@ -1941,9 +2378,19 @@ class AttemptService:
             
             total_score=float(attempt.total_score or 0),
             percentage_score=float(attempt.percentage_score or 0),
-            band_score=float(attempt.band_score) if attempt.band_score else None,
+            band_score=float(attempt.band_score) if attempt.band_score is not None else None,
+            ai_band_score=float(attempt.ai_band_score) if getattr(attempt, 'ai_band_score', None) is not None else None,
+            teacher_band_score=float(attempt.teacher_band_score) if getattr(attempt, 'teacher_band_score', None) is not None else None,
+            skill_bands=attempt.skill_bands if isinstance(getattr(attempt, 'skill_bands', None), dict) else None,
             passed=attempt.passed,
             status=attempt.status.value if attempt.status else None,
+            ai_grading_status=(
+                attempt.ai_grading_status.value
+                if hasattr(getattr(attempt, 'ai_grading_status', None), 'value')
+                else str(getattr(attempt, 'ai_grading_status', None) or "none")
+            ),
+            ai_grading_error=getattr(attempt, 'ai_grading_error', None),
+            ai_grading_progress=attempt.ai_grading_progress if isinstance(getattr(attempt, 'ai_grading_progress', None), dict) else None,
             
             ai_feedback=(
                 {"freemium_locked": True}

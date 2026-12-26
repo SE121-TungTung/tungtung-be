@@ -9,6 +9,7 @@ celery_app = Celery(
     include=[
         "app.tasks.ga_tasks",
         "app.tasks.cleanup_guest",  # Guest cleanup cron
+        "app.tasks.class_status_tasks",  # Daily class status sync
     ]
 )
 
@@ -27,6 +28,10 @@ celery_app.conf.update(
         "cleanup-guest-test-attempts-daily": {
             "task": "app.tasks.cleanup_guest.cleanup_guest_test_attempts",
             "schedule": crontab(hour=3, minute=10),
+        },
+        "sync-class-statuses-daily": {
+            "task": "app.tasks.class_status_tasks.sync_class_statuses_daily",
+            "schedule": crontab(hour=0, minute=5),
         },
     },
 )

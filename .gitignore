@@ -17,3 +17,4 @@ artifacts/
 
 # Local extracted PDF/OCR datasets (not tracked in Git)
 scripts/seeds/extracted/
+scripts/data/ielts_trainer_2/

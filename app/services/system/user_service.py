@@ -707,11 +707,16 @@ class UserService(BaseService):
         for enrollment in enrollments:
             class_ids.add(enrollment.class_id)
 
-        # Teacher
+        # Teacher (main, substitute, or TA)
+        from app.services.academic.class_status import (
+            compute_effective_class_status,
+            teacher_class_membership_filter,
+        )
+
         teaching_classes = (
             db.query(Class)
             .filter(
-                Class.teacher_id == current_user.id,
+                teacher_class_membership_filter(current_user.id),
                 Class.deleted_at.is_(None)
             )
             .all()
@@ -738,6 +743,7 @@ class UserService(BaseService):
 
         result = []
 
+        today = date.today()
         for class_ in classes:
             classmates = (
                 db.query(User)
@@ -779,6 +785,9 @@ class UserService(BaseService):
                 "start_date": class_.start_date,
                 "end_date": class_.end_date,
                 "status": class_.status,
+                "effective_status": compute_effective_class_status(
+                    class_.status, class_.start_date, class_.end_date, today=today
+                ),
                 "course_name": class_.course.name if class_.course else None,
                 "room_name": class_.room.name if class_.room else None,
                 "teacher": {
@@ -863,17 +872,17 @@ class UserService(BaseService):
         }
 
     def _get_teacher_stats(self, db: Session, teacher_id: UUID, today: date) -> dict:
-        assigned_class_filter = or_(
-            Class.teacher_id == teacher_id,
-            Class.ta_id == teacher_id,
+        from app.services.academic.class_status import (
+            active_class_on_date_filter,
+            completed_class_on_date_filter,
+            teacher_class_membership_filter,
+            upcoming_class_on_date_filter,
         )
 
+        assigned_class_filter = teacher_class_membership_filter(teacher_id)
+
         teacher_class_ids_stmt = select(Class.id).where(
-            or_(
-                Class.teacher_id == teacher_id,
-                Class.substitute_teacher_id == teacher_id,
-                Class.ta_id == teacher_id,
-            ),
+            assigned_class_filter,
             Class.deleted_at.is_(None),
         )
 
@@ -882,7 +891,27 @@ class UserService(BaseService):
             .filter(
                 assigned_class_filter,
                 Class.deleted_at.is_(None),
-                Class.status.in_(self._OPERATIONAL_CLASS_STATUSES),
+                active_class_on_date_filter(today),
+            )
+            .count()
+        )
+
+        upcoming_classes_count = (
+            db.query(Class)
+            .filter(
+                assigned_class_filter,
+                Class.deleted_at.is_(None),
+                upcoming_class_on_date_filter(today),
+            )
+            .count()
+        )
+
+        completed_classes_count = (
+            db.query(Class)
+            .filter(
+                assigned_class_filter,
+                Class.deleted_at.is_(None),
+                completed_class_on_date_filter(today),
             )
             .count()
         )
@@ -893,7 +922,7 @@ class UserService(BaseService):
             .filter(
                 assigned_class_filter,
                 Class.deleted_at.is_(None),
-                Class.status.in_(self._OPERATIONAL_CLASS_STATUSES),
+                active_class_on_date_filter(today),
                 ClassEnrollment.status == EnrollmentStatus.ACTIVE,
             )
             .distinct()
@@ -931,12 +960,63 @@ class UserService(BaseService):
             .count()
         )
 
+        from app.models.kpi import KPIRecord, Salary
+
+        latest_kpi = (
+            db.query(KPIRecord)
+            .options(joinedload(KPIRecord.period))
+            .filter(KPIRecord.staff_id == teacher_id)
+            .order_by(KPIRecord.updated_at.desc())
+            .first()
+        )
+        latest_salary = (
+            db.query(Salary)
+            .filter(Salary.teacher_id == teacher_id)
+            .order_by(Salary.period.desc())
+            .first()
+        )
+
         return {
             "role": "teacher",
             "active_classes": active_classes_count,
+            "upcoming_classes": upcoming_classes_count,
+            "completed_classes": completed_classes_count,
             "total_students": total_students,
             "sessions_today": sessions_today,
-            "pending_grading_count": pending_grading
+            "pending_grading_count": pending_grading,
+            "latest_kpi_score": (
+                round(float(latest_kpi.total_score) * 100, 1)
+                if latest_kpi and latest_kpi.total_score is not None
+                else None
+            ),
+            "latest_kpi_status": (
+                latest_kpi.approval_status.value
+                if latest_kpi and latest_kpi.approval_status
+                else None
+            ),
+            "latest_kpi_period": (
+                latest_kpi.period.name
+                if latest_kpi and latest_kpi.period
+                else None
+            ),
+            "latest_kpi_bonus": (
+                float(latest_kpi.bonus_amount)
+                if latest_kpi and latest_kpi.bonus_amount is not None
+                else None
+            ),
+            "latest_salary_net": (
+                float(latest_salary.net_salary)
+                if latest_salary and latest_salary.net_salary is not None
+                else None
+            ),
+            "latest_salary_status": (
+                latest_salary.status.value
+                if latest_salary and latest_salary.status
+                else None
+            ),
+            "latest_salary_period": (
+                latest_salary.period if latest_salary else None
+            ),
         }
 
     def _get_center_admin_stats(self, db: Session, today: date) -> dict:

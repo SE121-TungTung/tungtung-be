@@ -300,6 +300,35 @@ ai_grader_user_limiter = RateLimiter(
     by_ip=False,
 )
 
+exam_ai_import_limiter = RateLimiter(
+    resource="exam_ai_import",
+    role_limits={
+        UserRole.TEACHER: 25,
+        UserRole.TA: 25,
+        UserRole.CENTER_ADMIN: 100,
+        UserRole.SYSTEM_ADMIN: 100,
+    },
+    default_limit=20,
+    period_seconds=86400,
+    by_ip=False,
+)
+
+exam_ai_helper_limiter = RateLimiter(
+    resource="exam_ai_helper",
+    role_limits={
+        UserRole.GUEST: 10,
+        UserRole.GUEST_STUDENT: 10,
+        UserRole.STUDENT: 40,
+        UserRole.TEACHER: 150,
+        UserRole.TA: 150,
+        UserRole.CENTER_ADMIN: 300,
+        UserRole.SYSTEM_ADMIN: 300,
+    },
+    default_limit=40,
+    period_seconds=86400,
+    by_ip=False,
+)
+
 flashcard_ai_generate_limiter = RateLimiter(
     resource="flashcard_ai_generate",
     role_limits={

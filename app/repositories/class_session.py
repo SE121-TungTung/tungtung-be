@@ -1,6 +1,11 @@
 import math
+from datetime import date
 
 from app.models.academic import Room
+from app.services.academic.class_status import (
+    compute_effective_class_status,
+    teacher_class_membership_filter,
+)
 from sqlalchemy.orm import Session
 from typing import List
 from app.routers.generic_crud import CRUDBase
@@ -31,7 +36,7 @@ class ClassRepository(CRUDBase):
         # 2. Khởi tạo Base Query để đếm (Chưa cần joinedload để count cho nhẹ)
         base_query = (
             db.query(Class)
-            .filter(Class.teacher_id == teacher_id)
+            .filter(teacher_class_membership_filter(teacher_id))
             .filter(Class.deleted_at.is_(None)) # Chỉ lấy lớp chưa bị xóa mềm
         )
 
@@ -62,6 +67,7 @@ class ClassRepository(CRUDBase):
         )
 
         # 5. Explicit Mapping: Ép kiểu tường minh từng ORM Object sang Pydantic Model
+        today = date.today()
         results = []
         for c in classes:
             item = ClassResponse.model_validate(c)
@@ -69,6 +75,9 @@ class ClassRepository(CRUDBase):
             item.teacher_name = c.teacher.full_name if c.teacher else None
             item.substitute_teacher_name = c.substitute_teacher.full_name if c.substitute_teacher else None
             item.room_name = c.room.name if c.room else None
+            item.effective_status = compute_effective_class_status(
+                c.status, c.start_date, c.end_date, today=today
+            )
             results.append(item)
 
         # 6. Trả về chuẩn format

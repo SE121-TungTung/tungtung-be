@@ -41,6 +41,7 @@ class ClassResponse(ClassBase):
     substitute_teacher_name: Optional[str] = None
     ta_name: Optional[str] = None
     room_name: Optional[str] = None
+    effective_status: Optional[str] = None
 
     model_config = {
         "from_attributes": True
