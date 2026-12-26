@@ -48,5 +48,9 @@ class ChatbotDocumentPreviewResponse(BaseModel):
     content_preview: Optional[str] = None
     has_preview: bool = False
     truncated: bool = False
+    page_count: Optional[int] = None
+    extracted_chars: int = 0
+    is_scanned_pdf: bool = False
+    warning_message: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
