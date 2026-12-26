@@ -14,10 +14,13 @@ import time
 
 from app.models.test import (
     Test, TestAttempt, TestQuestion, TestResponse,
-    QuestionBank, QuestionType, AttemptStatus
+    QuestionBank, QuestionType, AttemptStatus, AIGradingStatus
 )
+from app.models.user import User, UserRole
 from app.models.file_upload import FileUpload
 from app.services.test.ai_grade import ai_grade_service
+from app.services.test.test_grader_service import normalize_rubric_scores, round_ielts_band
+from app.core.rate_limit import ai_grader_user_limiter
 from app.schemas.test.speaking import (
     PreUploadResponse,
     BatchSubmitSpeakingRequest,
@@ -231,6 +234,72 @@ class SpeakingService:
                 )
             )
         
+        # Respect Test.ai_grading_enabled on class tests — do not consume quota or queue AI when disabled
+        test_obj = attempt.test
+        ai_enabled_for_test = not (
+            test_obj is not None
+            and getattr(test_obj, "class_id", None) is not None
+            and getattr(test_obj, "ai_grading_enabled", True) is False
+        )
+        if not ai_enabled_for_test:
+            if attempt.status == AttemptStatus.IN_PROGRESS:
+                attempt.status = AttemptStatus.SUBMITTED
+                attempt.submitted_at = attempt.submitted_at or datetime.now(timezone.utc)
+            attempt.ai_grading_status = AIGradingStatus.NONE
+            attempt.ai_grading_error = None
+            attempt.ai_grading_progress = None
+            audit_service.log(
+                db=db,
+                user_id=user_id,
+                action=AuditAction.SUBMIT,
+                table_name="test_attempts",
+                record_id=attempt.id,
+                new_values={
+                    "speaking_submitted": True,
+                    "total_questions": len(question_results),
+                    "processed_count": len(question_results),
+                    "failed_count": 0,
+                    "ai_total_points": 0.0,
+                    "background_grading": False,
+                    "ai_grading_enabled": False,
+                },
+            )
+            db.commit()
+            processing_time = time.time() - start_time
+            return BatchSubmitSpeakingResponse(
+                attempt_id=attempt_id,
+                test_id=attempt.test_id,
+                submitted_at=datetime.now(timezone.utc),
+                total_questions=len(question_results),
+                processed_count=len(question_results),
+                failed_count=0,
+                question_results=question_results,
+                ai_overall_scores=None,
+                ai_total_points=0.0,
+                ai_rubric_scores=None,
+                max_total_points=total_max_points,
+                status=attempt.status.value,
+                requires_teacher_review=True,
+                processing_time_seconds=round(processing_time, 2),
+            )
+
+        # Enforce AI grader quota before queueing speaking grading
+        raw_role = db.query(User.role).filter(User.id == user_id).scalar()
+        user_role = raw_role if isinstance(raw_role, (UserRole, str)) else None
+        await ai_grader_user_limiter.check_and_consume(user_id, user_role)
+
+        # Mark attempt status for polling UI
+        if attempt.status == AttemptStatus.IN_PROGRESS:
+            attempt.status = AttemptStatus.SUBMITTED
+            attempt.submitted_at = attempt.submitted_at or datetime.now(timezone.utc)
+        attempt.ai_grading_status = AIGradingStatus.QUEUED
+        attempt.ai_grading_error = None
+        attempt.ai_grading_progress = {
+            "total": len(question_ids),
+            "completed": 0,
+            "failed": 0,
+            "stage": "queued",
+        }
         db.commit()
         
         # ============================================================
@@ -324,6 +393,16 @@ class SpeakingService:
                 return
             test_obj = db.query(Test).filter(Test.id == attempt.test_id).first()
             is_practice = bool(test_obj and test_obj.class_id is None)
+
+            attempt.ai_grading_status = AIGradingStatus.GRADING
+            attempt.ai_grading_error = None
+            attempt.ai_grading_progress = {
+                "total": len(question_ids),
+                "completed": 0,
+                "failed": 0,
+                "stage": "grading_speaking",
+            }
+            db.commit()
             
             # 2. Fetch questions
             questions = db.query(QuestionBank).filter(
@@ -345,9 +424,9 @@ class SpeakingService:
             ).all()
             points_map = {tq.question_id: float(tq.points) for tq in test_questions}
             
-            # 5. Create grading tasks
-            grading_tasks = []
+            # 5. Create bounded grading batch (max_concurrent=2 prevents VPS OOM/timeout)
             valid_questions = []
+            pairs_to_grade = []
             
             for q_id in question_ids:
                 question = question_map.get(q_id)
@@ -357,21 +436,17 @@ class SpeakingService:
                     continue
                 
                 valid_questions.append(question)
-                grading_tasks.append(
-                    self._grade_single_question(
-                        question=question,
-                        audio_url=file_meta.file_path,
-                        file_upload_id=file_meta.id
-                    )
-                )
+                pairs_to_grade.append((question, file_meta.file_path))
             
-            # Run parallel AI grading
-            grading_results = await asyncio.gather(
-                *grading_tasks,
-                return_exceptions=True
+            grading_results = await ai_grade_service.batch_grade_speaking(
+                pairs_to_grade,
+                max_concurrent=2,
             )
             
-            # 6. Save results
+            # 6. Save results & track failures safely
+            completed_count = 0
+            failed_count = 0
+            last_error = ""
             for i, question in enumerate(valid_questions):
                 grading_result = grading_results[i]
                 f_id = file_ids_map.get(str(question.id))
@@ -380,28 +455,16 @@ class SpeakingService:
                 flagged = response_items_flagged.get(str(question.id), False)
                 
                 if isinstance(grading_result, Exception):
-                    # Save response without AI results
+                    failed_count += 1
+                    last_error = str(grading_result)
                     continue
                 
                 # Extract AI results
-                raw = grading_result.get("raw", {})
-                ai_band = float(raw.get("overallScore", 0))
+                raw = grading_result.get("raw", {}) if isinstance(grading_result, dict) else {}
+                ai_band = round_ielts_band(float(raw.get("overallScore", 0)))
                 
-                # Map rubric scores supporting both snake_case and camelCase
                 criteria = raw.get("criteriaScores", {}) or raw.get("rubricScores", {}) or {}
-                val_fc = float(criteria.get("fluencyCoherence") or criteria.get("fluency_coherence") or 0.0)
-                val_lr = float(criteria.get("lexicalResource") or criteria.get("lexical_resource") or 0.0)
-                val_gr = float(criteria.get("grammaticalRange") or criteria.get("grammatical_range") or 0.0)
-                val_pr = float(criteria.get("pronunciation") or 0.0)
-                ai_rubric = {
-                    "fluency_coherence": val_fc,
-                    "fluencyCoherence": val_fc,
-                    "lexical_resource": val_lr,
-                    "lexicalResource": val_lr,
-                    "grammatical_range": val_gr,
-                    "grammaticalRange": val_gr,
-                    "pronunciation": val_pr
-                }
+                ai_rubric = normalize_rubric_scores(criteria, "speaking")
                 
                 ai_feedback = raw.get("detailedFeedback")
                 ai_transcript = raw.get("transcript")
@@ -412,11 +475,10 @@ class SpeakingService:
                 speech_metrics = raw.get("speechMetrics")
                 expected_ipa = raw.get("expectedIpa")
                 actual_ipa = raw.get("actualIpa")
+                feedback_source = raw.get("feedbackSource")
                 
                 # Convert band score to points
-                ai_points = 0.0
-                if ai_band > 0:
-                    ai_points = round((ai_band / 9.0) * max_points, 2)
+                ai_points = round((ai_band / 9.0) * max_points, 2) if ai_band > 0 else 0.0
                 
                 # Save Response to DB
                 self._save_or_update_response(
@@ -439,38 +501,54 @@ class SpeakingService:
                     expected_ipa=expected_ipa,
                     actual_ipa=actual_ipa,
                     is_practice=is_practice,
+                    feedback_source=feedback_source,
                 )
+                completed_count += 1
 
-            if is_practice and attempt.status in (
-                AttemptStatus.SUBMITTED,
-                AttemptStatus.GRADED,
-            ):
+            total_q = len(valid_questions)
+            if completed_count == 0 and failed_count > 0:
+                await ai_grader_user_limiter.rollback(user_id)
+                attempt.ai_grading_status = AIGradingStatus.FAILED
+                attempt.ai_grading_error = (last_error or "AI speaking grading failed")[:500]
+                attempt.ai_grading_progress = {
+                    "total": total_q,
+                    "completed": 0,
+                    "failed": failed_count,
+                    "stage": "failed",
+                }
+                attempt.status = AttemptStatus.SUBMITTED
+            elif failed_count > 0:
+                attempt.ai_grading_status = AIGradingStatus.PARTIAL
+                attempt.ai_grading_error = (last_error or f"{failed_count}/{total_q} câu nói chấm AI thất bại")[:500]
+                attempt.ai_grading_progress = {
+                    "total": total_q,
+                    "completed": completed_count,
+                    "failed": failed_count,
+                    "stage": "partial",
+                }
+                from app.services.test.test_attempt_service import attempt_service
+                attempt_service._recompute_attempt_scores(db, attempt)
+                attempt.status = AttemptStatus.SUBMITTED
+            else:
+                attempt.ai_grading_status = AIGradingStatus.COMPLETED
+                attempt.ai_grading_error = None
+                attempt.ai_grading_progress = {
+                    "total": total_q,
+                    "completed": completed_count,
+                    "failed": 0,
+                    "stage": "completed",
+                }
                 db.flush()
-                all_resps = (
-                    db.query(TestResponse)
-                    .filter(TestResponse.attempt_id == attempt_id)
-                    .all()
-                )
-                all_tqs = (
-                    db.query(TestQuestion)
-                    .filter(TestQuestion.test_id == attempt.test_id)
-                    .all()
-                )
-                earned = sum(float(r.points_earned or 0.0) for r in all_resps)
-                max_pts = sum(float(tq.points or 0.0) for tq in all_tqs)
-                if max_pts > 0:
-                    pct = round((earned / max_pts) * 100, 2)
-                    attempt.total_score = round((earned / max_pts) * 10, 2)
-                    attempt.percentage_score = pct
-                    attempt.band_score = round(((pct / 100) * 9) * 2) / 2
+                from app.services.test.test_attempt_service import attempt_service
+                scores_summary = attempt_service._recompute_attempt_scores(db, attempt)
+                if is_practice and attempt.status in (
+                    AttemptStatus.SUBMITTED,
+                    AttemptStatus.GRADED,
+                ):
                     passing = float(test_obj.passing_score or 60) if test_obj else 60.0
-                    attempt.passed = pct >= passing
-                else:
-                    attempt.total_score = 0.0
-                    attempt.percentage_score = 0.0
-                    attempt.band_score = 0.0
-                    attempt.passed = False
-                attempt.status = AttemptStatus.GRADED
+                    attempt.passed = float(attempt.percentage_score or 0.0) >= passing
+                    attempt.band_score = scores_summary.get("effective_band")
+                    attempt.status = AttemptStatus.GRADED
             
             db.commit()
             await recommendation_service.invalidate_student_recommendation_cache(
@@ -478,6 +556,15 @@ class SpeakingService:
             )
         except Exception as e:
             print(f"Error in background speaking grading task: {e}")
+            try:
+                attempt = db.query(TestAttempt).filter(TestAttempt.id == attempt_id).first()
+                if attempt:
+                    attempt.ai_grading_status = AIGradingStatus.FAILED
+                    attempt.ai_grading_error = str(e)[:500]
+                    attempt.status = AttemptStatus.SUBMITTED
+                    db.commit()
+            except Exception:
+                db.rollback()
         finally:
             db.close()
     
@@ -586,6 +673,7 @@ class SpeakingService:
         expected_ipa: str = None,
         actual_ipa: str = None,
         is_practice: bool = False,
+        feedback_source: str = None,
     ):
         """Save or update TestResponse"""
         
@@ -612,6 +700,8 @@ class SpeakingService:
             response_data["expected_ipa"] = expected_ipa
         if isinstance(actual_ipa, str):
             response_data["actual_ipa"] = actual_ipa
+        if isinstance(feedback_source, str) and feedback_source.strip():
+            response_data["feedback_source"] = feedback_source.strip()
         
         if response:
             # Update existing
@@ -625,6 +715,9 @@ class SpeakingService:
             response.flagged_for_review = flagged
             response.points_earned = (ai_points_earned or 0) if is_practice else 0
             response.auto_graded = is_practice
+            if is_practice and ai_band_score is not None:
+                response.band_score = ai_band_score
+                response.rubric_scores = ai_rubric_scores
         else:
             # Create new
             response = TestResponse(

@@ -1,6 +1,6 @@
 from sqlalchemy import (
     Column, String, Text, Integer, Enum, CheckConstraint,
-    UniqueConstraint, ForeignKey, Index
+    UniqueConstraint, ForeignKey, Index, text
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB, INET
 from sqlalchemy.orm import relationship
@@ -285,6 +285,15 @@ class AttemptStatus(enum.Enum):
     EXPIRED = "expired"
 
 
+class AIGradingStatus(enum.Enum):
+    NONE = "none"
+    QUEUED = "queued"
+    GRADING = "grading"
+    COMPLETED = "completed"
+    PARTIAL = "partial"
+    FAILED = "failed"
+
+
 # =========================
 # TEST CORE
 # =========================
@@ -553,6 +562,9 @@ class TestAttempt(BaseModel):
     total_score = Column(Numeric(6, 2))
     percentage_score = Column(Numeric(5, 2))
     band_score = Column(Numeric(4, 2))
+    ai_band_score = Column(Numeric(3, 1), nullable=True)
+    teacher_band_score = Column(Numeric(3, 1), nullable=True)
+    skill_bands = Column(JSONB, nullable=True)
     passed = Column(Boolean)
 
     status = Column(
@@ -560,6 +572,15 @@ class TestAttempt(BaseModel):
         default=AttemptStatus.IN_PROGRESS,
         nullable=False
     )
+
+    ai_grading_status = Column(
+        Enum(AIGradingStatus, values_callable=lambda x: [e.value for e in x], native_enum=False, name="ai_grading_status"),
+        default=AIGradingStatus.NONE,
+        server_default="none",
+        nullable=False
+    )
+    ai_grading_error = Column(Text, nullable=True)
+    ai_grading_progress = Column(JSONB, nullable=True)
 
     ai_feedback = Column(JSONB)
     teacher_feedback = Column(Text)
@@ -576,8 +597,17 @@ class TestAttempt(BaseModel):
     __table_args__ = (
         UniqueConstraint("test_id", "student_id", "attempt_number"),
         CheckConstraint("attempt_number > 0"),
+        CheckConstraint("ai_band_score IS NULL OR (ai_band_score >= 0 AND ai_band_score <= 9)", name="chk_test_attempts_ai_band_score"),
+        CheckConstraint("teacher_band_score IS NULL OR (teacher_band_score >= 0 AND teacher_band_score <= 9)", name="chk_test_attempts_teacher_band_score"),
         Index("idx_test_attempts_test_id_status", "test_id", "status"),
         Index("idx_test_attempts_student_id", "student_id"),
+        Index(
+            "idx_test_attempts_calibration",
+            "test_id",
+            "ai_band_score",
+            "teacher_band_score",
+            postgresql_where=text("deleted_at IS NULL AND ai_band_score IS NOT NULL AND teacher_band_score IS NOT NULL"),
+        ),
     )
 
 

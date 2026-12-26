@@ -86,7 +86,20 @@ async def global_exception_handler(request: Request, exc: Exception):
         )
     )
 
+    headers = {}
+    origin = request.headers.get("origin")
+    if origin:
+        from app.core.config import settings
+        allowed = [str(o).rstrip("/") for o in (settings.BACKEND_CORS_ORIGINS or [])]
+        if origin.rstrip("/") in allowed or "*" in allowed:
+            headers = {
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Credentials": "true",
+                "Vary": "Origin",
+            }
+
     return JSONResponse(
         status_code=500,
-        content=error_content.model_dump()
+        content=error_content.model_dump(),
+        headers=headers,
     )

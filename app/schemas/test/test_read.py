@@ -13,8 +13,8 @@ class QuestionResponse(BaseModel):
     options: Optional[Any] = None
     image_url: Optional[str] = None
     audio_url: Optional[str] = None
-    points: int
-    tags: Optional[List[str]] = None
+    points: float
+    tags: Optional[Any] = None
     # rename internal -> visible metadata for safety
     visible_metadata: Optional[Any] = None
     order_number: int 
@@ -306,9 +306,15 @@ class TestAttemptDetailResponse(BaseModel):
     total_score: Optional[float] = None
     percentage_score: Optional[float] = None
     band_score: Optional[float] = None
+    ai_band_score: Optional[float] = None
+    teacher_band_score: Optional[float] = None
+    skill_bands: Optional[Dict[str, Optional[float]]] = None
     passed: Optional[bool] = None
 
     status: str
+    ai_grading_status: str = "none"
+    ai_grading_error: Optional[str] = None
+    ai_grading_progress: Optional[Dict[str, Any]] = None
 
     graded_by: Optional[UUID4] = None
     graded_at: Optional[datetime] = None

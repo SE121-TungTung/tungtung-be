@@ -27,9 +27,26 @@ class ChatbotDocumentResponse(BaseModel):
     audience_reviewed: bool = False
     status: str = "completed"
     error_message: Optional[str] = None
+    file_size: Optional[int] = None
+    mime_type: Optional[str] = None
+    has_preview: bool = False
     uploaded_by_name: str = ""
     created_at: datetime
     updated_at: datetime
 
     class Config:
         from_attributes = True
+
+
+class ChatbotDocumentPreviewResponse(BaseModel):
+    id: Optional[UUID] = None
+    filename: str
+    category: Optional[str] = None
+    status: Optional[str] = None
+    mime_type: Optional[str] = None
+    file_size: Optional[int] = None
+    content_preview: Optional[str] = None
+    has_preview: bool = False
+    truncated: bool = False
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
