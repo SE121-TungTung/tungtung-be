@@ -272,18 +272,150 @@ def _split_reading_test_into_passages(page_nums: list[int], ocr_texts: dict[int,
     return out
 
 
-def _clean_script_text(raw: str) -> str:
-    lines = []
-    for ln in raw.splitlines():
-        s = ln.strip()
+_LIGATURE_FIXES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\boff\s+ers\b"), "offers"),
+    (re.compile(r"\boff\s+er\b"), "offer"),
+    (re.compile(r"\boff\s+ered\b"), "offered"),
+    (re.compile(r"\boff\s+ering\b"), "offering"),
+    (re.compile(r"\boff\s+ice\b"), "office"),
+    (re.compile(r"\boff\s+ices\b"), "offices"),
+    (re.compile(r"\boff\s+icial\b"), "official"),
+    (re.compile(r"\bdiff\s+erent\b"), "different"),
+    (re.compile(r"\bdiff\s+erence\b"), "difference"),
+    (re.compile(r"\bdiff\s+icult\b"), "difficult"),
+    (re.compile(r"\bdiff\s+iculty\b"), "difficulty"),
+    (re.compile(r"\beff\s+ect\b"), "effect"),
+    (re.compile(r"\beff\s+ects\b"), "effects"),
+    (re.compile(r"\beff\s+ective\b"), "effective"),
+    (re.compile(r"\beff\s+ort\b"), "effort"),
+    (re.compile(r"\beff\s+orts\b"), "efforts"),
+    (re.compile(r"\baff\s+ect\b"), "affect"),
+    (re.compile(r"\baff\s+ects\b"), "affects"),
+    (re.compile(r"\baff\s+ected\b"), "affected"),
+    (re.compile(r"\baff\s+ord\b"), "afford"),
+    (re.compile(r"\bsuff\s+er\b"), "suffer"),
+    (re.compile(r"\bsuff\s+ered\b"), "suffered"),
+    (re.compile(r"\bsuff\s+ering\b"), "suffering"),
+    (re.compile(r"\bStaff\s+ord\b"), "Stafford"),
+    (re.compile(r"\bstaff\s+ing\b"), "staffing"),
+    (re.compile(r"\bcoff\s+ee\b"), "coffee"),
+    (re.compile(r"\btraff\s+ic\b"), "traffic"),
+    (re.compile(r"\bfl\s+ow\b"), "flow"),
+    (re.compile(r"\bfl\s+oor\b"), "floor"),
+    (re.compile(r"\bfl\s+ight\b"), "flight"),
+    (re.compile(r"\bfi\s+nd\b"), "find"),
+    (re.compile(r"\bfi\s+rst\b"), "first"),
+    (re.compile(r"\bfi\s+lm\b"), "film"),
+    (re.compile(r"\bfi\s+sh\b"), "fish"),
+    (re.compile(r"\b(\w+)\s+:\s"), r"\1: "),
+]
+
+_SPEAKER_TURN_RE = re.compile(r"^[A-Z][A-Za-z0-9\s.'-]{0,24}:\s+")
+_NARRATOR_CUE_RE = re.compile(
+    r"^(?:You will hear|Now listen|Listen carefully|Before you hear|That is the end)\b",
+    re.I,
+)
+
+
+def _extract_letter_options_from_instructions(instructions: str | None) -> Optional[list[dict[str, str]]]:
+    """Synthesize [{'key': 'A', 'text': 'A'}, ...] when diagram/map instructions specify a letter range."""
+    if not instructions:
+        return None
+    if not re.search(r"\b(?:letter|label|plan|map|diagram|box)\b", instructions, re.I):
+        return None
+    m = re.search(r"\b([A-Z])\s*(?:[-–—]|to)\s*([A-Z])\b", instructions)
+    if not m:
+        return None
+    start_ord = ord(m.group(1))
+    end_ord = ord(m.group(2))
+    if not (ord("A") <= start_ord < end_ord <= ord("Z")):
+        return None
+    if end_ord - start_ord + 1 > 15:
+        return None
+    return [{"key": chr(c), "text": chr(c)} for c in range(start_ord, end_ord + 1)]
+
+
+def reflow_transcript(raw_text: str) -> str:
+    """
+    Reflow fragmented PDF line-wrapped Listening transcripts into clean, natural
+    speaker turns and monologue paragraphs (removing floating Q1..Q40 markers and
+    fixing PDF ligature gaps like 'off ers' -> 'offers').
+    """
+    if not raw_text or not raw_text.strip():
+        return ""
+
+    # 1. Clean individual lines
+    cleaned_lines: list[str] = []
+    for raw_ln in raw_text.splitlines():
+        s = raw_ln.strip()
         if not s:
             continue
         if re.search(r"(ielts\s+trainer\s+2.*audioscripts|©\s*cambridge|ucles\s+2019)", s, re.I):
             continue
+        if re.match(r"^Q\d{1,2}$", s):
+            continue
+        if re.match(r"^Q\d{1,2}\s*[/–-]\s*Q?\d{1,2}$", s):
+            continue
         if re.match(r"^\d{1,2}$", s):
             continue
-        lines.append(s)
-    return "\n".join(lines).strip()
+        if re.match(r"^(?:Audioscripts|Test\s+\d+|KEY)$", s, re.I):
+            continue
+        for pat, repl in _LIGATURE_FIXES:
+            s = pat.sub(repl, s)
+        cleaned_lines.append(s)
+
+    if not cleaned_lines:
+        return ""
+
+    # 2. Group into coherent blocks (speaker turn / narrator instruction / continuation)
+    blocks: list[str] = []
+    for line in cleaned_lines:
+        is_speaker = bool(_SPEAKER_TURN_RE.match(line))
+        is_narrator = bool(_NARRATOR_CUE_RE.match(line))
+
+        if not blocks:
+            blocks.append(line)
+            continue
+
+        if is_speaker or is_narrator:
+            blocks.append(line)
+            continue
+
+        prev = blocks[-1]
+        # Join wrapped hyphenated word cleanly
+        if prev.endswith("-") and len(prev) >= 2 and prev[-2].isalpha() and line[0].islower():
+            blocks[-1] = prev[:-1] + line
+        else:
+            blocks[-1] = f"{prev} {line}"
+
+    # 3. Break overly long monologue blocks (e.g. Part 2 / Part 4) into readable 3-sentence paragraphs
+    final_paragraphs: list[str] = []
+    for blk in blocks:
+        blk = re.sub(r"[ \t]{2,}", " ", blk).strip()
+        if len(blk) <= 520:
+            final_paragraphs.append(blk)
+            continue
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z‘'\"])", blk) if s.strip()]
+        if len(sentences) <= 3:
+            final_paragraphs.append(blk)
+            continue
+        chunk: list[str] = []
+        chunk_len = 0
+        for sent in sentences:
+            chunk.append(sent)
+            chunk_len += len(sent)
+            if len(chunk) >= 3 and chunk_len >= 260:
+                final_paragraphs.append(" ".join(chunk))
+                chunk = []
+                chunk_len = 0
+        if chunk:
+            final_paragraphs.append(" ".join(chunk))
+
+    return "\n\n".join(final_paragraphs).strip()
+
+
+def _clean_script_text(raw: str) -> str:
+    return reflow_transcript(raw)
 
 
 def extract_listening_audioscripts(pdf_doc: pymupdf.Document, test_num: int) -> dict[int, str]:
@@ -871,6 +1003,73 @@ def attach_listening_audio(audio_dir: Path, max_workers: int = 4) -> None:
         db.close()
 
 
+def fix_seeded_ielts_trainer_2_data() -> None:
+    """
+    Backfill existing IELTS Trainer 2 Listening tests in PostgreSQL:
+      1. Reflow fragmented PDF line-wrapped transcripts into clean speaker turns / paragraphs.
+      2. Populate letter options (e.g. A..I) on diagram_labeling questions whose instructions
+         specify a letter range.
+    """
+    db = SessionLocal()
+    try:
+        tests = (
+            db.query(Test)
+            .filter(Test.title.like("IELTS Trainer 2 - Listening Test %"))
+            .order_by(Test.title.asc())
+            .all()
+        )
+        print(f"\n=== FIX DATA SUMMARY ({len(tests)} Listening tests) ===")
+        for test in tests:
+            reflowed_parts = 0
+            updated_diag_qs = 0
+            for sec in test.sections:
+                for part in sorted(sec.parts, key=lambda x: x.order_number):
+                    if part.passage and part.passage.text_content:
+                        raw = part.passage.text_content
+                        old_lines = len(raw.splitlines())
+                        new_text = reflow_transcript(raw)
+                        # Guard against accidental text loss (allow small drop for Q1..Q40 markers & headers)
+                        if new_text and len(new_text) >= int(len(raw) * 0.90):
+                            part.passage.text_content = new_text
+                            part.passage.word_count = len(new_text.split())
+                            new_paras = len([x for x in new_text.split("\n\n") if x.strip()])
+                            reflowed_parts += 1
+                            logger.info(
+                                "[%s P%d] transcript reflowed: %d lines -> %d paragraphs (%d -> %d chars)",
+                                test.title,
+                                part.order_number,
+                                old_lines,
+                                new_paras,
+                                len(raw),
+                                len(new_text),
+                            )
+                        else:
+                            logger.warning(
+                                "[%s P%d] SKIPPED reflow (char drop too large: %d -> %d)",
+                                test.title,
+                                part.order_number,
+                                len(raw),
+                                len(new_text),
+                            )
+
+                    for grp in part.question_groups:
+                        if grp.question_type == QuestionType.DIAGRAM_LABELING:
+                            inferred_opts = _extract_letter_options_from_instructions(grp.instructions)
+                            if not inferred_opts:
+                                continue
+                            for tq in grp.test_questions:
+                                qb = tq.question
+                                if qb and not qb.options:
+                                    qb.options = inferred_opts
+                                    updated_diag_qs += 1
+            db.commit()
+            print(
+                f"fixed    | {test.title:40s} | reflowed_parts={reflowed_parts}/4 | diag_opts_filled={updated_diag_qs}"
+            )
+    finally:
+        db.close()
+
+
 def _resolve_admin_user_id(db) -> Any:
     user = db.query(User).filter(User.email == "admin@tungtung.edu.vn").first()
     if not user:
@@ -1052,6 +1251,9 @@ def seed_single_test(
                     answered_count += 1
                 q_expl = str(q_data.get("explanation") or "").strip() or None
                 q_opts = normalize_options(q_data.get("options"))
+
+                if q_type == QuestionType.DIAGRAM_LABELING and not q_opts:
+                    q_opts = _extract_letter_options_from_instructions(g_instr)
 
                 if q_type in (
                     QuestionType.TRUE_FALSE_NOT_GIVEN,
@@ -1264,7 +1466,11 @@ def main() -> None:
     parser.add_argument("--only", type=str, default=None, help="Filter by substring of test title.")
     parser.add_argument("--ocr-workers", type=int, default=4, help="Parallel RapidOCR worker processes.")
     parser.add_argument("--attach-audio", action="store_true", help="Upload 24 official MP3 tracks to Cloudinary and attach to Listening tests.")
+    parser.add_argument("--fix-data", action="store_true", help="Reflow existing Listening transcripts and fill missing diagram_labeling letter options.")
     args = parser.parse_args()
+    if args.fix_data:
+        fix_seeded_ielts_trainer_2_data()
+        return
     if args.attach_audio:
         attach_listening_audio(AUDIO_DIR)
         return

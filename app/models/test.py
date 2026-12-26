@@ -267,6 +267,7 @@ class TestType(enum.Enum):
     HOMEWORK = "homework"
     ASSESSMENT = "assessment"
     IELTS_FULL = "ielts_full"
+    PRACTICE = "practice"
 
 
 class TestStatus(enum.Enum):

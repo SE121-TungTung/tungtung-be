@@ -90,6 +90,7 @@ class TestDetailResponse(BaseModel):
 
     status: str
     ai_grading_enabled: bool
+    class_id: Optional[UUID4] = None
 
     model_config = {
         "from_attributes": True
