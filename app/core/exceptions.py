@@ -43,11 +43,20 @@ async def api_exception_handler(request: Request, exc: APIException):
     )
 
 async def http_exception_handler(request: Request, exc: HTTPException):
+    if isinstance(exc.detail, dict):
+        code = str(exc.detail.get("code") or "HTTP_ERROR")
+        message = str(exc.detail.get("message") or exc.detail)
+        details = exc.detail.get("diff") if "diff" in exc.detail else exc.detail
+    else:
+        code = "HTTP_ERROR"
+        message = str(exc.detail)
+        details = None
+
     error_content = ErrorResponse(
         error=ErrorDetail(
-            code="HTTP_ERROR",
-            message=str(exc.detail),
-            details=None
+            code=code,
+            message=message,
+            details=details,
         )
     )
 

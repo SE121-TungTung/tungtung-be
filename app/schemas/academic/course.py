@@ -11,6 +11,10 @@ class CourseBase(BaseModel):
     level: CourseLevel
     course_type: CourseType = CourseType.GENERAL_ENGLISH
     duration_hours: int = Field(..., gt=0)
+    session_duration_minutes: int = Field(120, ge=30, le=360)
+    required_room_type: Optional[str] = None
+    required_equipment: List[str] = Field(default_factory=list)
+    teacher_quota: Dict[str, Dict[str, int]] = Field(default_factory=dict)
     max_students: int = Field(25, ge=5, le=30)
     min_students: int = Field(8, ge=3)
     fee_amount: Decimal = Field(..., ge=0)
@@ -25,6 +29,20 @@ class CourseBase(BaseModel):
     def validate_min_students(cls, v, info):
         if 'max_students' in info.data and v > info.data['max_students']:
             raise ValueError('min_students must be <= max_students')
+        return v
+
+    @field_validator('required_equipment', mode='before')
+    @classmethod
+    def normalize_required_equipment(cls, v):
+        if v is None or not isinstance(v, list):
+            return []
+        return [str(x).strip() for x in v if str(x).strip()]
+
+    @field_validator('teacher_quota', mode='before')
+    @classmethod
+    def normalize_teacher_quota(cls, v):
+        if v is None or not isinstance(v, dict):
+            return {}
         return v
 
 # class CourseCreate(CourseBase):

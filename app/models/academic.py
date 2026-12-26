@@ -85,6 +85,7 @@ class Room(BaseModel):
     status = Column(Enum(RoomStatus, values_callable=lambda obj: [e.value for e in obj], 
         native_enum=True, name='room_status'), default=RoomStatus.AVAILABLE, nullable=False)
     changeover_buffer_minutes = Column(Integer, nullable=False, default=0)  # θ_room (HC6)
+    unavailable_slots = Column(JSONB, nullable=False, default=list)  # HC5: room blocked windows
     notes = Column(Text)
 
 # Course Model (Đã sửa ENUM sang Native)

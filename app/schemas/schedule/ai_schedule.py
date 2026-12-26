@@ -25,7 +25,21 @@ class AIAnalyzeResponse(BaseModel):
     )
     penalties_override: Optional[Dict[str, float]] = Field(
         default=None,
-        description="Điểm phạt cho các soft constraints, ví dụ: {'penalty_consecutive_limit': 10}"
+        description="Điểm phạt cho các soft constraints, ví dụ: {'w_consec': 10, 'w_compact': 8}"
+    )
+    scheduling_mode: Optional[str] = Field(
+        default=None,
+        description="Gợi ý chế độ lưới: fixed_slot hoặc flexible"
+    )
+    w_stab: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Gợi ý trọng số ổn định lịch cũ P_stab"
+    )
+    w_load: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Gợi ý trọng số cân bằng tải giáo viên P_load"
     )
     # Lời giải thích của AI cho admin đọc
     ai_explanation: Optional[str] = Field(

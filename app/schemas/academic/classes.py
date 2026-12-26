@@ -1,5 +1,5 @@
 from pydantic import BaseModel, UUID4
-from typing import Optional, Any
+from typing import Optional, Any, List
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -18,6 +18,10 @@ class ClassBase(BaseModel):
     current_students: int
     fee_amount: Decimal
     sessions_per_week: int
+    weekly_pattern: Optional[str] = None
+    enforce_same_start_time: bool = False
+    eligible_teacher_ids: Optional[List[UUID4]] = None
+    shared_student_group_id: Optional[str] = None
     is_online: bool = False
     online_meeting_url: Optional[str] = None
     status: str

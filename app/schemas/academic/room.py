@@ -11,6 +11,8 @@ class RoomBase(BaseModel):
     equipment: List[Dict[str, Any]] = Field(default_factory=list)
     room_type: RoomType = RoomType.CLASSROOM
     status: RoomStatus = RoomStatus.AVAILABLE
+    changeover_buffer_minutes: int = Field(0, ge=0, le=120)
+    unavailable_slots: List[Dict[str, Any]] = Field(default_factory=list)
     notes: Optional[str] = None
     
     @field_validator('name')
@@ -53,4 +55,11 @@ class RoomResponse(RoomBase):
         if not isinstance(v, list):
             return []
 
+        return v
+
+    @field_validator("unavailable_slots", mode="before")
+    @classmethod
+    def normalize_unavailable_slots(cls, v):
+        if v is None or not isinstance(v, list):
+            return []
         return v

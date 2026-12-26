@@ -78,6 +78,16 @@ class GARun(BaseModel):
     optimality_gap = Column(Float, nullable=True)
     cpsat_call_count = Column(Integer, nullable=True)
 
+    # Extended CSOP telemetry (room utilization, anytime convergence trace, solver diagnostics)
+    room_metrics = Column(JSONB, nullable=True)
+    # {a_room, u_room, f_room}
+    convergence_trace = Column(JSONB, nullable=True)
+    # [{t, z, hard, source, ...}, ...]
+    solver_telemetry = Column(JSONB, nullable=True)
+    # {ga_stop_reason, hint_used, unused_time_s, rho_free_mean/min/max, model_build_s,
+    #  n_bool_vars, n_intervals, z_ga_init, z_cpsat, ortools_version, num_search_workers,
+    #  sel_calls, hard_violation_details}
+
     # GA Hyperparameters
     config = Column(JSONB, nullable=False, default=dict)
     # Expected structure:
