@@ -6,13 +6,17 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 from uuid import UUID
 import hashlib
+import io
 import logging
 import json
+import math
+import zipfile
+import xml.etree.ElementTree as ET
 
 # Step 1: Import core components
 from app.core.database import get_db, SessionLocal
 from app.core.route import ResponseWrapperRoute
-from app.schemas.base_schema import ApiResponse, PaginationResponse
+from app.schemas.base_schema import ApiResponse, PaginationMetadata, PaginationResponse
 from app.core.exceptions import APIException
 from app.core.rate_limit import (
     chatbot_user_limiter,
@@ -32,11 +36,128 @@ from app.schemas.ai.chatbot import (
     ChatbotDocumentResponse,
     ChatbotDocumentAudienceUpdate,
     ChatbotDocumentBulkAudienceUpdate,
+    ChatbotDocumentPreviewResponse,
 )
 
 logger = logging.getLogger(__name__)
 
 _schema_migrated = False
+MAX_PREVIEW_CHARS = 100_000
+
+
+SCANNED_PDF_WARNING = (
+    "File PDF này không có lớp văn bản (PDF scan dạng ảnh). "
+    "Chatbot RAG có thể không trích xuất được nội dung và bản xem trước sau khi tải lên sẽ không khả dụng. "
+    "Khuyến nghị dùng PDF gốc có thể bôi đen chữ hoặc chạy OCR trước khi tải lên."
+)
+LEGACY_DOC_WARNING = (
+    "Định dạng .doc cũ (nhị phân) không hỗ trợ trích xuất văn bản xem trước. "
+    "Khuyến nghị chuyển sang .docx hoặc .pdf có lớp văn bản."
+)
+
+
+def _inspect_document_preview(
+    file_content: bytes,
+    filename: str,
+    max_chars: int = MAX_PREVIEW_CHARS,
+    inspect_only: bool = False,
+) -> dict:
+    """
+    Kiểm tra nhanh và/hoặc trích xuất nội dung văn bản từ file PDF, DOCX, TXT, MD
+    để phát hiện PDF scan dạng ảnh và phục vụ xem trước.
+    """
+    ext = (filename or "").lower().rsplit(".", 1)[-1] if "." in (filename or "") else ""
+    text_out = ""
+    page_count: Optional[int] = None
+    extracted_chars = 0
+
+    try:
+        if ext in ("txt", "md", "markdown", "csv"):
+            decoded = file_content.decode("utf-8", errors="replace").replace("\x00", "").strip()
+            extracted_chars = len(decoded)
+            if not inspect_only:
+                text_out = decoded
+        elif ext == "pdf":
+            import pymupdf
+
+            parts: list[str] = []
+            with pymupdf.open(stream=file_content, filetype="pdf") as pdf_doc:
+                page_count = len(pdf_doc)
+                if inspect_only:
+                    for idx, page in enumerate(pdf_doc, start=1):
+                        if idx > 15 or extracted_chars >= 100:
+                            break
+                        page_text = page.get_text("text").replace("\x00", "").strip()
+                        extracted_chars += len(page_text)
+                else:
+                    for idx, page in enumerate(pdf_doc, start=1):
+                        page_text = page.get_text("text").replace("\x00", "").strip()
+                        if page_text:
+                            extracted_chars += len(page_text)
+                            parts.append(f"--- Trang {idx} ---\n{page_text}")
+                    text_out = "\n\n".join(parts)
+        elif ext == "docx":
+            with zipfile.ZipFile(io.BytesIO(file_content)) as zf:
+                if "word/document.xml" in zf.namelist():
+                    xml_bytes = zf.read("word/document.xml")
+                    root = ET.fromstring(xml_bytes)
+                    ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+                    paragraphs: list[str] = []
+                    for para in root.iter(f"{ns_w}p"):
+                        chunks = [
+                            node.text
+                            for node in para.iter(f"{ns_w}t")
+                            if node.text
+                        ]
+                        line = "".join(chunks).strip()
+                        if line:
+                            paragraphs.append(line)
+                    joined = "\n\n".join(paragraphs).replace("\x00", "").strip()
+                    extracted_chars = len(joined)
+                    if not inspect_only:
+                        text_out = joined
+        else:
+            text_out = ""
+    except Exception as exc:
+        logger.warning(f"Failed to extract preview text for {filename}: {exc}")
+        text_out = ""
+
+    is_scanned_pdf = bool(
+        ext == "pdf" and page_count is not None and page_count > 0 and extracted_chars < 30
+    )
+    warning_message: Optional[str] = None
+    if is_scanned_pdf:
+        warning_message = SCANNED_PDF_WARNING
+    elif ext == "doc":
+        warning_message = LEGACY_DOC_WARNING
+
+    text_out = text_out.replace("\x00", "").strip()
+    truncated = False
+    if not inspect_only and len(text_out) > max_chars:
+        text_out = text_out[:max_chars]
+        truncated = True
+
+    return {
+        "text": text_out,
+        "truncated": truncated,
+        "page_count": page_count,
+        "extracted_chars": extracted_chars,
+        "is_scanned_pdf": is_scanned_pdf,
+        "warning_message": warning_message,
+    }
+
+
+def _extract_document_preview_text(
+    file_content: bytes,
+    filename: str,
+    max_chars: int = MAX_PREVIEW_CHARS,
+) -> tuple[str, bool]:
+    """
+    Trích xuất nội dung văn bản đọc được từ file PDF, DOCX, TXT, MD để admin xem trước
+    cả trước và sau khi gửi tài liệu vào RAG.
+    """
+    info = _inspect_document_preview(file_content, filename, max_chars=max_chars, inspect_only=False)
+    return info["text"], info["truncated"]
 
 
 def _ensure_chatbot_documents_schema(db: Session):
@@ -44,6 +165,7 @@ def _ensure_chatbot_documents_schema(db: Session):
     Migration tự động cho bảng chatbot_documents:
       - Thêm cột audience (mặc định ['student', 'teacher', 'staff', 'admin'])
       - Thêm cột audience_reviewed (mặc định FALSE cho tài liệu cũ)
+      - Thêm cột content_preview, file_size, mime_type
     """
     global _schema_migrated
     if _schema_migrated:
@@ -62,6 +184,30 @@ def _ensure_chatbot_documents_schema(db: Session):
                 """
                 ALTER TABLE chatbot_documents
                 ADD COLUMN IF NOT EXISTS audience_reviewed BOOLEAN NOT NULL DEFAULT FALSE;
+                """
+            )
+        )
+        db.execute(
+            text(
+                """
+                ALTER TABLE chatbot_documents
+                ADD COLUMN IF NOT EXISTS content_preview TEXT;
+                """
+            )
+        )
+        db.execute(
+            text(
+                """
+                ALTER TABLE chatbot_documents
+                ADD COLUMN IF NOT EXISTS file_size INTEGER;
+                """
+            )
+        )
+        db.execute(
+            text(
+                """
+                ALTER TABLE chatbot_documents
+                ADD COLUMN IF NOT EXISTS mime_type VARCHAR(128);
                 """
             )
         )
@@ -122,7 +268,9 @@ async def _process_upload_to_ai(
             doc_id_from_chatbot = result.get("doc_id")
 
             if not doc_id_from_chatbot:
-                raise Exception("AI Server did not return a doc_id")
+                raise Exception(
+                    result.get("message") or "AI Server không trả về mã tài liệu (doc_id)."
+                )
 
             doc.doc_id = doc_id_from_chatbot
             doc.status = DocStatus.completed
@@ -147,7 +295,11 @@ async def _process_upload_to_ai(
             logger.info(f"Document {filename} uploaded successfully, doc_id={doc_id_from_chatbot}")
 
         except Exception as upload_err:
-            error_msg = str(upload_err)
+            error_msg = (
+                str(upload_err.detail)
+                if isinstance(upload_err, HTTPException)
+                else str(upload_err)
+            )
             logger.error(f"Background upload failed for {filename}: {error_msg}")
             doc.status = DocStatus.failed
             doc.error_message = error_msg[:500]  # Truncate long errors
@@ -162,7 +314,7 @@ async def _process_upload_to_ai(
                 noti = NotificationCreate(
                     user_id=user_id,
                     title="Tải tài liệu thất bại",
-                    content=f"Tài liệu \"{filename}\" không thể tải lên AI Server. Vui lòng thử lại.",
+                    content=f"Tài liệu \"{filename}\" tải lên thất bại: {error_msg}",
                     notification_type=NotificationType.SYSTEM_ALERT,
                     priority=NotificationPriority.HIGH,
                     action_url="/admin/system/chatbot-documents",
@@ -452,6 +604,9 @@ async def upload_knowledge_base(
 
     try:
         file_content = await file.read()
+        preview_text, _ = _extract_document_preview_text(
+            file_content, file.filename or "document"
+        )
 
         new_doc = ChatbotDocument(
             doc_id=None,
@@ -460,6 +615,9 @@ async def upload_knowledge_base(
             audience=normalized_aud,
             audience_reviewed=True,
             status=DocStatus.processing,
+            content_preview=preview_text or None,
+            file_size=len(file_content),
+            mime_type=(file.content_type or "application/octet-stream")[:128],
             created_by=current_user.id
         )
         db.add(new_doc)
@@ -497,6 +655,7 @@ async def upload_knowledge_base(
         )
 
         new_doc.uploaded_by_name = f"{current_user.first_name} {current_user.last_name}"
+        new_doc.has_preview = bool(new_doc.content_preview)
 
         return ApiResponse(data=ChatbotDocumentResponse.model_validate(new_doc, from_attributes=True))
     except APIException:
@@ -684,6 +843,96 @@ async def update_document_audience_endpoint(
         )
 
 
+@router.post("/admin/preview-file", response_model=ApiResponse[ChatbotDocumentPreviewResponse])
+async def preview_local_document(
+    file: UploadFile = File(...),
+    inspect_only: bool = Query(False),
+    current_user = Depends(get_current_admin_user),
+):
+    """
+    Trích xuất nhanh nội dung văn bản (hoặc chỉ kiểm tra lớp văn bản khi inspect_only=true)
+    từ file chọn trên máy (PDF/DOC/DOCX/TXT/MD) trước khi gửi vào RAG.
+    Không lưu DB và không gọi AI Server.
+    """
+    file_content = await file.read()
+    info = _inspect_document_preview(
+        file_content,
+        file.filename or "document",
+        inspect_only=inspect_only,
+    )
+    preview_text = None if inspect_only else (info["text"] or None)
+    return ApiResponse(
+        data=ChatbotDocumentPreviewResponse(
+            filename=file.filename or "document",
+            mime_type=(file.content_type or "application/octet-stream")[:128],
+            file_size=len(file_content),
+            content_preview=preview_text,
+            has_preview=bool(info["extracted_chars"] > 0 and not info["is_scanned_pdf"]),
+            truncated=info["truncated"],
+            page_count=info["page_count"],
+            extracted_chars=info["extracted_chars"],
+            is_scanned_pdf=info["is_scanned_pdf"],
+            warning_message=info["warning_message"],
+        )
+    )
+
+
+@router.get("/admin/documents/{doc_db_id}/preview", response_model=ApiResponse[ChatbotDocumentPreviewResponse])
+async def get_document_preview(
+    doc_db_id: str,
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_admin_user),
+):
+    """
+    Lấy nội dung xem trước đã lưu của tài liệu Chatbot (sau khi submit vào RAG).
+    """
+    _ensure_chatbot_documents_schema(db)
+    doc = None
+    try:
+        parsed_uuid = UUID(doc_db_id)
+        doc = db.query(ChatbotDocument).filter(ChatbotDocument.id == parsed_uuid).first()
+    except ValueError:
+        doc = None
+
+    if not doc:
+        doc = db.query(ChatbotDocument).filter(ChatbotDocument.doc_id == doc_db_id).first()
+
+    if not doc:
+        raise APIException(status_code=404, code="DOC_NOT_FOUND", message="Document not found")
+
+    preview_text = doc.content_preview
+    truncated = bool(preview_text and len(preview_text) >= MAX_PREVIEW_CHARS)
+    is_pdf = (
+        (doc.mime_type or "").lower() == "application/pdf"
+        or (doc.filename or "").lower().endswith(".pdf")
+    )
+    is_scanned_pdf = bool(not preview_text and doc.file_size is not None and is_pdf)
+    warning_message = (
+        "Tài liệu PDF này là bản scan dạng ảnh (không có lớp văn bản nhúng), "
+        "nên hệ thống không thể trích xuất nội dung xem trước dạng văn bản."
+        if is_scanned_pdf
+        else None
+    )
+    return ApiResponse(
+        data=ChatbotDocumentPreviewResponse(
+            id=doc.id,
+            filename=doc.filename,
+            category=doc.category.value if hasattr(doc.category, "value") else str(doc.category),
+            status=doc.status.value if hasattr(doc.status, "value") else str(doc.status),
+            mime_type=doc.mime_type,
+            file_size=doc.file_size,
+            content_preview=preview_text,
+            has_preview=bool(preview_text),
+            truncated=truncated,
+            extracted_chars=len(preview_text or ""),
+            is_scanned_pdf=is_scanned_pdf,
+            warning_message=warning_message,
+            created_at=doc.created_at,
+            updated_at=doc.updated_at,
+        )
+    )
+
+
 @router.get("/admin/documents", response_model=PaginationResponse[ChatbotDocumentResponse])
 async def list_documents(
     commons: CommonQueryParams = Depends(),
@@ -697,7 +946,7 @@ async def list_documents(
     _ensure_chatbot_documents_schema(db)
     from app.models.user import User
 
-    query = db.query(ChatbotDocument, User).join(User, ChatbotDocument.created_by == User.id)
+    query = db.query(ChatbotDocument, User).outerjoin(User, ChatbotDocument.created_by == User.id)
 
     if category:
         query = query.filter(ChatbotDocument.category == category)
@@ -709,14 +958,21 @@ async def list_documents(
     for doc, user in items:
         if not doc.audience:
             doc.audience = list(DEFAULT_DOCUMENT_AUDIENCE)
-        doc.uploaded_by_name = f"{user.first_name} {user.last_name}"
+        doc.uploaded_by_name = (
+            f"{user.first_name} {user.last_name}".strip() if user else "Hệ thống"
+        )
+        doc.has_preview = bool(doc.content_preview)
         results.append(ChatbotDocumentResponse.model_validate(doc, from_attributes=True))
 
+    total_pages = max(1, math.ceil(total / commons.limit)) if commons.limit > 0 else 1
     return PaginationResponse(
         data=results,
-        total=total,
-        page=commons.page,
-        limit=commons.limit
+        meta=PaginationMetadata(
+            page=commons.page,
+            limit=commons.limit,
+            total=total,
+            total_pages=total_pages,
+        ),
     )
 
 @router.get("/admin/documents/{doc_db_id}/status", response_model=ApiResponse[ChatbotDocumentResponse])
@@ -801,10 +1057,16 @@ async def retry_upload(
         raise APIException(status_code=400, code="INVALID_STATUS", message="Only failed documents can be retried")
 
     file_content = await file.read()
+    preview_text, _ = _extract_document_preview_text(
+        file_content, file.filename or "document"
+    )
 
     doc.status = DocStatus.processing
     doc.error_message = None
     doc.filename = file.filename
+    doc.content_preview = preview_text or None
+    doc.file_size = len(file_content)
+    doc.mime_type = (file.content_type or "application/octet-stream")[:128]
     db.commit()
     db.refresh(doc)
 
@@ -854,6 +1116,12 @@ async def update_document(
             else:
                 raise he
 
+        file_content = await file.read()
+        preview_text, _ = _extract_document_preview_text(
+            file_content, file.filename or "document"
+        )
+        await file.seek(0)
+
         result = await chatbot_service.upload_document(
             file,
             doc_category=doc.category.value,
@@ -863,18 +1131,36 @@ async def update_document(
         new_doc_id_from_chatbot = result.get("doc_id")
 
         if not new_doc_id_from_chatbot:
-            raise Exception("AI Server did not return a new doc_id")
+            raise APIException(
+                status_code=422,
+                code="AI_UPLOAD_REJECTED",
+                message=result.get("message") or "AI Server không trả về mã tài liệu (doc_id).",
+            )
 
         doc.doc_id = new_doc_id_from_chatbot
         doc.filename = file.filename
+        doc.content_preview = preview_text or None
+        doc.file_size = len(file_content)
+        doc.mime_type = (file.content_type or "application/octet-stream")[:128]
         doc.created_by = current_user.id
 
         db.commit()
         db.refresh(doc)
 
         doc.uploaded_by_name = f"{current_user.first_name} {current_user.last_name}"
+        doc.has_preview = bool(doc.content_preview)
 
         return ApiResponse(data=ChatbotDocumentResponse.model_validate(doc, from_attributes=True))
+    except APIException:
+        db.rollback()
+        raise
+    except HTTPException as he:
+        db.rollback()
+        raise APIException(
+            status_code=he.status_code,
+            code="UPDATE_FAILED",
+            message=str(he.detail),
+        )
     except Exception as e:
         db.rollback()
         raise APIException(

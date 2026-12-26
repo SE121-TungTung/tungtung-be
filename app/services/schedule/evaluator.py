@@ -128,7 +128,9 @@ def validate_hard_constraints(
             allowed_days = set(WEEKLY_PATTERN_DAYS[cls.weekly_pattern])
 
         start_minutes_seen: Set[int] = set()
+        sessions_per_day: Dict[date, int] = defaultdict(int)
         for a in cls_assigns:
+            sessions_per_day[a.session_date] += 1
             # Duration check in flexible mode
             if op_hours.scheduling_mode == "flexible":
                 dur = a.end_minute - a.start_minute
@@ -146,6 +148,16 @@ def validate_hard_constraints(
                     class_id=str(cid),
                 )
             start_minutes_seen.add(a.start_minute)
+
+        if cls.sessions_per_week <= 7:
+            for d_day, d_cnt in sessions_per_day.items():
+                if d_cnt > 1:
+                    for _ in range(d_cnt - 1):
+                        add_v(
+                            "HC2",
+                            f"Class {cls.class_name} has {d_cnt} > 1 sessions on {d_day}",
+                            class_id=str(cid),
+                        )
 
         if cls.enforce_same_start_time and len(start_minutes_seen) > 1:
             add_v(
@@ -321,36 +333,95 @@ def validate_hard_constraints(
                     class_id=str(a.class_id),
                 )
 
-    # ── HC9: Native / Local Teacher Quotas per Class per Week ────────────────
+    # ── HC9: Native / Local Teacher Quotas per Class in Scheduling Window ───
     for cid, cls in classes.items():
         if not cls.teacher_quota:
             continue
         cls_assigns = class_sessions.get(cid, [])
         if not cls_assigns:
             continue
-        by_week: Dict[Tuple[int, int], List[SessionAssignment]] = defaultdict(list)
+        counts: Dict[str, int] = defaultdict(int)
         for a in cls_assigns:
-            iso = a.session_date.isocalendar()
-            by_week[(iso[0], iso[1])].append(a)
-
-        for wk, wk_assigns in by_week.items():
-            counts: Dict[str, int] = defaultdict(int)
-            for a in wk_assigns:
-                t = teachers.get(a.teacher_id)
-                t_type = t.teacher_type if t else "local"
-                counts[t_type] += 1
-            for t_type, bounds in cls.teacher_quota.items():
-                c = counts.get(t_type, 0)
-                min_q = bounds.get("min", 0)
-                max_q = bounds.get("max", 999)
-                if c < min_q or c > max_q:
+            t = teachers.get(a.teacher_id)
+            t_type = t.teacher_type if t else "local"
+            counts[t_type] += 1
+        for t_type, bounds in cls.teacher_quota.items():
+            c = counts.get(t_type, 0)
+            min_q = bounds.get("min", 0)
+            max_q = bounds.get("max", 999)
+            if c < min_q:
+                for _ in range(min_q - c):
                     add_v(
                         "HC9",
-                        f"Class {cls.class_name} week {wk} {t_type} teacher count {c} outside [{min_q}, {max_q}]",
+                        f"Class {cls.class_name} {t_type} teacher count {c} < min {min_q}",
+                        class_id=str(cid),
+                    )
+            elif c > max_q:
+                for _ in range(c - max_q):
+                    add_v(
+                        "HC9",
+                        f"Class {cls.class_name} {t_type} teacher count {c} > max {max_q}",
                         class_id=str(cid),
                     )
 
     return len(violations), violations
+
+
+def validate_hc9_input_data(
+    classes: Dict[UUID, ClassInput],
+    teachers: Dict[UUID, TeacherInput],
+    total_sessions_by_class: Dict[UUID, int],
+) -> Tuple[List[str], List[UUID]]:
+    """
+    Validate HC9 input quota consistency (Report Section 3.2 conditions 1-4).
+    Returns (error_messages, weak_quota_class_ids).
+    """
+    errors: List[str] = []
+    weak_classes: List[UUID] = []
+
+    for cid, cls in classes.items():
+        if not cls.teacher_quota:
+            continue
+        n_s = total_sessions_by_class.get(cid, 0)
+        n_bounds = cls.teacher_quota.get("native", {"min": 0, "max": n_s})
+        l_bounds = cls.teacher_quota.get("local", {"min": 0, "max": n_s})
+        n_min, n_max = int(n_bounds.get("min", 0)), int(n_bounds.get("max", n_s))
+        l_min, l_max = int(l_bounds.get("min", 0)), int(l_bounds.get("max", n_s))
+
+        # Condition 1: arithmetic validity
+        if not (0 <= n_min <= n_max <= n_s) or not (0 <= l_min <= l_max <= n_s):
+            errors.append(f"Class {cls.class_name}: invalid HC9 bounds for |S_c|={n_s}")
+            continue
+
+        # Condition 2: sum compatibility
+        if n_min + l_min > n_s or n_s > n_max + l_max:
+            errors.append(f"Class {cls.class_name}: HC9 bounds incompatible with |S_c|={n_s}")
+            continue
+
+        # Condition 3: effective native interval [a_c, b_c]
+        a_c = max(n_min, n_s - l_max)
+        b_c = min(n_max, n_s - l_min)
+        if a_c > b_c:
+            errors.append(f"Class {cls.class_name}: empty effective native interval [{a_c}, {b_c}]")
+            continue
+
+        # Condition 4: sufficient eligible teachers by type
+        elig = [teachers[tid] for tid in cls.eligible_teacher_ids if tid in teachers]
+        has_native = any(t.teacher_type == "native" for t in elig)
+        has_local = any(t.teacher_type == "local" for t in elig)
+        e_n = n_s if has_native else 0
+        e_l = n_s if has_local else 0
+        if max(a_c, n_s - e_l) > min(b_c, e_n):
+            errors.append(
+                f"Class {cls.class_name}: insufficient eligible teachers for HC9 "
+                f"(a_c={a_c}, b_c={b_c}, E_N={e_n}, E_L={e_l})"
+            )
+            continue
+
+        if n_min == 0 or l_min == 0:
+            weak_classes.append(cid)
+
+    return errors, weak_classes
 
 
 # ============================================================================
@@ -532,3 +603,114 @@ def evaluate_soft_objective(
         z_core=z_core,
         z_total=z_total,
     )
+
+
+def _subtract_interval(
+    segments: List[Tuple[int, int]],
+    cut_s: int,
+    cut_e: int,
+) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    for s, e in segments:
+        if cut_e <= s or cut_s >= e:
+            out.append((s, e))
+        else:
+            if s < cut_s:
+                out.append((s, cut_s))
+            if cut_e < e:
+                out.append((cut_e, e))
+    return out
+
+
+def _room_available_segments_for_day(
+    room: RoomInput,
+    d: date,
+    op_hours: OperatingHoursConfig,
+) -> List[Tuple[int, int]]:
+    if room.status != "available":
+        return []
+    segs: List[Tuple[int, int]] = [(op_hours.open_minute, op_hours.close_minute)]
+    for bs, be in op_hours.break_windows:
+        segs = _subtract_interval(segs, bs, be)
+    for win in room.unavailability_windows:
+        matched = False
+        if win.specific_date is not None:
+            matched = win.specific_date == d
+        elif win.day_of_week is not None:
+            matched = d.weekday() == win.day_of_week
+        if not matched:
+            continue
+        if win.start_minute is None and win.end_minute is None and not win.blocked_slots:
+            return []
+        if win.start_minute is not None and win.end_minute is not None:
+            segs = _subtract_interval(segs, win.start_minute, win.end_minute)
+        if win.blocked_slots:
+            for sl in win.blocked_slots:
+                if sl in op_hours.fixed_slots:
+                    s_m, e_m = op_hours.fixed_slots[sl]
+                    segs = _subtract_interval(segs, s_m, e_m)
+    return [(s, e) for s, e in segs if e > s]
+
+
+def evaluate_room_metrics(
+    assignments: List[SessionAssignment],
+    rooms: Dict[UUID, RoomInput],
+    classes: Dict[UUID, ClassInput],
+    op_hours: OperatingHoursConfig,
+    date_range: Tuple[date, date],
+) -> Dict[str, float]:
+    """
+    Compute non-objective room utilization tracking metrics (Section 3.4, K-A18):
+    - A_room: total available room-minutes in date_range
+    - U_room: sum(L_s) / A_room
+    - F_room: total dead gap minutes (0 < g < L_min) / A_room
+    """
+    from datetime import timedelta
+
+    if not rooms or date_range[1] < date_range[0]:
+        return {"A_room": 0.0, "U_room": 0.0, "F_room": 0.0}
+
+    l_min = min((c.session_duration_minutes for c in classes.values()), default=0)
+    by_room_day: Dict[Tuple[UUID, date], List[SessionAssignment]] = defaultdict(list)
+    for a in assignments:
+        by_room_day[(a.room_id, a.session_date)].append(a)
+
+    a_room = 0.0
+    dead_gap = 0.0
+    d = date_range[0]
+    while d <= date_range[1]:
+        for rid, room in rooms.items():
+            segs = _room_available_segments_for_day(room, d, op_hours)
+            if not segs:
+                continue
+            a_room += sum(e - s for s, e in segs)
+            day_assigns = by_room_day.get((rid, d), [])
+            if not day_assigns or l_min <= 0:
+                continue
+            theta = max(0, room.changeover_buffer_minutes)
+            day_assigns_sorted = sorted(day_assigns, key=lambda x: x.start_minute)
+            for seg_s, seg_e in segs:
+                in_seg = [a for a in day_assigns_sorted if a.start_minute >= seg_s and a.end_minute <= seg_e]
+                if not in_seg:
+                    continue
+                g_head = in_seg[0].start_minute - seg_s
+                if 0 < g_head < l_min:
+                    dead_gap += g_head
+                for idx in range(len(in_seg) - 1):
+                    g_mid = in_seg[idx + 1].start_minute - (in_seg[idx].end_minute + theta)
+                    if 0 < g_mid < l_min:
+                        dead_gap += g_mid
+                g_tail = seg_e - (in_seg[-1].end_minute + theta)
+                if 0 < g_tail < l_min:
+                    dead_gap += g_tail
+        d += timedelta(days=1)
+
+    if a_room <= 0:
+        return {"A_room": 0.0, "U_room": 0.0, "F_room": 0.0}
+
+    used_minutes = float(sum(max(0, a.end_minute - a.start_minute) for a in assignments))
+    return {
+        "A_room": float(a_room),
+        "U_room": used_minutes / a_room,
+        "F_room": float(dead_gap) / a_room,
+    }

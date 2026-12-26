@@ -62,17 +62,36 @@ class SubmitAttemptResponse(BaseModel):
     total_score: float
     percentage_score: float
     band_score: Optional[float] = None
+    ai_band_score: Optional[float] = None
+    teacher_band_score: Optional[float] = None
+    skill_bands: Optional[Dict[str, Optional[float]]] = None
+    ai_grading_status: str = "none"
+    ai_grading_error: Optional[str] = None
+    ai_grading_progress: Optional[Dict[str, Any]] = None
     passed: Optional[bool] = None
     graded_at: Optional[datetime] = None
     graded_by: Optional[UUID] = None
     question_results: List[QuestionResult]
 
-    ai_feedback: Optional[dict] = None      
+    ai_feedback: Optional[dict] = None
     teacher_feedback: Optional[str] = None
 
     model_config = {
         "from_attributes": True
     }
+
+
+class AttemptGradingStatusResponse(BaseModel):
+    attempt_id: UUID
+    status: str
+    ai_grading_status: str = "none"
+    ai_grading_error: Optional[str] = None
+    ai_grading_progress: Optional[Dict[str, Any]] = None
+    band_score: Optional[float] = None
+    ai_band_score: Optional[float] = None
+    teacher_band_score: Optional[float] = None
+    skill_bands: Optional[Dict[str, Optional[float]]] = None
+    graded_at: Optional[datetime] = None
 
 class QuestionResultDetail(BaseModel):
     question_id: UUID

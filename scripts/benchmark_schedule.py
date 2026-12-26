@@ -110,14 +110,9 @@ def run_algorithm(
     time_limit: float,
     seed: int,
 ) -> SolverResult:
-    random.seed(seed)
     cfg = ScheduleConfig(
-        population_size=40,
-        generations=80,
         time_limit_seconds=time_limit,
-        elite_k=2,
-        elite_repair_period=15,
-        lns_time_limit_seconds=2.0,
+        solver_seed=seed,
     )
     if alg == "GA":
         return run_ga_csop(classes, rooms, teachers, op_hours, cfg, date_range)

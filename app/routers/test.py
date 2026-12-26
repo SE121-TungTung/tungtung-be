@@ -6,9 +6,11 @@ import json
 from pydantic import ValidationError
 
 from app.core.database import get_db
-from app.dependencies import get_current_user, CommonQueryParams
+from app.core.rate_limit import exam_ai_helper_limiter, exam_ai_import_limiter
+from app.dependencies import get_current_active_user, CommonQueryParams
 from app.models.user import UserRole
 from app.models.file_upload import UploadType, AccessLevel
+from app.repositories.test_repository import test_repository
 
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse, PaginationResponse
@@ -34,7 +36,8 @@ from app.schemas.test.test_attempt import (
     GuestSubmitAttemptResponse,
     TestAttemptSummaryResponse,
     GradeAttemptRequest,
-    TestAttemptHistoryResponse
+    TestAttemptHistoryResponse,
+    AttemptGradingStatusResponse,
 )
 
 from app.services.test.test import test_service
@@ -58,22 +61,7 @@ from app.services.test.speaking_random_service import speaking_random_service
 router = APIRouter(tags=["Tests"], prefix="/tests", route_class=ResponseWrapperRoute)
 
 def _get_managed_class_ids(db: Session, user_id: UUID) -> List[UUID]:
-    from sqlalchemy import or_
-    from app.models.academic import Class
-
-    return [
-        row[0]
-        for row in db.query(Class.id)
-        .filter(
-            Class.deleted_at.is_(None),
-            or_(
-                Class.teacher_id == user_id,
-                Class.substitute_teacher_id == user_id,
-                Class.ta_id == user_id,
-            ),
-        )
-        .all()
-    ]
+    return test_repository.get_managed_class_ids(db, user_id)
 
 
 # ============================================================
@@ -92,7 +80,7 @@ def list_tests(
     sort_by: str = Query("created_at"),
     sort_order: str = Query("desc"),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     if current_user.role not in (
         UserRole.TEACHER,
@@ -160,7 +148,7 @@ def list_tests_student(
     tags_essay_type: Optional[str] = None,  # e.g. agree_disagree | discussion | adv_disadv
     tags_topic: Optional[str] = None,       # e.g. environment | technology
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     # Build tags dict — chỉ truyền các key có giá trị
     tags = {}
@@ -180,7 +168,8 @@ def list_tests_student(
         skill=skill,
         tags=tags if tags else None,
         skip=params.skip,
-        limit=params.limit
+        limit=params.limit,
+        user_role=current_user.role,
     )
 
 # ============================================================
@@ -191,7 +180,7 @@ def get_random_speaking_part1(
     num_topics: int = Query(3, ge=1, le=10, description="Số topics cần lấy ngẫu nhiên"),
     questions_per_topic: int = Query(4, ge=1, le=5, description="Số câu hỏi mỗi topic (1-5)"),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ):
     """
     **Lấy ngẫu nhiên câu hỏi Speaking Part 1 theo topic.**
@@ -215,10 +204,11 @@ def get_random_speaking_part1(
 @router.post(
     "/ai/generate-explanation",
     response_model=ApiResponse[DetailedQuestionExplanationResponse],
+    dependencies=[Depends(exam_ai_helper_limiter)],
 )
 async def generate_teacher_question_explanation(
     payload: TeacherGenerateExplanationRequest,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ):
     if current_user.role not in (
         UserRole.TEACHER,
@@ -233,14 +223,92 @@ async def generate_teacher_question_explanation(
 
 
 @router.post(
+    "/ai/transcribe-audio",
+    response_model=ApiResponse[dict],
+    dependencies=[Depends(exam_ai_import_limiter)],
+)
+async def transcribe_listening_audio_endpoint(
+    audio: Optional[UploadFile] = File(None),
+    audio_url: Optional[str] = Form(None),
+    current_user=Depends(get_current_active_user),
+):
+    """Tạo transcript nguyên văn từ file audio hoặc URL cho phần IELTS Listening."""
+    if current_user.role not in (
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    ):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    from app.services.test.listening_transcript_service import transcribe_listening_audio
+
+    audio_bytes: Optional[bytes] = None
+    filename: Optional[str] = None
+    content_type: Optional[str] = None
+    if audio is not None:
+        audio_bytes = await audio.read()
+        filename = audio.filename
+        content_type = audio.content_type
+
+    data = await transcribe_listening_audio(
+        audio_bytes=audio_bytes,
+        filename=filename,
+        content_type=content_type,
+        audio_url=audio_url,
+    )
+    return ApiResponse(data=data, message="Đã tạo transcript từ audio thành công.")
+
+
+@router.post(
+    "/ai/generate-sample-answer",
+    response_model=ApiResponse[dict],
+    dependencies=[Depends(exam_ai_helper_limiter)],
+)
+async def generate_sample_answer_endpoint(
+    payload: dict,
+    current_user=Depends(get_current_active_user),
+):
+    """Tạo bài mẫu Band 8 (Writing Task 1/2 hoặc Speaking Part 1/2/3) kèm dàn ý & từ vựng."""
+    if current_user.role not in (
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    ):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    question_text = str(payload.get("question_text") or "").strip()
+    question_type = str(payload.get("question_type") or "").strip()
+    if not question_text or not question_type:
+        raise APIException(
+            status_code=400,
+            code="VALIDATION_ERROR",
+            message="Cần cung cấp question_type và question_text để tạo bài mẫu.",
+        )
+
+    from app.services.test.listening_transcript_service import generate_sample_answer
+
+    data = await generate_sample_answer(
+        question_type=question_type,
+        question_text=question_text,
+        prompt_text=payload.get("prompt_text"),
+        image_url=payload.get("image_url"),
+        target_band=float(payload.get("target_band") or 8.0),
+    )
+    return ApiResponse(data=data, message="Đã tạo bài mẫu tham khảo thành công.")
+
+
+@router.post(
     "/ai/import-from-file",
     response_model=ApiResponse[dict],
+    dependencies=[Depends(exam_ai_import_limiter)],
 )
 async def import_test_from_file(
     file: UploadFile = File(...),
     skill_hint: Optional[str] = Form(None),
     auto_explanations: bool = Form(True),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ):
     """AI Agent trích xuất đề thi từ PDF / DOCX / TXT / ảnh sang JSON bản nháp TestBuilder."""
     if current_user.role not in (
@@ -262,12 +330,103 @@ async def import_test_from_file(
 
 
 @router.post(
+    "/ai/import-jobs",
+    response_model=ApiResponse[dict],
+    dependencies=[Depends(exam_ai_import_limiter)],
+)
+async def create_test_import_job(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    skill_hint: Optional[str] = Form(None),
+    auto_explanations: bool = Form(True),
+    auto_suggest_answers: bool = Form(True),
+    current_user=Depends(get_current_active_user),
+):
+    """Tạo job bất đồng bộ trích xuất đề thi từ PDF/DOCX/ảnh kèm theo dõi tiến trình từng bước."""
+    if current_user.role not in (
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    ):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    import os
+    from app.services.test.exam_ingestion_agent import (
+        ALLOWED_EXTENSIONS,
+        MAX_FILE_SIZE_BYTES,
+        create_import_job,
+        run_import_job,
+    )
+
+    file_name = (file.filename or "exam-import").strip()
+    ext = os.path.splitext(file_name)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise APIException(
+            status_code=400,
+            code="UNSUPPORTED_FILE_TYPE",
+            message=f"Định dạng '{ext}' chưa được hỗ trợ. Chỉ chấp nhận: PDF, DOCX, TXT, MD, PNG, JPG, WEBP.",
+        )
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise APIException(status_code=400, code="EMPTY_FILE", message="File tải lên rỗng.")
+    if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
+        raise APIException(
+            status_code=400,
+            code="FILE_TOO_LARGE",
+            message="Kích thước file vượt quá giới hạn 15MB.",
+        )
+
+    snapshot = await create_import_job(
+        owner_id=str(current_user.id),
+        file_name=file_name,
+        skill_hint=skill_hint,
+        auto_explanations=auto_explanations,
+        auto_suggest_answers=auto_suggest_answers,
+    )
+    background_tasks.add_task(
+        run_import_job,
+        job_id=snapshot["job_id"],
+        raw_bytes=raw_bytes,
+        file_name=file_name,
+        skill_hint=skill_hint,
+        auto_explanations=auto_explanations,
+        auto_suggest_answers=auto_suggest_answers,
+    )
+    return ApiResponse(data=snapshot, message="Đã khởi tạo tiến trình phân tích đề thi.")
+
+
+@router.get(
+    "/ai/import-jobs/{job_id}",
+    response_model=ApiResponse[dict],
+)
+async def get_test_import_job_status(
+    job_id: str,
+    current_user=Depends(get_current_active_user),
+):
+    """Polling tiến trình từng bước của job phân tích đề thi AI."""
+    from app.services.test.exam_ingestion_agent import get_import_job
+
+    job = await get_import_job(job_id)
+    if not job:
+        raise APIException(status_code=404, code="IMPORT_JOB_NOT_FOUND", message="Không tìm thấy tiến trình phân tích đề thi.")
+
+    is_admin = current_user.role in (UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN)
+    if not is_admin and str(job.get("owner_id")) != str(current_user.id):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    return ApiResponse(data=job)
+
+
+@router.post(
     "/ai/suggest-answers",
     response_model=ApiResponse[dict],
+    dependencies=[Depends(exam_ai_helper_limiter)],
 )
 async def suggest_test_answers(
     payload: dict,
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ):
     """AI suy luận đáp án đúng kèm độ tin cậy & dẫn chứng cho 1 câu hoặc cả nhóm."""
     if current_user.role not in (
@@ -322,7 +481,7 @@ def get_grading_queue(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ):
     """Hàng đợi chấm bài tập trung cho Giáo viên / TA / Admin."""
     if current_user.role not in (
@@ -333,187 +492,27 @@ def get_grading_queue(
     ):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
 
-    from sqlalchemy import and_, case, func, or_
-    from app.models.academic import Class
-    from app.models.test import AttemptStatus, Test, TestAttempt
-    from app.models.user import User
-
-    scope_query = (
-        db.query(TestAttempt, Test, User, Class.name.label("class_name"))
-        .join(Test, Test.id == TestAttempt.test_id)
-        .join(User, User.id == TestAttempt.student_id)
-        .outerjoin(Class, Class.id == Test.class_id)
-        .filter(
-            TestAttempt.deleted_at.is_(None),
-            Test.deleted_at.is_(None),
-            Test.class_id.isnot(None),
-            TestAttempt.status.in_([AttemptStatus.SUBMITTED, AttemptStatus.GRADED]),
-        )
-    )
-
-    if not include_auto_graded:
-        scope_query = scope_query.filter(
-            or_(
-                TestAttempt.status == AttemptStatus.SUBMITTED,
-                and_(
-                    TestAttempt.status == AttemptStatus.GRADED,
-                    TestAttempt.graded_by.isnot(None),
-                ),
-            )
-        )
-
+    scope_user_id: Optional[UUID] = None
+    managed_class_ids: Optional[List[UUID]] = None
     if current_user.role in (UserRole.TEACHER, UserRole.TA):
+        scope_user_id = current_user.id
         managed_class_ids = _get_managed_class_ids(db, current_user.id)
-        if managed_class_ids:
-            scope_query = scope_query.filter(
-                or_(Test.created_by == current_user.id, Test.class_id.in_(managed_class_ids))
-            )
-        else:
-            scope_query = scope_query.filter(Test.created_by == current_user.id)
 
-    # Collect filter options from scope before applying class/test/search filters
-    class_rows = (
-        scope_query.with_entities(Class.id, Class.name)
-        .filter(Class.id.isnot(None))
-        .distinct()
-        .order_by(Class.name.asc())
-        .all()
+    data = test_repository.get_grading_queue(
+        db,
+        status=status,
+        class_id=class_id,
+        test_id=test_id,
+        search=search,
+        include_auto_graded=include_auto_graded,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        page=page,
+        limit=limit,
+        scope_user_id=scope_user_id,
+        managed_class_ids=managed_class_ids,
     )
-    test_rows = (
-        scope_query.with_entities(Test.id, Test.title, Test.class_id)
-        .distinct()
-        .order_by(Test.title.asc())
-        .all()
-    )
-    filter_options = {
-        "classes": [{"id": str(cid), "name": cname} for cid, cname in class_rows],
-        "tests": [
-            {
-                "id": str(tid),
-                "title": ttitle,
-                "class_id": str(tcid) if tcid else None,
-            }
-            for tid, ttitle, tcid in test_rows
-        ],
-    }
-
-    base_query = scope_query
-    if class_id:
-        base_query = base_query.filter(Test.class_id == class_id)
-    if test_id:
-        base_query = base_query.filter(Test.id == test_id)
-    if search and search.strip():
-        kw = f"%{search.strip()}%"
-        base_query = base_query.filter(
-            or_(
-                Test.title.ilike(kw),
-                User.first_name.ilike(kw),
-                User.last_name.ilike(kw),
-                User.email.ilike(kw),
-            )
-        )
-
-    pending_count = base_query.filter(TestAttempt.status == AttemptStatus.SUBMITTED).count()
-    graded_count = base_query.filter(TestAttempt.status == AttemptStatus.GRADED).count()
-    total_all = pending_count + graded_count
-
-    filtered_query = base_query
-    if status == "submitted":
-        filtered_query = filtered_query.filter(TestAttempt.status == AttemptStatus.SUBMITTED)
-    elif status == "graded":
-        filtered_query = filtered_query.filter(TestAttempt.status == AttemptStatus.GRADED)
-
-    is_desc = sort_order.lower() == "desc"
-    status_rank = case((TestAttempt.status == AttemptStatus.SUBMITTED, 0), else_=1)
-    effective_score = func.coalesce(TestAttempt.band_score, TestAttempt.total_score)
-
-    if sort_by == "score":
-        order_clauses = [
-            effective_score.desc().nullslast()
-            if is_desc
-            else effective_score.asc().nullslast(),
-            TestAttempt.submitted_at.asc().nullslast(),
-        ]
-    elif sort_by == "student_name":
-        order_clauses = [
-            User.first_name.desc().nullslast()
-            if is_desc
-            else User.first_name.asc().nullslast(),
-            User.last_name.desc().nullslast()
-            if is_desc
-            else User.last_name.asc().nullslast(),
-        ]
-    elif sort_by == "test_title":
-        order_clauses = [
-            Test.title.desc().nullslast()
-            if is_desc
-            else Test.title.asc().nullslast(),
-            TestAttempt.submitted_at.asc().nullslast(),
-        ]
-    elif sort_by == "status":
-        order_clauses = [
-            status_rank.desc() if is_desc else status_rank.asc(),
-            TestAttempt.submitted_at.asc().nullslast(),
-        ]
-    else:  # submitted_at (default)
-        order_clauses = [
-            TestAttempt.submitted_at.desc().nullslast()
-            if is_desc
-            else TestAttempt.submitted_at.asc().nullslast(),
-        ]
-
-    filtered_total = filtered_query.count()
-    rows = (
-        filtered_query.order_by(*order_clauses)
-        .offset((page - 1) * limit)
-        .limit(limit)
-        .all()
-    )
-
-    items = []
-    for att, test_obj, student, class_name in rows:
-        score_val = (
-            float(att.band_score)
-            if att.band_score is not None
-            else (float(att.total_score) if att.total_score is not None else None)
-        )
-        items.append(
-            {
-                "attempt_id": str(att.id),
-                "test_id": str(test_obj.id),
-                "test_title": test_obj.title,
-                "class_id": str(test_obj.class_id) if test_obj.class_id else None,
-                "class_name": class_name,
-                "student_id": str(student.id),
-                "student_name": student.full_name,
-                "student_email": student.email,
-                "status": att.status.value if hasattr(att.status, "value") else str(att.status),
-                "grading_mode": (
-                    "pending"
-                    if att.status == AttemptStatus.SUBMITTED
-                    else ("manual" if att.graded_by is not None else "auto")
-                ),
-                "score": score_val,
-                "started_at": att.started_at.isoformat() if att.started_at else None,
-                "submitted_at": att.submitted_at.isoformat() if att.submitted_at else None,
-                "graded_at": att.graded_at.isoformat() if getattr(att, "graded_at", None) else None,
-            }
-        )
-
-    return ApiResponse(
-        data={
-            "summary": {
-                "total": total_all,
-                "pending_count": pending_count,
-                "graded_count": graded_count,
-            },
-            "items": items,
-            "total": filtered_total,
-            "page": page,
-            "limit": limit,
-            "filter_options": filter_options,
-        }
-    )
+    return ApiResponse(data=data)
 
 
 @router.get(
@@ -523,7 +522,7 @@ def get_grading_queue(
 def get_manage_overview(
     scope: str = Query("mine", description="mine | all (áp dụng cho Teacher/TA)"),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ):
     """Dashboard KPI tổng hợp cho trang quản lý đề thi (Teacher/TA/Admin)."""
     if current_user.role not in (
@@ -549,6 +548,46 @@ def get_manage_overview(
     return ApiResponse(data=data)
 
 
+@router.get(
+    "/analytics/ai-teacher-calibration",
+    response_model=ApiResponse[dict],
+)
+def get_ai_teacher_calibration_report(
+    skill: Optional[str] = Query(None, description="writing | speaking"),
+    test_id: Optional[UUID] = Query(None),
+    class_id: Optional[UUID] = Query(None),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_active_user),
+):
+    """Báo cáo thống kê độ lệch thực nghiệm AI vs. Giáo viên (MAE, RMSE, Bias, Within-0.5, Pearson r, QWK)."""
+    if current_user.role not in (
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.OFFICE_ADMIN,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    ):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    from app.services.test.calibration_service import get_ai_teacher_calibration
+
+    scope_user_id: Optional[UUID] = None
+    managed_class_ids: Optional[List[UUID]] = None
+    if current_user.role in (UserRole.TEACHER, UserRole.TA):
+        scope_user_id = current_user.id
+        managed_class_ids = _get_managed_class_ids(db, current_user.id)
+
+    data = get_ai_teacher_calibration(
+        db=db,
+        skill=skill.lower().strip() if skill else None,
+        test_id=test_id,
+        class_id=class_id,
+        scope_user_id=scope_user_id,
+        managed_class_ids=managed_class_ids,
+    )
+    return ApiResponse(data=data)
+
+
 # ============================================================
 # CREATE / UPDATE / DELETE / PUBLISH
 # ============================================================
@@ -558,9 +597,9 @@ async def create_test(
     test_data_str: str = Form(..., description="JSON string of TestCreate schema"),
     files: List[UploadFile] = File(None),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
-    if current_user.role not in (UserRole.TEACHER, UserRole.CENTER_ADMIN):
+    if current_user.role not in (UserRole.TEACHER, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
     
     try:
@@ -585,10 +624,14 @@ async def update_test(
     test_data_str: str = Form(...),
     files: list[UploadFile] | None = File(None),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     if current_user.role not in (UserRole.TEACHER, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    test_repository.assert_teacher_can_manage_test(
+        db, test_service.get_test_by_id(db, test_id), current_user
+    )
 
     try:
         payload_dict = json.loads(test_data_str)
@@ -611,10 +654,14 @@ async def update_test(
 def publish_test(
     test_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     if current_user.role not in (UserRole.TEACHER, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    test_repository.assert_teacher_can_manage_test(
+        db, test_service.get_test_by_id(db, test_id), current_user
+    )
 
     published_test = test_service.publish_test(db=db, test_id=test_id, user_id=current_user.id)
     return ApiResponse(data=test_service.get_test_for_teacher(db, published_test.id))
@@ -623,10 +670,14 @@ def publish_test(
 def delete_test(
     test_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     if current_user.role not in (UserRole.TEACHER, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    test_repository.assert_teacher_can_manage_test(
+        db, test_service.get_test_by_id(db, test_id), current_user
+    )
 
     result = test_service.delete_test(db, test_id, current_user.id)
     return ApiResponse(data=result)
@@ -638,7 +689,7 @@ def delete_test(
 def get_dictation_segments(
     test_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ):
     """
     **Lấy toàn bộ segments cho chế độ Dictation (Listening).**
@@ -670,8 +721,10 @@ def get_public_test_guest(
 def get_test_student(
     test_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
+    test = test_service.get_test_by_id(db, test_id)
+    test_repository.assert_student_can_access_test(db, test, current_user, for_start=False)
     data = test_service.get_test_for_student(db, test_id)
     return ApiResponse(data=data)
 
@@ -679,11 +732,13 @@ def get_test_student(
 def get_test_teacher(
     test_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
-    if current_user.role not in (UserRole.TEACHER, UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
+    if current_user.role not in (UserRole.TEACHER, UserRole.TA, UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
 
+    test = test_service.get_test_by_id(db, test_id)
+    test_repository.assert_teacher_can_view_test_admin(db, test, current_user)
     data = test_service.get_test_for_teacher(db, test_id)
     return ApiResponse(data=data)
 
@@ -691,9 +746,16 @@ def get_test_teacher(
 def start_test_attempt(
     test_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
-    return ApiResponse(data=attempt_service.start_attempt(db=db, test_id=test_id, student_id=current_user.id))
+    return ApiResponse(
+        data=attempt_service.start_attempt(
+            db=db,
+            test_id=test_id,
+            student_id=current_user.id,
+            user_role=current_user.role,
+        )
+    )
 
 @router.post("/attempts/{attempt_id}/submit", response_model=ApiResponse[SubmitAttemptResponse])
 async def submit_test_attempt(
@@ -701,9 +763,15 @@ async def submit_test_attempt(
     payload: SubmitAttemptRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
-    result = await attempt_service.submit_attempt(db=db, attempt_id=attempt_id, data=payload, user_id=current_user.id)
+    result = await attempt_service.submit_attempt(
+        db=db,
+        attempt_id=attempt_id,
+        data=payload,
+        user_id=current_user.id,
+        background_tasks=background_tasks,
+    )
     background_tasks.add_task(collect_test_mistakes, attempt_id, current_user.id)
     try:
         from app.models.streak import StreakActivityType
@@ -799,7 +867,7 @@ async def pre_upload_speaking_audio(
     question_id: UUID,
     audio: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user = Depends(get_current_user)
+    current_user = Depends(get_current_active_user)
 ):
     try:
         file_meta = await upload_and_save_metadata(
@@ -823,7 +891,7 @@ async def batch_submit_speaking(
     request: BatchSubmitSpeakingRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user = Depends(get_current_user)
+    current_user = Depends(get_current_active_user)
 ):
     result = await speaking_service.batch_submit_speaking(
         db=db,
@@ -849,7 +917,7 @@ async def batch_submit_speaking(
 @router.get("/attempts/my-history", response_model=ApiResponse[List[TestAttemptHistoryResponse]])
 def get_student_attempts_history(
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     attempts = attempt_service.list_student_attempts_history(
         db=db,
@@ -861,7 +929,7 @@ def get_student_attempts_history(
 def cancel_test_attempt(
     attempt_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     """Hủy một lượt thi đang ở trạng thái in_progress của học viên."""
     result = attempt_service.cancel_attempt(
@@ -875,7 +943,7 @@ def cancel_test_attempt(
 def list_my_attempts(
     test_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     attempts = attempt_service.list_my_attempts(
         db=db,
@@ -889,7 +957,7 @@ def list_test_attempts_for_teacher(
     test_id: UUID,
     params: CommonQueryParams = Depends(),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     if current_user.role not in (UserRole.TEACHER, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
@@ -910,7 +978,7 @@ def list_test_attempts_for_teacher(
 def get_attempt_detail(
     attempt_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
     return ApiResponse(
         data=attempt_service.get_attempt_detail(
@@ -925,13 +993,14 @@ def get_attempt_detail(
 @router.post(
     "/attempts/{attempt_id}/questions/{question_id}/explain",
     response_model=ApiResponse[DetailedQuestionExplanationResponse],
+    dependencies=[Depends(exam_ai_helper_limiter)],
 )
 async def explain_attempt_question(
     attempt_id: UUID,
     question_id: UUID,
     force_refresh: bool = Query(False, description="Bỏ qua cache để phân tích lại bằng AI"),
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_active_user),
 ):
     data = await attempt_service.explain_attempt_question(
         db=db,
@@ -943,28 +1012,78 @@ async def explain_attempt_question(
     )
     return ApiResponse(data=data)
 
+@router.get("/attempts/{attempt_id}/grading-status", response_model=ApiResponse[AttemptGradingStatusResponse])
+def get_attempt_grading_status(
+    attempt_id: UUID,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_active_user),
+):
+    """Polling trạng thái chấm AI bất đồng bộ của lượt làm bài."""
+    return ApiResponse(
+        data=attempt_service.get_grading_status(
+            db=db,
+            attempt_id=attempt_id,
+            user_id=current_user.id,
+            user_role=current_user.role,
+        )
+    )
+
+
+@router.post("/attempts/{attempt_id}/ai-grade/retry", response_model=ApiResponse[AttemptGradingStatusResponse])
+async def retry_attempt_ai_grading(
+    attempt_id: UUID,
+    background_tasks: BackgroundTasks,
+    force: bool = Query(False, description="Chấm lại cả các câu đã có điểm AI"),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_active_user),
+):
+    """Kích hoạt chấm lại bằng AI cho các câu Writing/Speaking lỗi hoặc thiếu điểm AI."""
+    return ApiResponse(
+        data=await attempt_service.retry_ai_grading(
+            db=db,
+            attempt_id=attempt_id,
+            user_id=current_user.id,
+            user_role=current_user.role,
+            background_tasks=background_tasks,
+            force=force,
+        ),
+        message="Đã xếp hàng chấm lại bằng AI.",
+    )
+
+
 @router.get("/attempts/{attempt_id}/teacher", response_model=ApiResponse[TestAttemptDetailResponse])
 def teacher_view_attempt(
     attempt_id: UUID,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
-    if current_user.role not in (UserRole.TEACHER, UserRole.CENTER_ADMIN):
+    if current_user.role not in (UserRole.TEACHER, UserRole.TA, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
 
-    return ApiResponse(data=attempt_service.get_attempt_detail_for_teacher(db=db, attempt_id=attempt_id))
+    return ApiResponse(
+        data=attempt_service.get_attempt_detail_for_teacher(
+            db=db,
+            attempt_id=attempt_id,
+            viewer_id=current_user.id,
+            viewer_role=current_user.role,
+        )
+    )
 
 @router.post("/attempts/{attempt_id}/grade", response_model=ApiResponse[TestAttemptDetailResponse])
 async def grade_attempt(
     attempt_id: UUID,
     payload: GradeAttemptRequest,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user=Depends(get_current_active_user)
 ):
-    if current_user.role not in (UserRole.TEACHER, UserRole.CENTER_ADMIN):
+    if current_user.role not in (UserRole.TEACHER, UserRole.TA, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
         raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
 
     result = await attempt_service.grade_attempt(
-        db=db, attempt_id=attempt_id, teacher_id=current_user.id, data=payload
+        db=db,
+        attempt_id=attempt_id,
+        teacher_id=current_user.id,
+        data=payload,
+        viewer_role=current_user.role,
     )
     return ApiResponse(data=result)
