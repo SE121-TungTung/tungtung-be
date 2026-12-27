@@ -51,6 +51,7 @@ from app.services.schedule.models import (
     SolverResult,
     TeacherInput,
     UnavailabilityWindow,
+    parse_unavailability_windows,
     WEEKLY_PATTERN_DAYS,
     intervals_overlap,
     tau,
@@ -280,6 +281,8 @@ class CPSATScheduleSolver:
                 h += step
         else:
             for s_num, (s_min, e_min) in sorted(self.op_hours.fixed_slots.items()):
+                if (e_min - s_min) != cls.session_duration_minutes:
+                    continue
                 if s_min >= self.op_hours.open_minute and e_min <= self.op_hours.close_minute:
                     if not any(intervals_overlap(s_min, e_min, bs, be) for bs, be in self.op_hours.break_windows):
                         opts.append((s_min, e_min, [s_num]))
@@ -344,6 +347,7 @@ class CPSATScheduleSolver:
                     str(b.get("room_id", "")),
                 )
 
+        period_ranges = self.op_hours.period_ranges or PERIOD_MINUTE_RANGES
         n_sessions = max(1, len(session_keys))
         cap_scale = self.config.w_cap * OBJ_SCALE / n_sessions
         pref_half_scale = int(round(0.5 * self.config.w_pref * OBJ_SCALE / n_sessions))
@@ -400,24 +404,19 @@ class CPSATScheduleSolver:
             cand_times = self._candidate_time_options(cls)
 
             cand_day_times: List[Tuple[date, int, int, List[int]]] = []
+            class_unavail_windows = parse_unavailability_windows(cls.unavailable_slots)
             for d in cand_dates:
-                d_name = DAYS[d.weekday()]
                 for s_min, e_min, t_slots in cand_times:
-                    class_blocked = False
-                    for u in cls.unavailable_slots:
-                        if str(u.get("day", "")).lower() == d_name:
-                            win = UnavailabilityWindow(day_of_week=d.weekday(), blocked_slots=u.get("slots") or None)
-                            dummy_c = SessionAssignment(cid, s_idx, cid, d, s_min, e_min, cid, t_slots)
-                            if _window_blocks_assignment(win, dummy_c, self.op_hours):
-                                class_blocked = True
-                                break
-                    if not class_blocked:
-                        cand_day_times.append((d, s_min, e_min, t_slots))
+                    if class_unavail_windows:
+                        dummy_c = SessionAssignment(cid, s_idx, cid, d, s_min, e_min, cid, t_slots)
+                        if any(_window_blocks_assignment(win, dummy_c, self.op_hours) for win in class_unavail_windows):
+                            continue
+                    cand_day_times.append((d, s_min, e_min, t_slots))
 
             if not cand_rooms or not cand_teachers or not cand_day_times:
                 return {"infeasible": True, "n_sessions": len(session_keys), "num_weeks": num_weeks}
 
-            dur = cand_day_times[0][2] - cand_day_times[0][1]
+            dur = cls.session_duration_minutes
             ha = hint_map.get(skey)
 
             # 1) Teacher decision vars u[s, q]
@@ -482,8 +481,8 @@ class CPSATScheduleSolver:
                     mid = (s_min + e_min) / 2.0
                     d_name = DAYS[d.weekday()]
                     cls_half = 0
-                    if cls.preferred_time_period and cls.preferred_time_period in PERIOD_MINUTE_RANGES:
-                        lo, hi = PERIOD_MINUTE_RANGES[cls.preferred_time_period]
+                    if cls.preferred_time_period and cls.preferred_time_period in period_ranges:
+                        lo, hi = period_ranges[cls.preferred_time_period]
                         if not (lo <= mid <= hi):
                             cls_half += 1
                     if cls.preferred_slots:
@@ -496,7 +495,7 @@ class CPSATScheduleSolver:
                             cls_half += 1
                     if cls_half > 0:
                         cls_pref_terms.append(wv * cls_half)
-                    for p_name, (p_lo, p_hi) in PERIOD_MINUTE_RANGES.items():
+                    for p_name, (p_lo, p_hi) in period_ranges.items():
                         if not (p_lo <= mid <= p_hi):
                             period_mismatch_w[p_name].append(wv)
 
@@ -559,7 +558,7 @@ class CPSATScheduleSolver:
                 t_mm_bool = None
                 p_u_groups: Dict[str, List[cp_model.IntVar]] = defaultdict(list)
                 for t_obj in cand_teachers:
-                    if t_obj.preferred_time_period and t_obj.preferred_time_period in PERIOD_MINUTE_RANGES:
+                    if t_obj.preferred_time_period and t_obj.preferred_time_period in period_ranges:
                         p_u_groups[t_obj.preferred_time_period].append(u_vars[t_obj.teacher_id])
                 if p_u_groups:
                     t_mm_bool = model.NewBoolVar(f"tmm_{cid}_{s_idx}")

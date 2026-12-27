@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from uuid import UUID
 
 from sqlalchemy.orm import Session, joinedload
@@ -9,6 +9,7 @@ from app.models.session_attendance import ClassSession, SessionStatus
 from app.models.substitution import SubstitutionRequest, SubstitutionStatus
 from app.models.user import UserRole
 from app.schemas.academic.substitution import SubstitutionRequestCreate
+from app.services.schedule.models import times_overlap
 from app.services.system.audit_log_service import audit_service
 
 
@@ -21,8 +22,11 @@ class SubstitutionService:
         self, db: Session, substitute_id: UUID, session: ClassSession
     ) -> None:
         """Raise 409 if substitute_id already teaches an overlapping session on the same date."""
+        sess_start = getattr(session, "start_time", None)
+        sess_end = getattr(session, "end_time", None)
+        has_times = isinstance(sess_start, time) and isinstance(sess_end, time)
         req_slots = set(session.time_slots or [])
-        if not req_slots:
+        if not has_times and not req_slots:
             return
 
         overlapping = (
@@ -43,7 +47,18 @@ class SubstitutionService:
             .all()
         )
         for other in overlapping:
-            if req_slots & set(other.time_slots or []):
+            other_start = getattr(other, "start_time", None)
+            other_end = getattr(other, "end_time", None)
+            if has_times and isinstance(other_start, time) and isinstance(other_end, time):
+                is_conflict = times_overlap(
+                    sess_start,
+                    sess_end,
+                    other_start,
+                    other_end,
+                )
+            else:
+                is_conflict = bool(req_slots & set(other.time_slots or []))
+            if is_conflict:
                 raise APIException(
                     status_code=409,
                     code="TEACHER_SCHEDULE_CONFLICT",

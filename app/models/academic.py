@@ -149,6 +149,7 @@ class Class(BaseModel):
     
     fee_amount = Column(DECIMAL(10, 2), nullable=False)
     sessions_per_week = Column(Integer, nullable=False)
+    session_duration_minutes = Column(Integer, nullable=True)  # Overrides course.session_duration_minutes when set
     weekly_pattern = Column(String(32), nullable=True)  # HC2: 'mon_wed_fri'|'tue_thu_sat'|'sat_sun'|'custom'
     enforce_same_start_time = Column(Boolean, nullable=False, default=False)  # HC2: uniform start time
     eligible_teacher_ids = Column(ARRAY(UUID(as_uuid=True)), nullable=True)  # HC4: qualified teachers
@@ -170,6 +171,10 @@ class Class(BaseModel):
         CheckConstraint('fee_amount >= 0', name='classes_fee_amount_check'),
         CheckConstraint('max_students > 0', name='classes_max_students_check'),
         CheckConstraint('start_date <= end_date', name='classes_date_range_check'),
+        CheckConstraint(
+            'session_duration_minutes IS NULL OR (session_duration_minutes >= 15 AND session_duration_minutes <= 360 AND session_duration_minutes % 15 = 0)',
+            name='classes_session_duration_minutes_check',
+        ),
     )
     
     # Relationships

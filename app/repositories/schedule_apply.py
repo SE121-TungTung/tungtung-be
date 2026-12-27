@@ -103,5 +103,25 @@ class ScheduleApplyRepository:
             .all()
         )
 
+    def get_room_buffers(
+        self, db: Session, room_ids: Sequence[UUID]
+    ) -> dict[UUID, int]:
+        if not room_ids or not hasattr(db, "query"):
+            return {}
+        rooms = (
+            db.query(Room)
+            .filter(Room.id.in_(room_ids), Room.deleted_at.is_(None))
+            .all()
+        )
+        result: dict[UUID, int] = {}
+        for r in rooms:
+            raw_buf = getattr(r, "changeover_buffer_minutes", 0)
+            result[r.id] = (
+                raw_buf
+                if isinstance(raw_buf, int) and not isinstance(raw_buf, bool)
+                else 0
+            )
+        return result
+
 
 schedule_apply_repository = ScheduleApplyRepository()

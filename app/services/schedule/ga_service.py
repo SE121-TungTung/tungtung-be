@@ -60,8 +60,12 @@ from app.services.schedule.models import (
     SCHEDULABLE_CLASS_STATUSES,
     SessionAssignment,
     UnavailabilityWindow,
+    minutes_to_time,
+    parse_unavailability_windows,
     time_to_minutes,
+    times_overlap,
 )
+from app.services.schedule.schedule_config_service import schedule_config_service
 from app.services.schedule.evaluator import (
     evaluate_room_metrics,
     evaluate_soft_objective,
@@ -177,6 +181,11 @@ class GAScheduleService:
         for src_key, dst_key in penalty_map.items():
             if src_key in penalties and penalties[src_key] is not None:
                 kwargs[dst_key] = penalties[src_key]
+
+        if cfg.get("class_preferences"):
+            kwargs["class_preferences"] = cfg["class_preferences"]
+        if cfg.get("class_unavailabilities"):
+            kwargs["class_unavailabilities"] = cfg["class_unavailabilities"]
 
         return GAScheduleRequest(**kwargs)
 
@@ -393,64 +402,7 @@ class GAScheduleService:
     @staticmethod
     def _parse_room_unavailability_windows(raw_slots: Any) -> List[UnavailabilityWindow]:
         """Convert Room.unavailable_slots JSONB rules into CSOP UnavailabilityWindow objects."""
-        if not raw_slots:
-            return []
-        if isinstance(raw_slots, str):
-            try:
-                raw_slots = json.loads(raw_slots)
-            except Exception:
-                return []
-        if not isinstance(raw_slots, list):
-            return []
-
-        windows: List[UnavailabilityWindow] = []
-        for entry in raw_slots:
-            if not isinstance(entry, dict):
-                continue
-            specific_dt: Optional[date] = None
-            day_idx: Optional[int] = None
-
-            raw_date = entry.get("date") or entry.get("unavailable_date")
-            if raw_date:
-                try:
-                    specific_dt = (
-                        raw_date
-                        if isinstance(raw_date, date)
-                        else date.fromisoformat(str(raw_date))
-                    )
-                except ValueError:
-                    continue
-            elif entry.get("day"):
-                day_idx = DAY_NAME_TO_INDEX.get(str(entry["day"]).strip().lower())
-                if day_idx is None:
-                    continue
-            elif entry.get("day_of_week") is not None:
-                try:
-                    candidate = int(entry["day_of_week"])
-                    if 0 <= candidate <= 6:
-                        day_idx = candidate
-                except (TypeError, ValueError):
-                    continue
-
-            if specific_dt is None and day_idx is None:
-                continue
-
-            raw_blocked = entry.get("slots")
-            blocked_slots = [int(s) for s in raw_blocked] if isinstance(raw_blocked, list) and raw_blocked else None
-            start_min = int(entry["start_minute"]) if entry.get("start_minute") is not None else None
-            end_min = int(entry["end_minute"]) if entry.get("end_minute") is not None else None
-
-            windows.append(
-                UnavailabilityWindow(
-                    specific_date=specific_dt,
-                    day_of_week=day_idx,
-                    start_minute=start_min,
-                    end_minute=end_min,
-                    blocked_slots=blocked_slots,
-                    reason=entry.get("reason"),
-                )
-            )
-        return windows
+        return parse_unavailability_windows(raw_slots)
 
     @staticmethod
     def _extract_solver_telemetry(
@@ -502,15 +454,44 @@ class GAScheduleService:
         room_rows = db.query(Room).filter(Room.deleted_at.is_(None)).order_by(Room.id).all()
         unavail_rows = db.query(TeacherUnavailability).filter(TeacherUnavailability.deleted_at.is_(None)).all()
 
+        unavail_sig_items = sorted(
+            (
+                str(u.teacher_id),
+                bool(u.is_recurring),
+                u.day_of_week,
+                str(u.unavailable_date) if u.unavailable_date else "",
+                tuple(sorted(u.time_slots or [])),
+                str(getattr(u, "start_time", None) or ""),
+                str(getattr(u, "end_time", None) or ""),
+            )
+            for u in unavail_rows
+        )
+        unavail_digest = hashlib.sha256(
+            json.dumps(unavail_sig_items, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+        center_cfg = schedule_config_service.get_config(db)
         snapshot = {
             "start_date": start_date.isoformat(),
             "end_date": end_date.isoformat(),
+            "schedule_config_version": center_cfg.version,
             "classes": [
                 {
                     "id": str(c.id),
                     "teacher_id": str(c.teacher_id),
                     "current_students": c.current_students,
                     "sessions_per_week": c.sessions_per_week,
+                    "session_duration_minutes": (
+                        c.session_duration_minutes
+                        if isinstance(getattr(c, "session_duration_minutes", None), int)
+                        and not isinstance(getattr(c, "session_duration_minutes", None), bool)
+                        else (
+                            c.course.session_duration_minutes
+                            if getattr(c, "course", None) is not None
+                            and isinstance(getattr(c.course, "session_duration_minutes", None), int)
+                            else 90
+                        )
+                    ),
                     "weekly_pattern": getattr(c, "weekly_pattern", None),
                 }
                 for c in cls_rows
@@ -526,6 +507,7 @@ class GAScheduleService:
                 for r in room_rows
             ],
             "unavailability_count": len(unavail_rows),
+            "unavailability_digest": unavail_digest,
         }
         digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode("utf-8")).hexdigest()
         return snapshot, digest
@@ -545,8 +527,17 @@ class GAScheduleService:
         if changed_rooms:
             diff["changed_rooms"] = changed_rooms
 
-        if old_snap.get("unavailability_count") != new_snap.get("unavailability_count"):
+        if (
+            old_snap.get("unavailability_count") != new_snap.get("unavailability_count")
+            or (
+                old_snap.get("unavailability_digest") is not None
+                and new_snap.get("unavailability_digest") is not None
+                and old_snap.get("unavailability_digest") != new_snap.get("unavailability_digest")
+            )
+        ):
             diff["teacher_unavailability_changed"] = True
+        if old_snap.get("schedule_config_version") != new_snap.get("schedule_config_version"):
+            diff["schedule_config_changed"] = True
         return diff
 
     def run_ga_schedule(
@@ -562,9 +553,11 @@ class GAScheduleService:
         The initial GARun record is created on the caller's session.
         """
         # 1. Create GARun record (status=pending)
+        center_cfg = schedule_config_service.get_config(db)
         config_dict = {
             "algorithm_type": request.algorithm_type,
             "scheduling_mode": request.scheduling_mode,
+            "schedule_config": center_cfg.model_dump(),
             "time_limit_seconds": request.time_limit_seconds,
             "population_size": request.population_size,
             "generations": request.generations,
@@ -713,7 +706,22 @@ class GAScheduleService:
                     ga_run.runtime_cpsat = csop_res.runtime_cpsat
                     ga_run.time_to_first_feasible = csop_res.time_to_first_feasible
                     ga_run.cpsat_call_count = csop_res.cpsat_call_count
-                    ga_run.error_message = f"GA không tìm được nghiệm khả thi trong {sched_config.time_limit_seconds}s ({csop_res.hard_violations} vi phạm cứng)."
+                    details = list(getattr(csop_res, "hard_violation_details", None) or [])
+                    sample_reasons = [
+                        str(d.get("reason", "")).strip()
+                        for d in details[:2]
+                        if isinstance(d, dict) and d.get("reason")
+                    ]
+                    sample_suffix = (
+                        f" — ví dụ: {'; '.join(sample_reasons)}"
+                        if sample_reasons
+                        else ""
+                    )
+                    ga_run.error_message = (
+                        f"Chưa tìm được lịch không xung đột trong {sched_config.time_limit_seconds:.0f}s "
+                        f"({csop_res.hard_violations} xung đột còn lại{sample_suffix}). "
+                        "Thử gỡ bớt khung giờ tránh, chuyển sang bộ giải CP-SAT hoặc chế độ Ca cố định."
+                    )
                     ga_run.completed_at = datetime.now(timezone.utc)
                     bg_db.commit()
                     logger.warning(f"GA run {run_id} ended with NO_FEASIBLE")
@@ -730,7 +738,8 @@ class GAScheduleService:
                     ga_run.runtime_cpsat = csop_res.runtime_cpsat
                     ga_run.cpsat_call_count = csop_res.cpsat_call_count
                     ga_run.error_message = (
-                        "Dữ liệu đầu vào xung đột: không tồn tại lịch thỏa toàn bộ HC1-HC9."
+                        "Không tìm được lịch hợp lệ không vi phạm ràng buộc cứng với dữ liệu đầu vào hiện tại. "
+                        "Hãy kiểm tra sức chứa phòng, lịch bận hoặc khung giờ tránh."
                         if csop_res.solver_status == "INFEASIBLE"
                         else f"Bộ giải chưa tìm được nghiệm hợp lệ trước giới hạn thời gian (status={csop_res.solver_status})."
                     )
@@ -749,14 +758,30 @@ class GAScheduleService:
                     logger.info(f"GA run {run_id} changed to {latest_status.value} while solving; skipping write")
                     return
 
+                from app.schemas.schedule.schedule_config import ScheduleOperatingConfig as _SOC
+                raw_snap_cfg = (ga_run.config or {}).get("schedule_config")
+                if isinstance(raw_snap_cfg, dict):
+                    try:
+                        center_cfg = _SOC.model_validate(raw_snap_cfg)
+                    except Exception:
+                        center_cfg = schedule_config_service.get_config(bg_db)
+                else:
+                    center_cfg = schedule_config_service.get_config(bg_db)
                 for a in csop_res.assignments:
+                    derived_slots = (
+                        list(a.time_slots)
+                        if a.time_slots
+                        else schedule_config_service.time_range_to_slots(
+                            a.start_time, a.end_time, config=center_cfg
+                        )
+                    )
                     proposal = GAScheduleProposal(
                         ga_run_id=run_id,
                         class_id=a.class_id,
                         teacher_id=a.teacher_id,
                         room_id=a.room_id,
                         session_date=a.session_date,
-                        time_slots=a.time_slots if a.time_slots else [1],
+                        time_slots=derived_slots,
                         start_time=a.start_time,
                         end_time=a.end_time,
                         lesson_topic=a.lesson_topic,
@@ -1122,6 +1147,20 @@ class GAScheduleService:
         class_ids = sorted({p.class_id for p in proposals}, key=str)
         schedule_apply_repository.lock_resources(db, teacher_ids, room_ids, class_ids)
         capacity_map = schedule_apply_repository.get_capacity_map(db, class_ids, room_ids)
+        raw_buffers = schedule_apply_repository.get_room_buffers(db, room_ids)
+        room_buffers = raw_buffers if isinstance(raw_buffers, dict) else {}
+
+        def _pair_overlaps(a: Any, b: Any, buf: int = 0) -> bool:
+            a_st, a_et = getattr(a, "start_time", None), getattr(a, "end_time", None)
+            b_st, b_et = getattr(b, "start_time", None), getattr(b, "end_time", None)
+            if (
+                isinstance(a_st, time)
+                and isinstance(a_et, time)
+                and isinstance(b_st, time)
+                and isinstance(b_et, time)
+            ):
+                return times_overlap(a_st, a_et, b_st, b_et, buffer_minutes=buf)
+            return bool(set(a.time_slots or []) & set(b.time_slots or []))
 
         date_proposals: Dict[date, List[Any]] = {}
         for proposal in proposals:
@@ -1147,22 +1186,42 @@ class GAScheduleService:
                 db.rollback()
                 raise HTTPException(409, "Sức chứa phòng không còn đủ cho sĩ số hiện tại.")
 
-            proposal_slots = set(proposal.time_slots or [])
+            room_buf = room_buffers.get(proposal.room_id, 0)
             for other in date_proposals[proposal.session_date]:
-                if other.id == proposal.id or not proposal_slots.intersection(other.time_slots or []):
+                if other.id == proposal.id:
                     continue
-                if proposal.teacher_id == other.teacher_id or (
-                    proposal.room_id is not None and proposal.room_id == other.room_id
+                if proposal.teacher_id == other.teacher_id and _pair_overlaps(proposal, other, buf=0):
+                    db.rollback()
+                    raise HTTPException(409, "Đề xuất có buổi trùng giáo viên hoặc phòng học.")
+                if (
+                    proposal.room_id is not None
+                    and proposal.room_id == other.room_id
+                    and _pair_overlaps(proposal, other, buf=room_buf)
                 ):
                     db.rollback()
                     raise HTTPException(409, "Đề xuất có buổi trùng giáo viên hoặc phòng học.")
 
             for existing in existing_by_date.get(proposal.session_date, []):
                 existing_status = getattr(existing.status, "value", existing.status)
-                if existing_status == "cancelled" or not proposal_slots.intersection(existing.time_slots or []):
+                if existing_status == "cancelled":
                     continue
-                if existing.class_id == proposal.class_id or existing.teacher_id == proposal.teacher_id or (
-                    proposal.room_id is not None and existing.room_id == proposal.room_id
+                existing_sub = getattr(existing, "substitute_teacher_id", None)
+                existing_teacher_match = (
+                    (existing.teacher_id == proposal.teacher_id and existing_sub is None)
+                    or (existing_sub == proposal.teacher_id)
+                )
+                if (existing.class_id == proposal.class_id or existing_teacher_match) and _pair_overlaps(
+                    proposal, existing, buf=0
+                ):
+                    db.rollback()
+                    raise HTTPException(
+                        409,
+                        "Lịch hiện tại đã thay đổi và xung đột với đề xuất. Hãy chạy lại bộ xếp lịch.",
+                    )
+                if (
+                    proposal.room_id is not None
+                    and existing.room_id == proposal.room_id
+                    and _pair_overlaps(proposal, existing, buf=room_buf)
                 ):
                     db.rollback()
                     raise HTTPException(
@@ -1403,6 +1462,59 @@ class GAScheduleService:
                     )
 
         if csop_classes:
+            from app.services.schedule.ga_csop import (
+                _eligible_dates_for_class,
+                _generate_candidate_starts,
+                _is_class_slot_blocked,
+            )
+
+            slot_durations = sorted({e - s for s, e in op_hours.fixed_slots.values()})
+            slot_dur_label = ", ".join(str(d) for d in slot_durations) if slot_durations else "chưa cấu hình"
+
+            for c in csop_classes:
+                needed = total_sessions_by_class.get(c.class_id, 0)
+                if needed <= 0:
+                    continue
+
+                if op_hours.scheduling_mode == "fixed_slot":
+                    if c.session_duration_minutes not in slot_durations:
+                        hc9_errors.append(
+                            f"Lớp {c.class_name} có thời lượng {c.session_duration_minutes} phút, "
+                            f"không khớp với ca mẫu hiện tại ({slot_dur_label} phút). "
+                            "Hãy chuyển sang chế độ Linh hoạt hoặc cập nhật mẫu ca học / thời lượng lớp."
+                        )
+                        continue
+                else:
+                    cand_starts = _generate_candidate_starts(c, op_hours)
+                    if not cand_starts:
+                        hc9_errors.append(
+                            f"Lớp {c.class_name} có thời lượng {c.session_duration_minutes} phút "
+                            "không vừa với khung giờ mở cửa hoặc bị chắn bởi khoảng nghỉ."
+                        )
+                        continue
+                    if c.session_duration_minutes % op_hours.grid_step_minutes != 0:
+                        warnings.append(
+                            f"Lớp {c.class_name} có thời lượng {c.session_duration_minutes} phút "
+                            f"chưa chia hết cho bước lưới {op_hours.grid_step_minutes} phút; "
+                            "có thể chuyển bước lưới sang 15 phút để tối ưu khoảng trống."
+                        )
+
+                elig_dates = _eligible_dates_for_class(c, all_dates)
+                cand_starts = _generate_candidate_starts(c, op_hours)
+                date_starts = [
+                    (d, st)
+                    for d in elig_dates
+                    for st in cand_starts
+                    if not _is_class_slot_blocked(c, d, st[0], st[1], st[2], op_hours)
+                ]
+                feasible_days = len({d for d, _ in date_starts})
+                if feasible_days < needed:
+                    hc9_errors.append(
+                        f"Lớp {c.class_name} cần {needed} buổi trong kỳ nhưng chỉ còn {feasible_days} "
+                        "ngày có khung giờ khả dụng (do trùng lịch bận/khung giờ tránh). "
+                        "Hãy gỡ bớt khung giờ tránh hoặc mở rộng khoảng ngày."
+                    )
+
             quota_errs, weak_quota_ids = validate_hc9_input_data(
                 classes_by_id, teachers_by_id, total_sessions_by_class
             )
@@ -1500,15 +1612,20 @@ class GAScheduleService:
         if patch_data.session_date is not None:
             proposal.session_date = patch_data.session_date
 
-        slot_map = {ts.slot_number: ts for ts in SYSTEM_TIME_SLOTS}
+        center_cfg = schedule_config_service.get_config(db)
+        slot_map = schedule_config_service.get_slot_map(db)
         if patch_data.time_slots is not None:
+            valid_label = ", ".join(str(k) for k in sorted(slot_map))
             if not patch_data.time_slots or any(s not in slot_map for s in patch_data.time_slots):
-                raise HTTPException(400, "time_slots phải gồm các ca hợp lệ từ 1 đến 6")
+                raise HTTPException(
+                    400,
+                    f"time_slots phải gồm các ca hợp lệ ({valid_label})",
+                )
             ordered_slots = sorted(set(patch_data.time_slots))
             proposal.time_slots = ordered_slots
             if patch_data.start_time is None and patch_data.end_time is None:
-                proposal.start_time = slot_map[ordered_slots[0]].start_time
-                proposal.end_time = slot_map[ordered_slots[-1]].end_time
+                proposal.start_time = minutes_to_time(slot_map[ordered_slots[0]][0])
+                proposal.end_time = minutes_to_time(slot_map[ordered_slots[-1]][1])
 
         if patch_data.start_time is not None:
             proposal.start_time = patch_data.start_time
@@ -1517,6 +1634,14 @@ class GAScheduleService:
 
         if proposal.start_time >= proposal.end_time:
             raise HTTPException(400, "start_time phải nhỏ hơn end_time")
+
+        if (
+            (patch_data.start_time is not None or patch_data.end_time is not None)
+            and patch_data.time_slots is None
+        ):
+            proposal.time_slots = schedule_config_service.time_range_to_slots(
+                proposal.start_time, proposal.end_time, config=center_cfg
+            )
 
         db.flush()
 
@@ -1543,6 +1668,8 @@ class GAScheduleService:
             w_cap=cfg_raw.get("w_cap"),
             w_stab=float(cfg_raw.get("w_stab") or 0.0),
             w_load=float(cfg_raw.get("w_load") or 0.0),
+            class_preferences=cfg_raw.get("class_preferences") or None,
+            class_unavailabilities=cfg_raw.get("class_unavailabilities") or None,
         )
         csop_classes, csop_rooms, csop_teachers, op_hours, sched_config = (
             self._load_csop_inputs(db, temp_req)
@@ -1675,6 +1802,8 @@ class GAScheduleService:
             teacher_id=data.teacher_id,
             unavailable_date=data.unavailable_date,
             time_slots=data.time_slots,
+            start_time=data.start_time,
+            end_time=data.end_time,
             reason=data.reason,
             is_recurring=data.is_recurring,
             day_of_week=data.day_of_week,
@@ -1771,14 +1900,25 @@ class GAScheduleService:
             for cp in request.class_preferences:
                 pref_map[cp.class_id] = cp.preferred_time_period
 
+        center_cfg = schedule_config_service.get_config(db)
+
         additional_unavail: Dict[UUID, List[Dict]] = {}
         if getattr(request, "class_unavailabilities", None):
             for cu in request.class_unavailabilities:
                 cid = cu.class_id if hasattr(cu, "class_id") else cu.get("class_id")
                 day = cu.day if hasattr(cu, "day") else cu.get("day")
                 slots = cu.slots if hasattr(cu, "slots") else cu.get("slots")
-                if cid and day and slots:
-                    additional_unavail.setdefault(cid, []).append({"day": day.lower(), "slots": slots})
+                cu_start = cu.start_time if hasattr(cu, "start_time") else cu.get("start_time")
+                cu_end = cu.end_time if hasattr(cu, "end_time") else cu.get("end_time")
+                if not cid or not day:
+                    continue
+                rule: Dict[str, Any] = {"day": day.lower()}
+                if slots:
+                    rule["slots"] = list(slots)
+                if cu_start is not None and cu_end is not None:
+                    rule["start_time"] = cu_start.strftime("%H:%M") if isinstance(cu_start, time) else str(cu_start)
+                    rule["end_time"] = cu_end.strftime("%H:%M") if isinstance(cu_end, time) else str(cu_end)
+                additional_unavail.setdefault(cid, []).append(rule)
 
         course_ids = {c.course_id for c in classes_db if c.course_id}
         courses_by_id = {
@@ -1807,7 +1947,7 @@ class GAScheduleService:
 
             preferred = pref_map.get(c.id)
             if not preferred and pref_slots:
-                preferred = self._infer_preferred_period(pref_slots)
+                preferred = self._infer_preferred_period(pref_slots, center_cfg=center_cfg)
 
             elig_teachers = list(getattr(c, "eligible_teacher_ids", None) or [])
             if not elig_teachers and c.teacher_id:
@@ -1815,10 +1955,15 @@ class GAScheduleService:
             for tid in elig_teachers:
                 teacher_ids_needed.add(tid)
 
-            dur_min = getattr(co, "session_duration_minutes", None) or 90
-            sched_mode = getattr(request, "scheduling_mode", "fixed_slot")
-            if sched_mode == "fixed_slot":
-                dur_min = 90  # Fixed slots are 90m blocks
+            raw_cls_dur = getattr(c, "session_duration_minutes", None)
+            cls_dur = raw_cls_dur if isinstance(raw_cls_dur, int) and not isinstance(raw_cls_dur, bool) else None
+            raw_course_dur = getattr(co, "session_duration_minutes", None) if co else None
+            course_dur = (
+                raw_course_dur
+                if isinstance(raw_course_dur, int) and not isinstance(raw_course_dur, bool)
+                else None
+            )
+            dur_min = cls_dur or course_dur or 90
 
             shared_groups = [c.shared_student_group_id] if getattr(c, "shared_student_group_id", None) else []
 
@@ -1866,9 +2011,15 @@ class GAScheduleService:
         unavail_by_t: Dict[UUID, List[UnavailabilityWindow]] = {}
         for rec in unavail_records:
             teacher_ids_needed.add(rec.teacher_id)
+            rec_start = getattr(rec, "start_time", None)
+            rec_end = getattr(rec, "end_time", None)
+            start_min = time_to_minutes(rec_start) if isinstance(rec_start, time) else None
+            end_min = time_to_minutes(rec_end) if isinstance(rec_end, time) else None
             win = UnavailabilityWindow(
                 specific_date=None if rec.is_recurring else rec.unavailable_date,
                 day_of_week=rec.day_of_week if rec.is_recurring else None,
+                start_minute=start_min,
+                end_minute=end_min,
                 blocked_slots=rec.time_slots or None,
                 reason=rec.reason,
             )
@@ -1896,15 +2047,36 @@ class GAScheduleService:
             ))
 
         fixed_slots = {
-            ts.slot_number: (time_to_minutes(ts.start_time), time_to_minutes(ts.end_time))
-            for ts in SYSTEM_TIME_SLOTS
+            s.slot_number: (
+                int(s.start_time.split(":")[0]) * 60 + int(s.start_time.split(":")[1]),
+                int(s.end_time.split(":")[0]) * 60 + int(s.end_time.split(":")[1]),
+            )
+            for s in center_cfg.slot_template
+        }
+        open_h, open_m = (int(x) for x in center_cfg.open_time.split(":"))
+        close_h, close_m = (int(x) for x in center_cfg.close_time.split(":"))
+        break_wins = [
+            (
+                int(bw.start.split(":")[0]) * 60 + int(bw.start.split(":")[1]),
+                int(bw.end.split(":")[0]) * 60 + int(bw.end.split(":")[1]),
+            )
+            for bw in center_cfg.break_windows
+        ]
+        period_ranges = {
+            p.key: (
+                int(p.start.split(":")[0]) * 60 + int(p.start.split(":")[1]),
+                int(p.end.split(":")[0]) * 60 + int(p.end.split(":")[1]),
+            )
+            for p in center_cfg.periods
         }
         op_hours = OperatingHoursConfig(
-            open_minute=min((s[0] for s in fixed_slots.values()), default=8 * 60),
-            close_minute=max((s[1] for s in fixed_slots.values()), default=21 * 60 + 30),
-            break_windows=[] if getattr(request, "scheduling_mode", "fixed_slot") == "fixed_slot" else [(11 * 60 + 30, 13 * 60)],
+            open_minute=open_h * 60 + open_m,
+            close_minute=close_h * 60 + close_m,
+            break_windows=break_wins,
+            grid_step_minutes=center_cfg.grid_step_minutes,
             scheduling_mode=getattr(request, "scheduling_mode", "fixed_slot"),
             fixed_slots=fixed_slots,
+            period_ranges=period_ranges,
         )
 
         fields_set = getattr(request, "model_fields_set", set()) or set()
@@ -2137,8 +2309,8 @@ class GAScheduleService:
         return classes_input, rooms_input, constraints
 
     @staticmethod
-    def _infer_preferred_period(preferred_slots: list):
-        """Suy ra buổi chủ đạo từ preferred_slots JSONB."""
+    def _infer_preferred_period(preferred_slots: list, center_cfg: Any = None):
+        """Suy ra buổi chủ đạo từ preferred_slots JSONB (theo slot_template động nếu có)."""
         from app.services.schedule.genetic_algorithm import TIME_PERIODS
         all_slots = []
         for rule in preferred_slots:
@@ -2147,6 +2319,14 @@ class GAScheduleService:
         if not all_slots:
             return None
         slot_set = set(all_slots)
+        if center_cfg is not None and getattr(center_cfg, "slot_template", None):
+            dynamic_periods: Dict[str, set] = {}
+            for s in center_cfg.slot_template:
+                dynamic_periods.setdefault(s.period, set()).add(s.slot_number)
+            for period_name, period_slots in dynamic_periods.items():
+                if slot_set.issubset(period_slots):
+                    return period_name
+            return None
         for period_name, period_slots in TIME_PERIODS.items():
             if slot_set.issubset(period_slots):
                 return period_name
