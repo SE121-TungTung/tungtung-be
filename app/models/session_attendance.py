@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Date, Time, Text, ForeignKey, TIMESTAMP, Boolean, Integer, String, Enum, CheckConstraint, ARRAY, SmallInteger
+from sqlalchemy import Column, Date, Time, Text, ForeignKey, TIMESTAMP, Boolean, Integer, String, Enum, CheckConstraint, UniqueConstraint, ARRAY, SmallInteger
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from app.models.base import BaseModel
@@ -49,6 +49,11 @@ class ClassSession(BaseModel):
     # Actual times
     actual_start_time = Column(TIMESTAMP(timezone=True))
     actual_end_time = Column(TIMESTAMP(timezone=True))
+
+    # P2: Session journal & make-up linkage
+    lesson_summary = Column(Text, nullable=True)
+    homework_assigned = Column(Text, nullable=True)
+    makeup_for_session_id = Column(UUID(as_uuid=True), ForeignKey('class_sessions.id', ondelete='SET NULL'), nullable=True)
     
     # QR Code for student self check-in
     qr_token = Column(String(64), unique=True, nullable=True, index=True)
@@ -92,4 +97,54 @@ class AttendanceRecord(BaseModel):
     # Constraints (Check constraint cho late_minutes)
     __table_args__ = (
         CheckConstraint('late_minutes >= 0', name='attendance_late_minutes_check'),
+    )
+
+
+class AbsenceRequestStatus(enum.Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class AbsenceRequest(BaseModel):
+    __tablename__ = "absence_requests"
+
+    student_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    session_id = Column(UUID(as_uuid=True), ForeignKey("class_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    class_id = Column(UUID(as_uuid=True), ForeignKey("classes.id", ondelete="CASCADE"), nullable=False, index=True)
+    reason = Column(Text, nullable=False)
+    status = Column(
+        Enum(
+            AbsenceRequestStatus,
+            values_callable=lambda obj: [e.value for e in obj],
+            native_enum=True,
+            name="absence_request_status",
+        ),
+        default=AbsenceRequestStatus.PENDING,
+        nullable=False,
+    )
+    reviewed_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    review_note = Column(Text, nullable=True)
+
+    student = relationship("User", foreign_keys=[student_id])
+    session = relationship("ClassSession", foreign_keys=[session_id])
+    target_class = relationship("Class", foreign_keys=[class_id])
+    reviewer = relationship("User", foreign_keys=[reviewed_by])
+
+
+class SessionFeedback(BaseModel):
+    __tablename__ = "session_feedbacks"
+
+    session_id = Column(UUID(as_uuid=True), ForeignKey("class_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    rating = Column(SmallInteger, nullable=False)
+    comment = Column(Text, nullable=True)
+
+    session = relationship("ClassSession", foreign_keys=[session_id])
+    student = relationship("User", foreign_keys=[student_id])
+
+    __table_args__ = (
+        UniqueConstraint("session_id", "student_id", name="uix_session_feedback_student"),
+        CheckConstraint("rating >= 1 AND rating <= 5", name="check_session_feedback_rating"),
     )

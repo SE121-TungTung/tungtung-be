@@ -12,6 +12,7 @@ from app.schemas.schedule.schedule import (
     ScheduleProposal, 
     SessionCreate, 
     SessionUpdate, 
+    MakeupSessionCreate,
     SessionResponse, 
     WeeklySchedule,
     CalendarScheduleResponse
@@ -88,8 +89,23 @@ async def delete_session(
     current_user = Depends(get_current_admin_user)
 ):
     """UC MF.3.4: Cancel/Soft Delete session"""
-    result = schedule_service.delete_session(db, session_id)
+    result = await schedule_service.delete_session(db, session_id)
     return ApiResponse(data=result)
+
+
+@router.post("/sessions/{session_id}/makeup", status_code=status.HTTP_201_CREATED, response_model=ApiResponse[Dict[str, Any]])
+async def create_makeup_session(
+    data: MakeupSessionCreate,
+    session_id: UUID = Path(..., description="ID của Session gốc đã hủy/hoãn"),
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_active_user),
+):
+    """Tạo buổi học bù cho buổi học đã CANCELLED/POSTPONED (kiểm tra trùng lịch & sức chứa phòng)."""
+    from app.models.user import UserRole
+    if current_user.role not in (UserRole.TEACHER, UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Bạn không có quyền xếp lịch học bù.")
+    result = schedule_service.create_makeup_session(db, session_id, data, actor_id=current_user.id)
+    return ApiResponse(data=result, message="Đã tạo buổi học bù thành công")
 
 # ============================================================
 # SCHEDULE VIEWING

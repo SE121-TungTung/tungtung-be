@@ -132,7 +132,7 @@ async def apply_ga_proposal(
     run_id: UUID = Path(..., description="ID của GA run cần apply"),
     background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db),
-    _: User = Depends(get_current_admin_user),
+    current_user: User = Depends(get_current_admin_user),
 ):
     """
     Admin xác nhận và áp dụng đề xuất GA vào lịch học thực tế.
@@ -143,7 +143,7 @@ async def apply_ga_proposal(
     - Cập nhật GA run status → `applied`
     """
     result = ga_schedule_service.apply_ga_proposal(
-        db, run_id, background_tasks=background_tasks
+        db, run_id, background_tasks=background_tasks, actor_id=current_user.id
     )
     return ApiResponse(data=result)
 

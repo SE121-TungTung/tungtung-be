@@ -180,5 +180,107 @@ class KPIDashboardService:
 
         return history
 
+    def get_period_benchmark(self, db: Session, period_id: UUID, staff_id: UUID) -> dict:
+        """
+        Anonymous center-wide KPI benchmark for a staff member.
+        STRICT PRIVACY: NEVER exposes any other staff's name, id, email, or individual score.
+        """
+        import statistics
+
+        period = db.query(KPIPeriod).filter(KPIPeriod.id == period_id).first()
+        if not period:
+            raise HTTPException(status_code=404, detail="Không tìm thấy kỳ KPI")
+
+        records = (
+            db.query(KPIRecord)
+            .filter(KPIRecord.period_id == period_id)
+            .all()
+        )
+        scored_records = [r for r in records if r.total_score is not None]
+        scores = [float(r.total_score) for r in scored_records]
+
+        my_record = next((r for r in records if r.staff_id == staff_id), None)
+        my_score = float(my_record.total_score) if my_record and my_record.total_score is not None else None
+
+        cfg_rows = db.query(TeacherPayrollConfig.teacher_id, TeacherPayrollConfig.contract_type).all()
+        contract_map = {
+            cid: (ct.value if hasattr(ct, "value") else str(ct))
+            for cid, ct in cfg_rows
+        }
+        my_group = contract_map.get(staff_id)
+
+        group_scores = [
+            float(r.total_score)
+            for r in scored_records
+            if my_group and contract_map.get(r.staff_id) == my_group
+        ]
+
+        center_avg = round(sum(scores) / len(scores), 4) if scores else None
+        center_median = round(statistics.median(scores), 4) if scores else None
+        group_avg = round(sum(group_scores) / len(group_scores), 4) if group_scores else None
+        my_percentile = (
+            round(sum(1 for sc in scores if sc <= my_score) / len(scores) * 100.0, 1)
+            if scores and my_score is not None
+            else None
+        )
+
+        # Per-metric center averages (keyed by metric_code)
+        metric_actuals: dict[str, list[float]] = {}
+        metric_scores: dict[str, list[float]] = {}
+        metric_meta: dict[str, dict] = {}
+        my_metric_vals: dict[str, tuple[Optional[float], Optional[float]]] = {}
+
+        for r in records:
+            for mr in r.metric_results or []:
+                m = mr.metric
+                if not m or m.is_group_header:
+                    continue
+                code = m.metric_code
+                metric_meta.setdefault(code, {
+                    "metric_code": code,
+                    "metric_name": m.metric_name,
+                    "unit": m.unit,
+                    "weight": float(m.weight) if m.weight is not None else None,
+                })
+                if mr.actual_value is not None:
+                    metric_actuals.setdefault(code, []).append(float(mr.actual_value))
+                if mr.converted_score is not None:
+                    metric_scores.setdefault(code, []).append(float(mr.converted_score))
+                if r.staff_id == staff_id:
+                    my_metric_vals[code] = (
+                        float(mr.actual_value) if mr.actual_value is not None else None,
+                        float(mr.converted_score) if mr.converted_score is not None else None,
+                    )
+
+        metric_benchmarks = []
+        for code in sorted(metric_meta.keys()):
+            meta = metric_meta[code]
+            acts = metric_actuals.get(code, [])
+            scs = metric_scores.get(code, [])
+            my_act, my_sc = my_metric_vals.get(code, (None, None))
+            metric_benchmarks.append({
+                "metric_code": code,
+                "metric_name": meta["metric_name"],
+                "unit": meta["unit"],
+                "my_actual": my_act,
+                "my_score": my_sc,
+                "center_avg_actual": round(sum(acts) / len(acts), 4) if acts else None,
+                "center_avg_score": round(sum(scs) / len(scs), 4) if scs else None,
+                "weight": meta["weight"],
+            })
+
+        return {
+            "period_id": period.id,
+            "period_name": period.name,
+            "contract_group": my_group,
+            "sample_size": len(scores),
+            "center_avg_score": center_avg,
+            "center_median_score": center_median,
+            "group_avg_score": group_avg,
+            "my_score": my_score,
+            "my_percentile": my_percentile,
+            "metric_benchmarks": metric_benchmarks,
+        }
+
 
 kpi_dashboard_service = KPIDashboardService()

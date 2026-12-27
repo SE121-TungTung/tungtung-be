@@ -171,6 +171,11 @@ class ClassSessionResponse(BaseModel):
     qr_token: Optional[str] = None
     qr_expires_at: Optional[datetime] = None
 
+    # P2: Session journal & make-up linkage
+    lesson_summary: Optional[str] = None
+    homework_assigned: Optional[str] = None
+    makeup_for_session_id: Optional[UUID] = None
+
     class Config:
         from_attributes = True
 

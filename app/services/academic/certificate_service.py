@@ -16,32 +16,7 @@ from app.schemas.academic.certificate import CertificateCreate
 from app.core.exceptions import APIException
 from app.core.config import settings
 from app.services.infra.cloudinary import upload_bytes_to_cloudinary
-
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-
-# Register bundled fonts for Vietnamese rendering
-BACKEND_ROOT = str(Path(__file__).resolve().parents[3])
-FONT_DIR = os.path.join(BACKEND_ROOT, "media", "fonts")
-REGULAR_FONT_PATH = os.path.join(FONT_DIR, "Roboto-Regular.ttf")
-BOLD_FONT_PATH = os.path.join(FONT_DIR, "Roboto-Bold.ttf")
-
-REGULAR_FONT_NAME = "Helvetica"
-BOLD_FONT_NAME = "Helvetica-Bold"
-
-if os.path.exists(REGULAR_FONT_PATH):
-    try:
-        pdfmetrics.registerFont(TTFont("Roboto", REGULAR_FONT_PATH))
-        REGULAR_FONT_NAME = "Roboto"
-    except Exception as e:
-        print(f"Error registering Roboto: {e}")
-
-if os.path.exists(BOLD_FONT_PATH):
-    try:
-        pdfmetrics.registerFont(TTFont("Roboto-Bold", BOLD_FONT_PATH))
-        BOLD_FONT_NAME = "Roboto-Bold"
-    except Exception as e:
-        print(f"Error registering Roboto-Bold: {e}")
+from app.services.infra.pdf_fonts import REGULAR_FONT_NAME, BOLD_FONT_NAME
 
 class CertificateService:
     def _generate_pdf(self, student_name: str, course_name: str, issue_date: str, code: str) -> str:

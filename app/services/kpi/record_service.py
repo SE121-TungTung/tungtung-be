@@ -7,10 +7,11 @@ from sqlalchemy import func
 from typing import List, Optional, Tuple
 from uuid import UUID
 from fastapi import HTTPException
-from datetime import datetime
+from datetime import datetime, timezone
 import math
 import logging
 
+from app.models.audit_log import AuditAction as SystemAuditAction
 from app.models.kpi import (
     KPIRecord, KPIMetricResult, KPITemplateMetric, KPITemplate,
     KPIPeriod, KPIApprovalLog, TeacherPayrollConfig,
@@ -23,8 +24,21 @@ from app.schemas.kpi.kpi import (
     MetricResultResponse, RejectRequest,
 )
 from app.services.kpi.calculation_service import kpi_calculation_service
+from app.services.system.audit_log_service import audit_service
 
 logger = logging.getLogger(__name__)
+
+
+def ensure_period_open(db: Session, period_id: UUID) -> None:
+    """Block mutations/recalculation when KPIPeriod is explicitly closed (is_active is False)."""
+    if not period_id:
+        return
+    period = db.query(KPIPeriod).filter(KPIPeriod.id == period_id).first()
+    if period is not None and getattr(period, "is_active", True) is False:
+        raise HTTPException(
+            status_code=400,
+            detail="Kỳ KPI đã đóng, không thể chỉnh sửa hoặc tính lại.",
+        )
 
 
 class KPIRecordService:
@@ -152,9 +166,12 @@ class KPIRecordService:
                     "target_max": None,
                     "weight": None,
                     "group_weight": float(tm.group_weight) if tm.group_weight else None,
+                    "auto_source": None,
                     "actual_value": None,
                     "converted_score": round(group_score, 4),
                     "data_source": None,
+                    "evidence": None,
+                    "override_reason": None,
                     "note": None,
                 })
             elif result:
@@ -168,9 +185,12 @@ class KPIRecordService:
                     "target_max": float(tm.target_max) if tm.target_max is not None else None,
                     "weight": float(tm.weight) if tm.weight is not None else None,
                     "group_weight": None,
+                    "auto_source": getattr(tm, "auto_source", None),
                     "actual_value": float(result.actual_value) if result.actual_value is not None else None,
                     "converted_score": float(result.converted_score) if result.converted_score is not None else None,
                     "data_source": result.data_source,
+                    "evidence": getattr(result, "evidence", None),
+                    "override_reason": getattr(result, "override_reason", None),
                     "note": result.note,
                 })
 
@@ -212,7 +232,11 @@ class KPIRecordService:
     # ------------------------------------------------------------------
 
     def update_metrics(
-        self, db: Session, record_id: UUID, payload: UpdateMetricsRequest
+        self,
+        db: Session,
+        record_id: UUID,
+        payload: UpdateMetricsRequest,
+        actor_id: Optional[UUID] = None,
     ) -> KPIRecord:
         """Update actual_value for metrics in a record."""
         record = db.query(KPIRecord).filter(KPIRecord.id == record_id).first()
@@ -224,6 +248,7 @@ class KPIRecordService:
                 status_code=400,
                 detail="Không thể chỉnh sửa KPI đã được duyệt"
             )
+        ensure_period_open(db, record.period_id)
 
         # Build metric code → result mapping
         results = (
@@ -233,35 +258,56 @@ class KPIRecordService:
             .all()
         )
 
-        # Map metric_code → result
-        code_to_result = {}
+        # Map metric_code -> (result, template_metric)
+        code_to_pair = {}
         for r in results:
             metric = db.query(KPITemplateMetric).filter(
                 KPITemplateMetric.id == r.metric_id
             ).first()
             if metric:
-                code_to_result[metric.metric_code] = r
+                code_to_pair[metric.metric_code] = (r, metric)
 
         # Apply updates
         for m_input in payload.metrics:
-            result = code_to_result.get(m_input.metric_code)
-            if not result:
+            pair = code_to_pair.get(m_input.metric_code)
+            if not pair:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Không tìm thấy tiêu chí {m_input.metric_code}"
                 )
+            result, metric = pair
             result.actual_value = m_input.actual_value
             result.data_source = DataSource.MANUAL
+            if getattr(metric, "auto_source", None):
+                result.override_reason = (
+                    m_input.override_reason.strip()
+                    if m_input.override_reason and m_input.override_reason.strip()
+                    else "Điều chỉnh thủ công bởi quản trị viên"
+                )
 
         # If record was rejected, move back to draft on edit
         if record.approval_status == ApprovalStatus.REJECTED:
             record.approval_status = ApprovalStatus.DRAFT
             record.rejection_note = None
 
+        audit_service.log(
+            db=db,
+            action=SystemAuditAction.UPDATE,
+            table_name="kpi_records",
+            record_id=record_id,
+            user_id=actor_id,
+            new_values={
+                "updated_metrics": [
+                    {"metric_code": m.metric_code, "actual_value": m.actual_value}
+                    for m in payload.metrics
+                ]
+            },
+        )
+
         db.commit()
 
         # Auto-calculate after update
-        return kpi_calculation_service.calculate_record(db, record_id)
+        return kpi_calculation_service.calculate_record(db, record_id, actor_id=actor_id)
 
     def update_teaching_hours(
         self, db: Session, record_id: UUID, teaching_hours: float
@@ -276,6 +322,7 @@ class KPIRecordService:
                 status_code=400,
                 detail="Không thể chỉnh sửa KPI đã được duyệt"
             )
+        ensure_period_open(db, record.period_id)
 
         record.teaching_hours = teaching_hours
         db.commit()
@@ -298,12 +345,14 @@ class KPIRecordService:
                 status_code=400,
                 detail=f"Chỉ có thể submit bản ghi ở trạng thái DRAFT hoặc REJECTED (hiện: {record.approval_status.value})"
             )
+        ensure_period_open(db, getattr(record, "period_id", None))
 
         # Ensure calculation is done
-        kpi_calculation_service.calculate_record(db, record_id)
+        kpi_calculation_service.calculate_record(db, record_id, actor_id=actor_id)
 
+        old_status = record.approval_status.value
         record.approval_status = ApprovalStatus.SUBMITTED
-        record.submitted_at = datetime.utcnow()
+        record.submitted_at = datetime.now(timezone.utc)
         record.rejection_note = None
 
         # Log
@@ -314,13 +363,22 @@ class KPIRecordService:
             comment="Submitted for review",
         )
         db.add(log)
+        audit_service.log(
+            db=db,
+            action=SystemAuditAction.SUBMIT,
+            table_name="kpi_records",
+            record_id=record_id,
+            user_id=actor_id,
+            old_values={"approval_status": old_status},
+            new_values={"approval_status": ApprovalStatus.SUBMITTED.value},
+        )
         db.commit()
         db.refresh(record)
         return record
 
     def approve_record(self, db: Session, record_id: UUID, admin_id: UUID) -> KPIRecord:
         """Approve a submitted record."""
-        record = db.query(KPIRecord).filter(KPIRecord.id == record_id).first()
+        record = db.query(KPIRecord).filter(KPIRecord.id == record_id).with_for_update().first()
         if not record:
             raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi KPI")
 
@@ -329,10 +387,11 @@ class KPIRecordService:
                 status_code=400,
                 detail="Chỉ có thể duyệt bản ghi đã submit"
             )
+        ensure_period_open(db, getattr(record, "period_id", None))
 
         record.approval_status = ApprovalStatus.APPROVED
         record.approved_by = admin_id
-        record.approved_at = datetime.utcnow()
+        record.approved_at = datetime.now(timezone.utc)
 
         log = KPIApprovalLog(
             kpi_record_id=record_id,
@@ -341,6 +400,19 @@ class KPIRecordService:
             comment="Approved",
         )
         db.add(log)
+        audit_service.log(
+            db=db,
+            action=SystemAuditAction.APPROVE,
+            table_name="kpi_records",
+            record_id=record_id,
+            user_id=admin_id,
+            old_values={"approval_status": ApprovalStatus.SUBMITTED.value},
+            new_values={
+                "approval_status": ApprovalStatus.APPROVED.value,
+                "total_score": float(record.total_score) if record.total_score is not None else None,
+                "bonus_amount": float(record.bonus_amount) if record.bonus_amount is not None else None,
+            },
+        )
         db.commit()
         db.refresh(record)
         return record
@@ -349,7 +421,7 @@ class KPIRecordService:
         self, db: Session, record_id: UUID, admin_id: UUID, comment: str
     ) -> KPIRecord:
         """Reject a submitted record (comment required)."""
-        record = db.query(KPIRecord).filter(KPIRecord.id == record_id).first()
+        record = db.query(KPIRecord).filter(KPIRecord.id == record_id).with_for_update().first()
         if not record:
             raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi KPI")
 
@@ -358,6 +430,7 @@ class KPIRecordService:
                 status_code=400,
                 detail="Chỉ có thể từ chối bản ghi đã submit"
             )
+        ensure_period_open(db, getattr(record, "period_id", None))
 
         record.approval_status = ApprovalStatus.REJECTED
         record.rejection_note = comment
@@ -369,6 +442,18 @@ class KPIRecordService:
             comment=comment,
         )
         db.add(log)
+        audit_service.log(
+            db=db,
+            action=SystemAuditAction.REJECT,
+            table_name="kpi_records",
+            record_id=record_id,
+            user_id=admin_id,
+            old_values={"approval_status": ApprovalStatus.SUBMITTED.value},
+            new_values={
+                "approval_status": ApprovalStatus.REJECTED.value,
+                "comment": comment,
+            },
+        )
         db.commit()
         db.refresh(record)
         return record

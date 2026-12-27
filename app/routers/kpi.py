@@ -12,9 +12,11 @@ Endpoints organized by:
 """
 
 from fastapi import APIRouter, Depends, Query, Path, Body, BackgroundTasks, HTTPException
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from uuid import UUID
+import io
 import math
 
 from app.core.database import get_db
@@ -42,12 +44,14 @@ from app.schemas.kpi.kpi import (
     KPIApprovalLogResponse, RejectRequest,
     # Dashboard
     KPIDashboardSummary, KPIRankingItem, StaffKPIHistoryItem,
+    AutoMetricCatalogItem, KPIBenchmarkResponse, KPILivePreviewResponse,
     # Dispute
     KpiDisputeCreate, KpiDisputeResponse, KpiDisputeResolveRequest,
     # Payroll
     TeacherPayrollConfigUpdate, TeacherPayrollConfigResponse,
     SalaryResponse, SalaryAdjustmentCreate, SalaryAdjustmentResponse,
-    PayrollRunCreate, PayrollRunResponse,
+    SalaryDisputeCreate,
+    PayrollRunCreate, PayrollRunResponse, PayrollPrecheckResponse,
     # Shared
     PERIOD_REGEX,
 )
@@ -56,6 +60,8 @@ from app.services.kpi.template_service import kpi_template_service
 from app.services.kpi.period_service import kpi_period_service
 from app.services.kpi.record_service import kpi_record_service
 from app.services.kpi.calculation_service import kpi_calculation_service
+from app.services.kpi.auto_metrics import list_auto_metric_catalog
+from app.services.kpi.payslip_pdf_service import payslip_pdf_service
 from app.services.kpi.support_calc_service import support_calc_service
 from app.services.kpi.dashboard_service import kpi_dashboard_service
 from app.services.kpi.dispute_service import kpi_dispute_service, KpiDisputeService
@@ -101,11 +107,18 @@ async def get_template(
     return ApiResponse(success=True, data=template, message="Thành công")
 
 
+@router.get("/kpi/auto-metrics", response_model=ApiResponse[List[AutoMetricCatalogItem]])
+async def get_auto_metric_catalog(
+    current_user: User = TeacherOrAdmin,
+):
+    return ApiResponse(success=True, data=list_auto_metric_catalog(), message="Thành công")
+
+
 @router.post("/kpi/templates", response_model=ApiResponse[KPITemplateResponse])
 async def create_template(
     payload: KPITemplateCreate,
     db: Session = Depends(get_db),
-    current_user: User = AdminOnly,
+    current_user: User = CenterAdminUp,
 ):
     template = kpi_template_service.create_template(db, payload, current_user.id)
     return ApiResponse(success=True, data=template, message="Tạo template thành công")
@@ -116,7 +129,7 @@ async def update_template(
     payload: KPITemplateUpdate,
     template_id: UUID = Path(...),
     db: Session = Depends(get_db),
-    current_user: User = AdminOnly,
+    current_user: User = CenterAdminUp,
 ):
     template = kpi_template_service.update_template(db, template_id, payload)
     return ApiResponse(success=True, data=template, message="Cập nhật template thành công")
@@ -246,7 +259,7 @@ async def update_record_metrics(
     db: Session = Depends(get_db),
     current_user: User = OfficeAdminUp,
 ):
-    kpi_record_service.update_metrics(db, record_id, payload)
+    kpi_record_service.update_metrics(db, record_id, payload, actor_id=current_user.id)
     detail = kpi_record_service.get_record_detail(db, record_id)
     return ApiResponse(success=True, data=detail, message="Cập nhật dữ liệu KPI thành công")
 
@@ -269,10 +282,16 @@ async def update_teaching_hours(
 @router.post("/kpi/records/{record_id}/calculate", response_model=ApiResponse[KPIRecordDetailResponse])
 async def calculate_record(
     record_id: UUID = Path(...),
+    force_sync: bool = Query(False, description="Ghi đè lại các chỉ tiêu tự động đã chỉnh tay"),
     db: Session = Depends(get_db),
     current_user: User = OfficeAdminUp,
 ):
-    kpi_calculation_service.calculate_record(db, record_id)
+    try:
+        kpi_calculation_service.calculate_record(
+            db, record_id, actor_id=current_user.id, force_sync=force_sync
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     detail = kpi_record_service.get_record_detail(db, record_id)
     return ApiResponse(success=True, data=detail, message="Tính toán KPI thành công")
 
@@ -283,7 +302,10 @@ async def submit_record(
     db: Session = Depends(get_db),
     current_user: User = OfficeAdminUp,
 ):
-    kpi_record_service.submit_record(db, record_id, current_user.id)
+    try:
+        kpi_record_service.submit_record(db, record_id, current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     detail = kpi_record_service.get_record_detail(db, record_id)
     return ApiResponse(success=True, data=detail, message="Submit KPI thành công")
 
@@ -372,7 +394,7 @@ async def get_support_calc_entries(
 async def get_dashboard(
     period_id: UUID = Query(...),
     db: Session = Depends(get_db),
-    current_user: User = CenterAdminUp,
+    current_user: User = OfficeAdminUp,
 ):
     data = kpi_dashboard_service.get_dashboard(db, period_id)
     return ApiResponse(success=True, data=data, message="Thành công")
@@ -454,6 +476,34 @@ async def list_kpi_disputes(
 # 7. Teacher KPI Views (self / admin) — Uses new system
 # ===========================================================================
 
+@router.get("/kpi/periods/{period_id}/benchmark", response_model=ApiResponse[KPIBenchmarkResponse])
+async def get_period_benchmark(
+    period_id: UUID = Path(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.role not in (
+        UserRole.TEACHER, UserRole.TA, UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN
+    ):
+        raise HTTPException(status_code=403, detail="Không có quyền xem benchmark KPI")
+    data = kpi_dashboard_service.get_period_benchmark(db, period_id, current_user.id)
+    return ApiResponse(success=True, data=data, message="Thành công")
+
+
+@router.get("/teachers/me/kpi-live-preview", response_model=ApiResponse[KPILivePreviewResponse])
+async def get_my_kpi_live_preview(
+    period_id: Optional[UUID] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.role not in (
+        UserRole.TEACHER, UserRole.TA, UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN
+    ):
+        raise HTTPException(status_code=403, detail="Không có quyền xem dự tính KPI")
+    data = kpi_calculation_service.get_live_preview(db, current_user.id, period_id=period_id)
+    return ApiResponse(success=True, data=data, message="Thành công")
+
+
 @router.get("/teachers/me/kpi", response_model=ApiResponse[KPIRecordDetailResponse])
 async def get_my_kpi(
     period_id: UUID = Query(...),
@@ -527,7 +577,9 @@ async def update_teacher_payroll_config(
     db: Session = Depends(get_db),
     current_user: User = CenterAdminUp,
 ):
-    config = teacher_payroll_config_service.update_config(db, teacher_id, payload)
+    config = teacher_payroll_config_service.update_config(
+        db, teacher_id, payload, actor_id=current_user.id
+    )
     return ApiResponse(success=True, data=config, message="Thành công")
 
 
@@ -571,6 +623,16 @@ async def get_teacher_salary_history(
 # 9. Payroll Runs & Salaries
 # ===========================================================================
 
+@router.get("/payroll-runs/precheck", response_model=ApiResponse[PayrollPrecheckResponse])
+async def precheck_payroll_run(
+    period: str = Query(..., pattern=PERIOD_REGEX),
+    db: Session = Depends(get_db),
+    current_user: User = CenterAdminUp,
+):
+    result = payroll_run_service.precheck_run(db, period)
+    return ApiResponse(success=True, data=result, message="Kiểm tra trước khi chạy lương thành công")
+
+
 @router.post("/payroll-runs", response_model=ApiResponse[PayrollRunResponse])
 async def create_payroll_run(
     payload: PayrollRunCreate,
@@ -578,14 +640,16 @@ async def create_payroll_run(
     db: Session = Depends(get_db),
     current_user: User = CenterAdminUp,
 ):
-    run = payroll_run_service.create_run(db, payload, background_tasks)
+    run = payroll_run_service.create_run(
+        db, payload, background_tasks, actor_id=current_user.id
+    )
     return ApiResponse(success=True, data=run, message="Thành công")
 
 
 @router.get("/payroll-runs", response_model=ApiResponse[List[PayrollRunResponse]])
 async def list_payroll_runs(
     db: Session = Depends(get_db),
-    current_user: User = CenterAdminUp,
+    current_user: User = OfficeAdminUp,
 ):
     runs = payroll_run_service.list_runs(db)
     return ApiResponse(success=True, data=runs, message="Thành công")
@@ -595,7 +659,7 @@ async def list_payroll_runs(
 async def get_payroll_run(
     run_id: UUID = Path(...),
     db: Session = Depends(get_db),
-    current_user: User = CenterAdminUp,
+    current_user: User = OfficeAdminUp,
 ):
     run = payroll_run_service.get_run(db, run_id)
     return ApiResponse(success=True, data=run, message="Thành công")
@@ -607,7 +671,7 @@ async def get_salaries(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
-    current_user: User = CenterAdminUp,
+    current_user: User = OfficeAdminUp,
 ):
     salaries, total = salary_service.get_all(db, period, page, limit)
     meta = PaginationMetadata(
@@ -615,6 +679,51 @@ async def get_salaries(
         total_pages=math.ceil(total / limit) if limit else 0,
     )
     return PaginationResponse(success=True, data=salaries, meta=meta, message="Thành công")
+
+
+@router.get("/salaries/export.csv")
+async def export_salaries_csv(
+    period: Optional[str] = Query(None, pattern=PERIOD_REGEX),
+    db: Session = Depends(get_db),
+    current_user: User = CenterAdminUp,
+):
+    csv_bytes, filename = payslip_pdf_service.export_payroll_csv(db, period=period)
+    return StreamingResponse(
+        io.BytesIO(csv_bytes),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/salaries/export.xlsx")
+async def export_salaries_xlsx(
+    period: Optional[str] = Query(None, pattern=PERIOD_REGEX),
+    db: Session = Depends(get_db),
+    current_user: User = CenterAdminUp,
+):
+    xlsx_bytes, filename = payslip_pdf_service.export_payroll_xlsx(db, period=period)
+    return StreamingResponse(
+        io.BytesIO(xlsx_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/salaries/{salary_id}/payslip.pdf")
+async def download_salary_payslip_pdf(
+    salary_id: UUID = Path(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    pdf_bytes, filename = payslip_pdf_service.generate_payslip_pdf(db, salary_id, current_user)
+    return StreamingResponse(
+        io.BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/salaries/{salary_id}", response_model=ApiResponse[SalaryResponse])
@@ -647,6 +756,29 @@ async def pay_salary(
     return ApiResponse(success=True, data=salary, message="Thành công")
 
 
+@router.post("/salaries/{salary_id}/confirm", response_model=ApiResponse[SalaryResponse])
+async def confirm_salary(
+    salary_id: UUID = Path(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    salary = salary_service.confirm_salary(db, salary_id, current_user.id)
+    return ApiResponse(success=True, data=salary, message="Đã xác nhận phiếu lương")
+
+
+@router.post("/salaries/{salary_id}/dispute", response_model=ApiResponse[KpiDisputeResponse])
+async def dispute_salary(
+    payload: SalaryDisputeCreate,
+    salary_id: UUID = Path(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    dispute = salary_service.create_salary_dispute(
+        db, salary_id, current_user.id, payload.reason
+    )
+    return ApiResponse(success=True, data=dispute, message="Đã gửi khiếu nại phiếu lương")
+
+
 
 @router.patch(
     "/salaries/{salary_id}/adjustments",
@@ -669,8 +801,14 @@ async def add_salary_adjustment(
 @router.post("/kpi/periods/{period_id}/calculate-all", response_model=ApiResponse)
 async def bulk_calculate_period(
     period_id: UUID = Path(...),
+    force_sync: bool = Query(False, description="Ghi đè lại các chỉ tiêu tự động đã chỉnh tay"),
     db: Session = Depends(get_db),
     current_user: User = CenterAdminUp,
 ):
-    result = kpi_calculation_service.bulk_calculate_period(db, period_id)
+    try:
+        result = kpi_calculation_service.bulk_calculate_period(
+            db, period_id, actor_id=current_user.id, force_sync=force_sync
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return ApiResponse(success=True, data=result, message="Tính toán hàng loạt thành công")

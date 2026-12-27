@@ -10,8 +10,10 @@ import hashlib
 import json
 import logging
 import math
+import threading
+import time as _time
 from datetime import date, time, datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -69,6 +71,8 @@ from app.services.schedule.evaluator import (
 from app.services.schedule.ga_csop import _build_date_list, _session_requirements
 from app.services.schedule.cp_sat_solver import CPSATScheduleSolver
 
+from app.models.audit_log import AuditAction
+from app.services.system.audit_log_service import audit_service
 from app.services.system.notification_service import notification_service
 from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
@@ -97,6 +101,289 @@ class GAScheduleService:
       4. Save results to DB
       5. Apply proposals to ClassSession
     """
+
+    MIN_HARD_TIMEOUT_SECONDS = 180.0
+    TIMEOUT_BUFFER_SECONDS = 120.0
+    PENDING_STALE_SECONDS = 600.0
+    STARTUP_PICKUP_MAX_AGE_MINUTES = 30
+    MAX_RECOVERY_ATTEMPTS = 2
+
+    def __init__(self) -> None:
+        self._active_runs_lock = threading.Lock()
+        self._active_threads: Dict[UUID, threading.Thread] = {}
+        self._shutdown_event = threading.Event()
+
+    @staticmethod
+    def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    def _compute_hard_timeout(self, ga_run: GARun) -> float:
+        cfg = ga_run.config if isinstance(ga_run.config, dict) else {}
+        try:
+            time_limit = float(cfg.get("time_limit_seconds") or 60.0)
+        except (TypeError, ValueError):
+            time_limit = 60.0
+        return max(self.MIN_HARD_TIMEOUT_SECONDS, time_limit + self.TIMEOUT_BUFFER_SECONDS)
+
+    def _reconstruct_request_from_run(self, ga_run: GARun) -> GAScheduleRequest:
+        cfg = dict(ga_run.config or {})
+        penalties = cfg.get("penalties") if isinstance(cfg.get("penalties"), dict) else {}
+        raw_class_ids = ga_run.class_ids or None
+        class_ids = [UUID(str(c)) for c in raw_class_ids] if raw_class_ids else None
+
+        alg = cfg.get("algorithm_type") or ga_run.algorithm or "CP_SAT"
+        if alg not in ("GA", "CP_SAT", "HYBRID", "HYBRID_SEQ", "HYBRID_SEL"):
+            alg = "CP_SAT"
+
+        kwargs: Dict[str, Any] = {
+            "start_date": ga_run.start_date,
+            "end_date": ga_run.end_date,
+            "class_ids": class_ids,
+            "algorithm_type": alg,
+            "scheduling_mode": cfg.get("scheduling_mode", "fixed_slot"),
+        }
+        for field in (
+            "time_limit_seconds",
+            "population_size",
+            "generations",
+            "crossover_rate",
+            "mutation_rate",
+            "w_consec",
+            "w_compact",
+            "w_pref",
+            "w_cap",
+            "w_stab",
+            "w_load",
+            "solver_seed",
+            "num_search_workers",
+            "hint_direction",
+            "enable_repair",
+            "enable_adaptive_mutation",
+        ):
+            if field in cfg and cfg[field] is not None:
+                kwargs[field] = cfg[field]
+
+        penalty_map = {
+            "consecutive_limit": "penalty_consecutive_limit",
+            "paired_classes": "penalty_paired_classes",
+            "time_preference": "penalty_time_preference",
+            "room_utilization": "penalty_room_utilization",
+            "preserve_existing": "penalty_preserve_existing",
+        }
+        for src_key, dst_key in penalty_map.items():
+            if src_key in penalties and penalties[src_key] is not None:
+                kwargs[dst_key] = penalties[src_key]
+
+        return GAScheduleRequest(**kwargs)
+
+    def _run_tracked_background(self, run_id: UUID, request: GAScheduleRequest) -> None:
+        try:
+            self.execute_ga_background(run_id, request)
+        finally:
+            with self._active_runs_lock:
+                self._active_threads.pop(run_id, None)
+
+    def submit_local_run(self, run_id: UUID, request: GAScheduleRequest) -> threading.Thread:
+        """Spawn a tracked daemon=False worker thread for a schedule optimization run."""
+        thread = threading.Thread(
+            target=self._run_tracked_background,
+            args=(run_id, request),
+            name=f"ga-run-{str(run_id)[:8]}",
+            daemon=False,
+        )
+        with self._active_runs_lock:
+            self._active_threads[run_id] = thread
+        thread.start()
+        return thread
+
+    def reap_timed_out_runs(self, db: Session) -> Dict[str, int]:
+        """Mark runs stuck past hard timeout or abandoned in pending as failed."""
+        now = datetime.now(timezone.utc)
+        with self._active_runs_lock:
+            active_ids = set(self._active_threads.keys())
+
+        stuck_runs = (
+            db.query(GARun)
+            .filter(
+                GARun.deleted_at.is_(None),
+                GARun.status.in_([GARunStatus.RUNNING, GARunStatus.PENDING]),
+            )
+            .all()
+        )
+        timed_out_running = 0
+        timed_out_pending = 0
+        for run in stuck_runs:
+            status_val = run.status if isinstance(run.status, GARunStatus) else GARunStatus(run.status)
+            if status_val == GARunStatus.RUNNING:
+                ref_time = self._ensure_utc(run.started_at or run.created_at)
+                if ref_time is None:
+                    continue
+                hard_timeout = self._compute_hard_timeout(run)
+                if (now - ref_time).total_seconds() > hard_timeout:
+                    run.status = GARunStatus.FAILED
+                    run.solver_status = "TIMEOUT"
+                    run.completed_at = now
+                    run.error_message = (
+                        f"Tác vụ vượt quá thời gian xử lý tối đa ({int(hard_timeout)}s) "
+                        "và đã tự động dừng."
+                    )
+                    timed_out_running += 1
+            elif status_val == GARunStatus.PENDING and run.id not in active_ids:
+                ref_time = self._ensure_utc(run.created_at)
+                if ref_time is None:
+                    continue
+                if (now - ref_time).total_seconds() > self.PENDING_STALE_SECONDS:
+                    run.status = GARunStatus.FAILED
+                    run.solver_status = "TIMEOUT"
+                    run.completed_at = now
+                    run.error_message = (
+                        "Tác vụ chờ quá 10 phút không có worker nhận xử lý "
+                        "và đã tự động đóng."
+                    )
+                    timed_out_pending += 1
+
+        if timed_out_running or timed_out_pending:
+            db.commit()
+            logger.warning(
+                f"Watchdog reaped timed-out runs: running={timed_out_running}, "
+                f"pending={timed_out_pending}"
+            )
+        return {
+            "timed_out_running": timed_out_running,
+            "timed_out_pending": timed_out_pending,
+        }
+
+    def recover_interrupted_runs(
+        self,
+        db: Session,
+        dispatch_fn: Optional[Callable[[UUID, GAScheduleRequest], Any]] = None,
+    ) -> Dict[str, int]:
+        """
+        Startup recovery hook:
+        - Clear shutdown flag.
+        - Re-queue recent interrupted runs (<= 30m, attempts < 2) and dispatch AFTER commit.
+        - Mark stale/exceeded runs as FAILED with clear reason.
+        """
+        self._shutdown_event.clear()
+        now = datetime.now(timezone.utc)
+        candidates = (
+            db.query(GARun)
+            .filter(
+                GARun.deleted_at.is_(None),
+                GARun.status.in_([GARunStatus.RUNNING, GARunStatus.PENDING]),
+            )
+            .all()
+        )
+        to_dispatch: List[Tuple[UUID, GAScheduleRequest]] = []
+        marked_failed = 0
+
+        for run in candidates:
+            status_val = run.status if isinstance(run.status, GARunStatus) else GARunStatus(run.status)
+            was_running = status_val == GARunStatus.RUNNING
+            ref_time = self._ensure_utc(run.started_at or run.created_at)
+            age_seconds = (now - ref_time).total_seconds() if ref_time else float("inf")
+            cfg = dict(run.config or {})
+            attempts = int(cfg.get("_recovery_attempts", 0) or 0)
+
+            if (
+                dispatch_fn is not None
+                and age_seconds <= self.STARTUP_PICKUP_MAX_AGE_MINUTES * 60
+                and attempts < self.MAX_RECOVERY_ATTEMPTS
+            ):
+                # Clean any partial proposals before re-running
+                db.query(GAScheduleProposal).filter(
+                    GAScheduleProposal.ga_run_id == run.id
+                ).delete(synchronize_session=False)
+                run.status = GARunStatus.PENDING
+                run.started_at = None
+                run.error_message = None
+                cfg["_recovery_attempts"] = attempts + 1
+                run.config = cfg
+                to_dispatch.append((run.id, self._reconstruct_request_from_run(run)))
+            else:
+                run.status = GARunStatus.FAILED
+                run.solver_status = "INTERRUPTED" if was_running else "TIMEOUT"
+                run.completed_at = now
+                run.error_message = (
+                    "Tác vụ bị gián đoạn do máy chủ khởi động lại hoặc vượt quá thời gian xử lý tối đa."
+                    if was_running
+                    else "Tác vụ chờ xử lý đã quá hạn và được tự động đóng khi khởi động máy chủ."
+                )
+                marked_failed += 1
+
+        if to_dispatch or marked_failed:
+            db.commit()
+
+        for rid, req in to_dispatch:
+            try:
+                dispatch_fn(rid, req)
+            except Exception as exc:
+                logger.exception(f"Failed to re-dispatch recovered run {rid}: {exc}")
+
+        logger.info(
+            f"Startup recovery complete: picked_up={len(to_dispatch)}, "
+            f"marked_failed={marked_failed}"
+        )
+        return {"picked_up": len(to_dispatch), "marked_failed": marked_failed}
+
+    def shutdown_active_runs(self, grace_seconds: float = 10.0) -> Dict[str, int]:
+        """Gracefully wait for active solver threads on shutdown; re-queue unfinished ones."""
+        self._shutdown_event.set()
+        with self._active_runs_lock:
+            snapshot = list(self._active_threads.items())
+
+        if not snapshot:
+            return {"joined": 0, "requeued": 0}
+
+        deadline = _time.monotonic() + max(0.0, grace_seconds)
+        joined = 0
+        still_alive: List[UUID] = []
+
+        for rid, thread in snapshot:
+            remaining = max(0.0, deadline - _time.monotonic())
+            thread.join(timeout=remaining)
+            if thread.is_alive():
+                still_alive.append(rid)
+            else:
+                joined += 1
+
+        requeued = 0
+        if still_alive:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            db = SessionLocal()
+            try:
+                runs = (
+                    db.query(GARun)
+                    .filter(
+                        GARun.id.in_(still_alive),
+                        GARun.deleted_at.is_(None),
+                        GARun.status == GARunStatus.RUNNING,
+                    )
+                    .all()
+                )
+                for run in runs:
+                    run.status = GARunStatus.PENDING
+                    run.started_at = None
+                    cfg = dict(run.config or {})
+                    cfg["_interrupted_on_shutdown"] = now_iso
+                    run.config = cfg
+                    requeued += 1
+                if requeued:
+                    db.commit()
+            except Exception as exc:
+                logger.exception(f"Error re-queuing active runs on shutdown: {exc}")
+                db.rollback()
+            finally:
+                db.close()
+
+        logger.info(
+            f"Graceful shutdown complete: joined={joined}, requeued={requeued}"
+        )
+        return {"joined": joined, "requeued": requeued}
 
     # ================================================================
     # RUN GA
@@ -303,6 +590,16 @@ class GAScheduleService:
                 "room_utilization": request.penalty_room_utilization,
                 "preserve_existing": request.penalty_preserve_existing,
             },
+            "class_preferences": (
+                [p.model_dump(mode="json") for p in request.class_preferences]
+                if request.class_preferences
+                else None
+            ),
+            "class_unavailabilities": (
+                [u.model_dump(mode="json") for u in request.class_unavailabilities]
+                if request.class_unavailabilities
+                else None
+            ),
         }
 
         try:
@@ -351,6 +648,15 @@ class GAScheduleService:
             ga_run = bg_db.query(GARun).filter(GARun.id == run_id).first()
             if not ga_run:
                 logger.error(f"GA run {run_id} not found for background execution")
+                return
+
+            if ga_run.deleted_at is not None:
+                logger.info(f"GA run {run_id} was deleted before execution; skipping")
+                return
+
+            cur_status = ga_run.status if isinstance(ga_run.status, GARunStatus) else GARunStatus(ga_run.status)
+            if cur_status in (GARunStatus.COMPLETED, GARunStatus.APPLIED, GARunStatus.FAILED):
+                logger.info(f"GA run {run_id} already in terminal state {cur_status.value}; skipping")
                 return
 
             # Mark as running
@@ -433,7 +739,16 @@ class GAScheduleService:
                     logger.warning(f"Run {run_id} ended with {csop_res.solver_status}")
                     return
 
-                # Persist feasible/optimal proposals
+                # Persist feasible/optimal proposals (guard against deletion/reaping during solve)
+                bg_db.refresh(ga_run)
+                if ga_run.deleted_at is not None:
+                    logger.info(f"GA run {run_id} deleted while solving; discarding proposals")
+                    return
+                latest_status = ga_run.status if isinstance(ga_run.status, GARunStatus) else GARunStatus(ga_run.status)
+                if latest_status in (GARunStatus.COMPLETED, GARunStatus.APPLIED, GARunStatus.FAILED):
+                    logger.info(f"GA run {run_id} changed to {latest_status.value} while solving; skipping write")
+                    return
+
                 for a in csop_res.assignments:
                     proposal = GAScheduleProposal(
                         ga_run_id=run_id,
@@ -493,10 +808,20 @@ class GAScheduleService:
 
             except Exception as e:
                 logger.exception(f"GA run {run_id} failed: {e}")
-                ga_run.status = GARunStatus.FAILED
-                ga_run.error_message = str(e)
-                ga_run.completed_at = datetime.now(timezone.utc)
-                bg_db.commit()
+                bg_db.rollback()
+                refreshed = bg_db.query(GARun).filter(GARun.id == run_id).first()
+                if refreshed and refreshed.deleted_at is None:
+                    if self._shutdown_event.is_set():
+                        refreshed.status = GARunStatus.PENDING
+                        refreshed.started_at = None
+                        cfg = dict(refreshed.config or {})
+                        cfg["_interrupted_on_shutdown"] = datetime.now(timezone.utc).isoformat()
+                        refreshed.config = cfg
+                    else:
+                        refreshed.status = GARunStatus.FAILED
+                        refreshed.error_message = str(e)
+                        refreshed.completed_at = datetime.now(timezone.utc)
+                    bg_db.commit()
 
         except Exception as e:
             logger.exception(f"GA background task critical error: {e}")
@@ -594,6 +919,7 @@ class GAScheduleService:
             status=status_str,
             review_status=review_status,
             algorithm_type=algorithm_type,
+            class_ids=[UUID(str(c)) for c in ga_run.class_ids] if ga_run.class_ids else None,
             best_fitness=ga_run.best_fitness,
             hard_violations=ga_run.hard_violations,
             soft_score=ga_run.soft_score,
@@ -712,6 +1038,7 @@ class GAScheduleService:
         db: Session,
         run_id: UUID,
         background_tasks: Optional[Any] = None,
+        actor_id: Optional[UUID] = None,
     ) -> GAApplyResponse:
         """
         Admin confirms: apply GA proposal into real ClassSession records.
@@ -881,6 +1208,19 @@ class GAScheduleService:
                 for s in created_sessions
             ]
 
+            audit_service.log(
+                db=db,
+                action=AuditAction.CREATE,
+                table_name="ga_runs",
+                record_id=run_id,
+                user_id=actor_id,
+                new_values={
+                    "status": "applied",
+                    "created_sessions": len(created_sessions),
+                    "class_count": len(class_ids),
+                },
+            )
+
             db.flush()
             db.commit()
 
@@ -945,7 +1285,7 @@ class GAScheduleService:
                     ),
                     notification_type=NotificationType.SCHEDULE_CHANGE,
                     priority=NotificationPriority.NORMAL,
-                    action_url="",
+                    action_url="/teacher/schedule",
                 )
                 notification_service.send_notification_sync(db=noti_db, noti_info=teacher_noti)
 
@@ -973,7 +1313,7 @@ class GAScheduleService:
                         ),
                         notification_type=NotificationType.SCHEDULE_CHANGE,
                         priority=NotificationPriority.NORMAL,
-                        action_url="",
+                        action_url="/student/class",
                     )
                     notification_service.send_notification_sync(db=noti_db, noti_info=student_noti)
 

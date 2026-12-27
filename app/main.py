@@ -22,6 +22,9 @@ from app.core.redis import redis_manager
 from app.services.ai.chatbot_service import chatbot_service
 from app.services.infra.websocket import manager as websocket_manager
 from app.services.streak import streak_service
+from app.services.academic.attendance_service import attendance_service
+from app.services.schedule.ga_service import ga_schedule_service
+from app.tasks.ga_tasks import dispatch_ga_task_standalone
 
 async def _streak_reminder_loop():
     while True:
@@ -38,15 +41,62 @@ async def _streak_reminder_loop():
         await asyncio.sleep(900)
 
 
+async def _session_auto_close_loop():
+    while True:
+        try:
+            db_session = database.SessionLocal()
+            try:
+                attendance_service.auto_close_expired_sessions(db_session, grace_minutes=30)
+            finally:
+                db_session.close()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"Session auto-close loop error: {exc}")
+        await asyncio.sleep(600)
+
+
+async def _schedule_run_watchdog_loop():
+    while True:
+        try:
+            db_session = database.SessionLocal()
+            try:
+                ga_schedule_service.reap_timed_out_runs(db_session)
+            finally:
+                db_session.close()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"Schedule run watchdog loop error: {exc}")
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     print("Application startup: Starting WebSocket Heartbeat...")
     websocket_manager.start_heartbeat()
     await redis_manager.init_redis()
+    try:
+        recovery_db = database.SessionLocal()
+        try:
+            recovery_stats = ga_schedule_service.recover_interrupted_runs(
+                recovery_db,
+                dispatch_fn=dispatch_ga_task_standalone,
+            )
+            print(f"Application startup: Schedule run recovery {recovery_stats}")
+        finally:
+            recovery_db.close()
+    except Exception as exc:
+        print(f"Schedule run startup recovery error: {exc}")
     reminder_task = asyncio.create_task(_streak_reminder_loop())
+    auto_close_task = asyncio.create_task(_session_auto_close_loop())
+    schedule_watchdog_task = asyncio.create_task(_schedule_run_watchdog_loop())
     yield
     print("Application shutdown: Stopping WebSocket Heartbeat...")
+    schedule_watchdog_task.cancel()
     reminder_task.cancel()
+    auto_close_task.cancel()
+    await asyncio.to_thread(ga_schedule_service.shutdown_active_runs, 10.0)
     if websocket_manager._heartbeat_task:
         websocket_manager._heartbeat_task.cancel()
     await chatbot_service.close()

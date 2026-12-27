@@ -60,6 +60,9 @@ class SupportCalcService:
                 detail="Không thể chỉnh sửa KPI đã được duyệt"
             )
 
+        from app.services.kpi.record_service import ensure_period_open
+        ensure_period_open(db, record.period_id)
+
         # Calculate rates
         rates = self.calculate_rates(payload)
 

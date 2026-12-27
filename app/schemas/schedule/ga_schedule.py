@@ -176,6 +176,7 @@ class GARunResponse(BaseModel):
 
 class GARunDetailResponse(GARunResponse):
     """Response chi tiết bao gồm danh sách sessions và conflicts."""
+    class_ids: Optional[List[UUID]] = None
     sessions: List[GASessionProposal] = []
     conflicts: List[GAConflictInfo] = []
     statistics: Dict[str, Any] = {}

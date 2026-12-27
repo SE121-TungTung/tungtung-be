@@ -102,6 +102,16 @@ class SessionUpdate(BaseModel):
     notes: Optional[str] = None
     status: Optional[str] = None  # scheduled, cancelled, completed
 
+
+class MakeupSessionCreate(BaseModel):
+    """Tạo buổi học bù cho buổi học đã hủy/hoãn"""
+    session_date: date
+    start_time: time
+    end_time: time
+    room_id: Optional[UUID] = None
+    teacher_id: Optional[UUID] = None
+    topic: Optional[str] = None
+
 class SessionResponse(BaseModel):
     """Response cho session"""
     id: UUID
@@ -124,6 +134,7 @@ class SessionResponse(BaseModel):
 
 class WeeklySession(BaseModel):
     session_id: UUID
+    class_id: Optional[UUID] = None
     session_date: date
     class_name: str
     teacher_name: str
@@ -132,6 +143,17 @@ class WeeklySession(BaseModel):
     start_time: time
     end_time: time
     topic: Optional[str]
+    status: str = "scheduled"
+    attendance_taken: bool = False
+    qr_token: Optional[str] = None
+    qr_expires_at: Optional[datetime] = None
+    actual_start_time: Optional[datetime] = None
+    actual_end_time: Optional[datetime] = None
+    is_substitute: bool = False
+    substituted_by_name: Optional[str] = None
+    lesson_summary: Optional[str] = None
+    homework_assigned: Optional[str] = None
+    makeup_for_session_id: Optional[UUID] = None
 
 class WeeklySchedule(BaseModel):
     schedule: List[WeeklySession]
@@ -150,6 +172,9 @@ class CalendarSession(BaseModel):
     room_name: Optional[str] = "N/A"
     topic: Optional[str] = None
     status: str = "scheduled"
+    lesson_summary: Optional[str] = None
+    homework_assigned: Optional[str] = None
+    makeup_for_session_id: Optional[UUID] = None
 
 class CalendarScheduleResponse(BaseModel):
     sessions: List[CalendarSession]

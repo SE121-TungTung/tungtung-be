@@ -8,7 +8,7 @@ import logging
 
 from app.schemas.schedule.schedule import (
     TimeSlot, ScheduleGenerateRequest, ScheduleProposal, 
-    SessionProposal, ConflictInfo, SessionCreate, SessionUpdate, SessionResponse,
+    SessionProposal, ConflictInfo, SessionCreate, SessionUpdate, MakeupSessionCreate, SessionResponse,
     WeeklySchedule, WeeklySession, CalendarSession, CalendarScheduleResponse
 )
 
@@ -383,7 +383,7 @@ class ScheduleService:
                         ),
                         notification_type=NotificationType.SCHEDULE_CHANGE,
                         priority=NotificationPriority.NORMAL,
-                        action_url="",
+                        action_url="/teacher/schedule",
                     )
 
                     notification_service.send_notification_sync(
@@ -417,7 +417,7 @@ class ScheduleService:
                             ),
                             notification_type=NotificationType.SCHEDULE_CHANGE,
                             priority=NotificationPriority.NORMAL,
-                            action_url=f"/student/schedule/{session.id}",
+                            action_url="/student/class",
                         )
 
                         notification_service.send_notification_sync(
@@ -447,11 +447,12 @@ class ScheduleService:
         user_id: Optional[UUID] = None
     ) -> WeeklySchedule:
         
-        # 1. Bắt đầu truy vấn ClassSession
+        # 1. Bắt đầu truy vấn ClassSession (bao gồm cancelled/postponed để có thể xếp học bù)
         query = db.query(ClassSession).filter(
             ClassSession.session_date >= start_date,
             ClassSession.session_date <= end_date,
-            ClassSession.status == 'scheduled' # Chỉ lấy lịch đã xếp
+            ClassSession.status.in_(['scheduled', 'in_progress', 'completed', 'cancelled', 'postponed']),
+            ClassSession.deleted_at.is_(None),
         )
         
         # 2. Lọc theo Lớp học
@@ -467,7 +468,7 @@ class ScheduleService:
             # TODO: Thêm logic phức tạp để lọc nếu user là học viên
             # Ví dụ: Lọc qua bảng class_enrollments
         
-        sessions = query.all()
+        sessions = query.order_by(ClassSession.session_date.asc(), ClassSession.start_time.asc()).all()
         
         # 4. Định dạng sang Schema Output
         schedule_data = []
@@ -477,18 +478,38 @@ class ScheduleService:
             # Lấy giáo viên thực tế (dạy thế nếu có, ngược lại dùng GV chính)
             active_teacher_id = session.substitute_teacher_id if session.substitute_teacher_id else session.teacher_id
             teacher = self.user_repo.get(db, active_teacher_id)
-            room = self.room_repo.get(db, session.room_id)
+            room = self.room_repo.get(db, session.room_id) if session.room_id else None
+
+            status_val = session.status.value if hasattr(session.status, "value") else str(session.status)
+            is_sub = bool(user_id and session.substitute_teacher_id == user_id)
+            substituted_by_name = None
+            if session.substitute_teacher_id and user_id and session.teacher_id == user_id:
+                sub_teacher = self.user_repo.get(db, session.substitute_teacher_id)
+                if sub_teacher:
+                    substituted_by_name = f"{sub_teacher.first_name} {sub_teacher.last_name}".strip()
             
             schedule_data.append(WeeklySession(
                 session_id=session.id,
+                class_id=session.class_id,
                 session_date=session.session_date,
-                class_name=class_obj.name,
-                teacher_name=f"{teacher.first_name} {teacher.last_name}" if teacher else "N/A",
+                class_name=class_obj.name if class_obj else "N/A",
+                teacher_name=f"{teacher.first_name} {teacher.last_name}".strip() if teacher else "N/A",
                 room_name=room.name if room else "N/A",
                 day_of_week=session.session_date.strftime('%A'),
                 start_time=session.start_time,
                 end_time=session.end_time,
-                topic=session.topic
+                topic=session.topic,
+                status=status_val,
+                attendance_taken=bool(session.attendance_taken),
+                qr_token=session.qr_token,
+                qr_expires_at=session.qr_expires_at,
+                actual_start_time=session.actual_start_time,
+                actual_end_time=session.actual_end_time,
+                is_substitute=is_sub,
+                substituted_by_name=substituted_by_name,
+                lesson_summary=getattr(session, "lesson_summary", None),
+                homework_assigned=getattr(session, "homework_assigned", None),
+                makeup_for_session_id=getattr(session, "makeup_for_session_id", None),
             ))
             
         return WeeklySchedule(schedule=schedule_data)
@@ -515,7 +536,9 @@ class ScheduleService:
         if status:
             query = query.filter(ClassSession.status == status)
         else:
-            query = query.filter(ClassSession.status.in_(['scheduled', 'in_progress', 'completed']))
+            query = query.filter(
+                ClassSession.status.in_(['scheduled', 'in_progress', 'completed', 'cancelled', 'postponed'])
+            )
 
         if class_id:
             query = query.filter(ClassSession.class_id == class_id)
@@ -551,6 +574,9 @@ class ScheduleService:
                 room_name=room.name if room else "Chưa gán phòng",
                 topic=session.topic,
                 status=session.status or "scheduled",
+                lesson_summary=getattr(session, "lesson_summary", None),
+                homework_assigned=getattr(session, "homework_assigned", None),
+                makeup_for_session_id=getattr(session, "makeup_for_session_id", None),
             ))
 
         return CalendarScheduleResponse(
@@ -629,16 +655,42 @@ class ScheduleService:
         # Lưu ý: Dùng class_obj.name thay vì session.session_class.name để tránh lỗi crash
         if background_tasks:
             background_tasks.add_task(
-                self._send_session_notifications,
-                db=db, # Lưu ý: Cần xử lý session scope cẩn thận hoặc tạo session mới trong task
-                session=session,
-                class_name=class_obj.name 
+                self._send_session_notifications_bg,
+                class_id=session.class_id,
+                teacher_id=session.teacher_id,
+                session_date=session.session_date,
+                start_time=session.start_time,
+                end_time=session.end_time,
+                class_name=class_obj.name,
             )
         else:
-            # Fallback nếu không dùng background task (như code cũ nhưng fix lỗi access)
             await self._send_session_notifications(db, session, class_obj.name)
 
         return self._to_response(db, session)
+
+    async def _send_session_notifications_bg(
+        self,
+        class_id: UUID,
+        teacher_id: UUID,
+        session_date: date,
+        start_time: time,
+        end_time: time,
+        class_name: str,
+    ):
+        from types import SimpleNamespace
+
+        bg_db = SessionLocal()
+        try:
+            pseudo_session = SimpleNamespace(
+                class_id=class_id,
+                teacher_id=teacher_id,
+                session_date=session_date,
+                start_time=start_time,
+                end_time=end_time,
+            )
+            await self._send_session_notifications(bg_db, pseudo_session, class_name)
+        finally:
+            bg_db.close()
 
     # Tách hàm gửi notification ra riêng cho gọn
     async def _send_session_notifications(self, db: Session, session, class_name: str):
@@ -655,11 +707,11 @@ class ScheduleService:
                         f"{session.start_time}-{session.end_time}"
                     ),
                     notification_type=NotificationType.SCHEDULE_CHANGE,
+                    action_url="/teacher/schedule",
                 )
             )
 
             # 2. Notify Students
-            # Logic lấy students...
             students = (
                 db.query(User)
                 .join(ClassEnrollment, ClassEnrollment.student_id == User.id)
@@ -676,13 +728,13 @@ class ScheduleService:
                     user_id=student.id,
                     title="Lịch học mới",
                     content=(
-                        f"Lớp {class_name} có buổi học " # FIX: Dùng biến class_name truyền vào
+                        f"Lớp {class_name} có buổi học "
                         f"vào {session.session_date} "
                         f"{session.start_time}-{session.end_time}"
                     ),
                     notification_type=NotificationType.SCHEDULE_CHANGE,
                     priority=NotificationPriority.NORMAL,
-                    action_url=f"/student/schedule/{session.id}",
+                    action_url="/student/class",
                 )
                 await notification_service.send_notification(db=db, noti_info=noti)
                 
@@ -813,7 +865,7 @@ class ScheduleService:
                 ),
                 notification_type=NotificationType.SCHEDULE_CHANGE,
                 priority=NotificationPriority.NORMAL,
-                action_url=f"/student/schedule/{session.id}",
+                action_url="/student/class",
             )
 
             await notification_service.send_notification(
@@ -1025,6 +1077,172 @@ class ScheduleService:
             lesson_topic=f"Auto Lesson {sessions_created_for_class + 1} for {class_obj.name}"
         )
     
+
+
+    def create_makeup_session(
+        self,
+        db: Session,
+        original_session_id: UUID,
+        data: MakeupSessionCreate,
+        actor_id: Optional[UUID] = None,
+    ) -> Dict[str, Any]:
+        """Schedule a make-up ClassSession linked to a CANCELLED/POSTPONED session."""
+        from app.models.academic import EnrollmentStatus
+        from app.models.audit_log import AuditAction
+        from app.models.session_attendance import SessionStatus
+        from app.services.system.audit_log_service import audit_service
+
+        orig = db.query(ClassSession).filter(ClassSession.id == original_session_id).first()
+        if not orig:
+            raise HTTPException(status_code=404, detail="Không tìm thấy buổi học gốc")
+
+        if orig.status not in (SessionStatus.CANCELLED, SessionStatus.POSTPONED):
+            raise HTTPException(
+                status_code=400,
+                detail="Chỉ có thể xếp lịch học bù cho buổi học đã hủy (CANCELLED) hoặc tạm hoãn (POSTPONED).",
+            )
+
+        if data.end_time <= data.start_time:
+            raise HTTPException(status_code=400, detail="Giờ kết thúc phải sau giờ bắt đầu.")
+
+        target_teacher_id = data.teacher_id or orig.teacher_id
+        target_room_id = data.room_id or orig.room_id
+
+        # Check teacher time-range overlap conflict (regular OR substitute)
+        from sqlalchemy import or_
+
+        teacher_conflict = (
+            db.query(ClassSession)
+            .filter(
+                ClassSession.session_date == data.session_date,
+                or_(
+                    ClassSession.teacher_id == target_teacher_id,
+                    ClassSession.substitute_teacher_id == target_teacher_id,
+                ),
+                ClassSession.status.notin_([SessionStatus.CANCELLED, SessionStatus.POSTPONED]),
+                ClassSession.deleted_at.is_(None),
+                ClassSession.start_time < data.end_time,
+                ClassSession.end_time > data.start_time,
+            )
+            .first()
+        )
+        if teacher_conflict:
+            raise HTTPException(
+                status_code=409,
+                detail="Giáo viên đã có lịch dạy trùng khung giờ này.",
+            )
+
+        # Check room conflict & capacity
+        if target_room_id:
+            room = db.query(Room).filter(Room.id == target_room_id).first()
+            if not room:
+                raise HTTPException(status_code=404, detail="Không tìm thấy phòng học")
+
+            room_conflict = (
+                db.query(ClassSession)
+                .filter(
+                    ClassSession.session_date == data.session_date,
+                    ClassSession.room_id == target_room_id,
+                    ClassSession.status.notin_([SessionStatus.CANCELLED, SessionStatus.POSTPONED]),
+                    ClassSession.deleted_at.is_(None),
+                    ClassSession.start_time < data.end_time,
+                    ClassSession.end_time > data.start_time,
+                )
+                .first()
+            )
+            if room_conflict:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Phòng học đã được sử dụng trong khung giờ này.",
+                )
+
+            enrolled_count = (
+                db.query(ClassEnrollment)
+                .filter(
+                    ClassEnrollment.class_id == orig.class_id,
+                    ClassEnrollment.status == EnrollmentStatus.ACTIVE,
+                    ClassEnrollment.deleted_at.is_(None),
+                )
+                .count()
+            )
+            room_cap = getattr(room, "capacity", None)
+            if isinstance(room_cap, int) and room_cap > 0 and enrolled_count > room_cap:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Sức chứa phòng ({room_cap}) không đủ cho sĩ số lớp ({enrolled_count}).",
+                )
+
+        makeup_topic = (data.topic or "").strip() or f"[Học bù] {orig.topic or ''}".strip()
+        new_session = ClassSession(
+            class_id=orig.class_id,
+            room_id=target_room_id,
+            teacher_id=target_teacher_id,
+            session_date=data.session_date,
+            start_time=data.start_time,
+            end_time=data.end_time,
+            time_slots=orig.time_slots or [1],
+            topic=makeup_topic,
+            status=SessionStatus.SCHEDULED,
+            makeup_for_session_id=orig.id,
+        )
+        db.add(new_session)
+        db.flush()
+
+        audit_service.log(
+            db=db,
+            action=AuditAction.CREATE,
+            table_name="class_sessions",
+            record_id=new_session.id,
+            user_id=actor_id,
+            new_values={
+                "event": "makeup_session",
+                "makeup_for_session_id": str(orig.id),
+                "session_date": str(data.session_date),
+                "start_time": str(data.start_time),
+                "end_time": str(data.end_time),
+            },
+        )
+        db.commit()
+        db.refresh(new_session)
+
+        try:
+            enrolls = (
+                db.query(ClassEnrollment.student_id)
+                .filter(
+                    ClassEnrollment.class_id == orig.class_id,
+                    ClassEnrollment.status == EnrollmentStatus.ACTIVE,
+                    ClassEnrollment.deleted_at.is_(None),
+                )
+                .all()
+            )
+            for (stu_id,) in enrolls:
+                notification_service.send_notification_sync(
+                    db,
+                    NotificationCreate(
+                        user_id=stu_id,
+                        title="Lịch học bù mới",
+                        content=f"Buổi học {orig.session_date} được xếp học bù vào {data.session_date} ({data.start_time.strftime('%H:%M')} - {data.end_time.strftime('%H:%M')}).",
+                        notification_type=NotificationType.SYSTEM_ALERT,
+                        priority=NotificationPriority.HIGH,
+                        action_url="/student/class",
+                        channels=["in_app"],
+                    ),
+                )
+        except Exception:
+            pass
+
+        return {
+            "id": str(new_session.id),
+            "class_id": str(new_session.class_id),
+            "makeup_for_session_id": str(orig.id),
+            "session_date": str(new_session.session_date),
+            "start_time": str(new_session.start_time),
+            "end_time": str(new_session.end_time),
+            "room_id": str(new_session.room_id) if new_session.room_id else None,
+            "teacher_id": str(new_session.teacher_id),
+            "topic": new_session.topic,
+            "status": new_session.status.value,
+        }
 
 
 schedule_service = ScheduleService(

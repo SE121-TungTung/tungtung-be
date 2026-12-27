@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.route import ResponseWrapperRoute
 from app.dependencies import get_current_admin_user, CommonQueryParams
+from app.models.user import User
 from app.schemas.base_schema import ApiResponse
 from app.schemas.schedule.ga_schedule import (
     GAApplyResponse,
@@ -148,6 +149,7 @@ async def apply_schedule_run_proposal(
     background_tasks: BackgroundTasks,
     run_id: UUID = Path(..., description="ID của lần chạy cần phê duyệt và áp dụng"),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_admin_user),
 ):
     """
     Admin xác nhận và áp dụng đề xuất vào lịch học thực tế:
@@ -157,7 +159,7 @@ async def apply_schedule_run_proposal(
     - Gửi thông báo bất đồng bộ cho giáo viên và học viên liên quan
     """
     result = ga_schedule_service.apply_ga_proposal(
-        db, run_id, background_tasks=background_tasks
+        db, run_id, background_tasks=background_tasks, actor_id=current_user.id
     )
     return ApiResponse(data=result)
 
