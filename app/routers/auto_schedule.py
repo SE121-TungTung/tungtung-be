@@ -28,6 +28,7 @@ router = APIRouter(
     tags=["Auto Schedule Optimizer"],
     route_class=ResponseWrapperRoute,
     dependencies=[Depends(get_current_admin_user)],
+    deprecated=True,
 )
 
 @router.post(
@@ -88,13 +89,17 @@ async def get_auto_run_detail(
     summary="Confirm & apply proposal",
 )
 async def apply_auto_proposal(
+    background_tasks: BackgroundTasks,
     run_id: UUID = Path(..., description="ID của run cần apply"),
     db: Session = Depends(get_db),
+    current_user = Depends(get_current_admin_user),
 ):
     """
     Admin xác nhận và áp dụng đề xuất vào lịch học thực tế.
     """
-    result = ga_schedule_service.apply_ga_proposal(db, run_id)
+    result = ga_schedule_service.apply_ga_proposal(
+        db, run_id, background_tasks=background_tasks, actor_id=current_user.id
+    )
     return ApiResponse(data=result)
 
 @router.delete(

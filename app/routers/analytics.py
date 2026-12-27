@@ -744,3 +744,21 @@ def export_class_analytics_xlsx(
         streak_map=streak_map,
     )
     return _xlsx_response(xlsx_bytes, filename)
+
+
+@router.get("/operations/overview", response_model=ApiResponse[Dict[str, Any]])
+def get_operations_overview(
+    month: Optional[str] = Query(None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    period_id: Optional[UUID] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_any_role(UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN)
+    ),
+):
+    """Tổng quan vận hành ERP 3 phía theo tháng (buổi học, chuyên cần, tải giảng dạy, KPI, lương/doanh thu, hàng chờ)."""
+    from app.services.analytics.operations_service import operations_overview_service
+
+    data = operations_overview_service.get_operations_overview(
+        db=db, month=month, period_id=period_id
+    )
+    return ApiResponse(success=True, data=data, message="Lấy tổng quan vận hành thành công")

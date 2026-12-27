@@ -21,12 +21,17 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.route import ResponseWrapperRoute
 from app.dependencies import get_current_admin_user, CommonQueryParams
+from app.models.user import User
 from app.schemas.base_schema import ApiResponse
 from app.schemas.schedule.ga_schedule import (
     GAApplyResponse,
     GARunDetailResponse,
     GARunResponse,
     GAScheduleRequest,
+    ProposalPatchRequest,
+    ProposalPatchResponse,
+    SchedulePreflightRequest,
+    SchedulePreflightResponse,
 )
 from app.services.schedule.ga_service import ga_schedule_service
 from app.tasks.ga_tasks import dispatch_ga_task
@@ -85,6 +90,20 @@ async def get_schedule_runs_history(
     )
 
 
+@router.post(
+    "/preflight",
+    response_model=ApiResponse[SchedulePreflightResponse],
+    summary="Kiểm tra dữ liệu trước khi xếp lịch (HC9 + kích thước mô hình)",
+)
+async def preflight_schedule_run(
+    request: SchedulePreflightRequest,
+    db: Session = Depends(get_db),
+):
+    """Kiểm tra quota HC9, sức chứa phòng và ước lượng kích thước mô hình CP-SAT."""
+    result = ga_schedule_service.preflight_schedule(db, request)
+    return ApiResponse(data=result)
+
+
 @router.get(
     "/{run_id}",
     response_model=ApiResponse[GARunDetailResponse],
@@ -104,6 +123,22 @@ async def get_schedule_run_detail(
     return ApiResponse(data=result)
 
 
+@router.patch(
+    "/{run_id}/proposals/{proposal_id}",
+    response_model=ApiResponse[ProposalPatchResponse],
+    summary="Tinh chỉnh thủ công một buổi học trong đề xuất",
+)
+async def patch_schedule_proposal(
+    request: ProposalPatchRequest,
+    run_id: UUID = Path(..., description="ID của lần chạy xếp lịch"),
+    proposal_id: UUID = Path(..., description="ID của buổi đề xuất cần sửa"),
+    db: Session = Depends(get_db),
+):
+    """Cập nhật ngày/ca/phòng/giáo viên cho 1 buổi đề xuất và kiểm tra lại HC1-HC9."""
+    result = ga_schedule_service.patch_proposal(db, run_id, proposal_id, request)
+    return ApiResponse(data=result)
+
+
 @router.post(
     "/{run_id}/apply",
     response_model=ApiResponse[GAApplyResponse],
@@ -111,17 +146,21 @@ async def get_schedule_run_detail(
     summary="Phê duyệt & Áp dụng lịch đề xuất vào class_sessions",
 )
 async def apply_schedule_run_proposal(
+    background_tasks: BackgroundTasks,
     run_id: UUID = Path(..., description="ID của lần chạy cần phê duyệt và áp dụng"),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_admin_user),
 ):
     """
     Admin xác nhận và áp dụng đề xuất vào lịch học thực tế:
     - Kiểm tra tính hợp lệ và không có vi phạm cứng
     - Ghi nhận hàng loạt các bản ghi vào bảng `class_sessions`
     - Cập nhật trạng thái run sang `applied`
-    - Gửi thông báo cho giáo viên và học viên liên quan
+    - Gửi thông báo bất đồng bộ cho giáo viên và học viên liên quan
     """
-    result = ga_schedule_service.apply_ga_proposal(db, run_id)
+    result = ga_schedule_service.apply_ga_proposal(
+        db, run_id, background_tasks=background_tasks, actor_id=current_user.id
+    )
     return ApiResponse(data=result)
 
 

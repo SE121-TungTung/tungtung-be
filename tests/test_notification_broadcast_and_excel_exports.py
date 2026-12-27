@@ -1,9 +1,10 @@
 """Tests for notification broadcast RBAC/targeting and styled Excel (.xlsx) exports."""
 
 import io
+from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import openpyxl
@@ -11,6 +12,7 @@ import pytest
 from fastapi import BackgroundTasks
 
 from app.core.exceptions import APIException
+from app.models.kpi import ContractType, SalaryStatus
 from app.models.notification import NotificationPriority
 from app.models.user import UserRole
 from app.routers.notification import broadcast_notification
@@ -20,6 +22,7 @@ from app.services.analytics.analytics_export_service import (
     COLOR_PRIMARY,
     analytics_export_service,
 )
+from app.services.kpi.payslip_pdf_service import payslip_pdf_service
 
 
 def _mock_user_query(user_ids):
@@ -76,6 +79,7 @@ class TestBroadcastNotification:
 
         assert resp.data["success"] is True
         assert resp.data["target_count"] == 1
+        # Verify filter received UserRole enum comparison (not raw string)
         filter_args = q.filter.call_args.args
         assert len(filter_args) >= 1
         assert getattr(filter_args[0].right, "value", None) == UserRole.STUDENT
@@ -207,8 +211,10 @@ class TestAnalyticsExcelExports:
         ws1 = wb["Tổng quan trung tâm"]
         assert ws1["A1"].font.bold is True
         assert COLOR_PRIMARY in (ws1["A1"].fill.start_color.rgb or "")
+        # Attendance KPI stored as percentage decimal with 0.0% format
         assert ws1["B8"].number_format == "0.0%"
         assert ws1["B8"].value == pytest.approx(0.885)
+        # At-Risk KPI (> 0) highlighted in crimson
         assert COLOR_DANGER_TEXT in (ws1["B12"].font.color.rgb or "")
 
         ws2 = wb["So sánh lớp học"]
@@ -217,6 +223,7 @@ class TestAnalyticsExcelExports:
         assert COLOR_PRIMARY in (ws2["A4"].fill.start_color.rgb or "")
         assert ws2["H5"].number_format == "0.0%"
         assert COLOR_DANGER_TEXT in (ws2["L5"].font.color.rgb or "")
+        # Footer total row
         assert ws2["F7"].value == 32
         assert ws2["G7"].value == 40
         assert ws2["L7"].value == 2
@@ -287,3 +294,43 @@ class TestAnalyticsExcelExports:
         assert COLOR_DANGER_TEXT in (ws["O8"].font.color.rgb or "")
         assert ws["O9"].value == "Không"
         assert ws.column_dimensions["C"].width > 12
+
+    def test_export_payroll_xlsx_formatting(self):
+        salary = SimpleNamespace(
+            period="2026-12",
+            teacher_name="Phạm Lan Anh",
+            contract_type=ContractType.FULL_TIME,
+            lesson_count=32,
+            base_salary_calc=Decimal("12000000"),
+            kpi_bonus_calc=Decimal("1500000"),
+            fixed_allowance=Decimal("800000"),
+            total_adjustments=Decimal("200000"),
+            net_salary=Decimal("14500000"),
+            status=SalaryStatus.APPROVED,
+            approved_at=datetime(2026, 12, 25, 10, 30, tzinfo=timezone.utc),
+        )
+        db = MagicMock()
+        q = MagicMock()
+        q.filter.return_value = q
+        q.order_by.return_value = q
+        q.all.return_value = [salary]
+        db.query.return_value = q
+
+        with patch(
+            "app.services.kpi.payslip_pdf_service.salary_service._enrich_with_teacher_name",
+            return_value=[salary],
+        ):
+            xlsx_bytes, filename = payslip_pdf_service.export_payroll_xlsx(db, period="2026-12")
+
+        assert filename == "bang-luong-2026-12.xlsx"
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+        assert wb.sheetnames == ["Bảng lương"]
+        ws = wb["Bảng lương"]
+        assert ws.freeze_panes == "A5"
+        assert ws.auto_filter.ref == "A4:L5"
+        assert ws["D5"].value == "Toàn thời gian (Full-time)"
+        assert ws["K5"].value == "Đã duyệt (APPROVED)"
+        assert ws["J5"].number_format == '#,##0" đ"'
+        # Totals row
+        assert ws["E6"].value == 32
+        assert ws["J6"].value == 14500000

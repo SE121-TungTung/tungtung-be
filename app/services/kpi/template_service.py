@@ -57,6 +57,7 @@ class KPITemplateService:
                 target_max=m.target_max,
                 weight=m.weight,
                 group_weight=m.group_weight,
+                auto_source=m.auto_source,
                 sort_order=m.sort_order if m.sort_order else idx,
                 description=m.description,
             )
@@ -131,6 +132,7 @@ class KPITemplateService:
                         metric.target_max = m_data.target_max
                         metric.weight = m_data.weight
                         metric.group_weight = m_data.group_weight
+                        metric.auto_source = m_data.auto_source
                         metric.sort_order = m_data.sort_order if m_data.sort_order else idx
                         metric.description = m_data.description
                 else:
@@ -144,6 +146,7 @@ class KPITemplateService:
                         target_max=m_data.target_max,
                         weight=m_data.weight,
                         group_weight=m_data.group_weight,
+                        auto_source=m_data.auto_source,
                         sort_order=m_data.sort_order if m_data.sort_order else idx,
                         description=m_data.description,
                     )

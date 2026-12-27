@@ -77,6 +77,18 @@ class ScheduleApplyRepository:
             for room_record in rooms
         }
 
+    def get_class_names(
+        self, db: Session, class_ids: Sequence[UUID]
+    ) -> dict[UUID, str]:
+        if not class_ids or not hasattr(db, "query"):
+            return {}
+        rows = (
+            db.query(Class.id, Class.name)
+            .filter(Class.id.in_(class_ids), Class.deleted_at.is_(None))
+            .all()
+        )
+        return {row[0]: row[1] for row in rows}
+
     def get_sessions_for_dates(
         self, db: Session, session_dates: Sequence[date]
     ) -> List[ClassSession]:

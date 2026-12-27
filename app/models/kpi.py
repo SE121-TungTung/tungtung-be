@@ -2,7 +2,7 @@ import enum
 import uuid
 from sqlalchemy import (
     Column, Integer, String, Numeric, ForeignKey, JSON, Boolean,
-    DateTime, Date, CheckConstraint, UniqueConstraint, Enum, Text
+    DateTime, Date, TIMESTAMP, CheckConstraint, UniqueConstraint, Enum, Text
 )
 from sqlalchemy.sql import func
 from sqlalchemy.dialects.postgresql import UUID
@@ -141,6 +141,7 @@ class KPITemplateMetric(Base):
     target_max     = Column(Numeric(10, 4), nullable=True)
     weight         = Column(Numeric(5, 4), nullable=True)  # e.g. 0.30 = 30% of group
     group_weight   = Column(Numeric(5, 4), nullable=True)  # Group-level weight (e.g. 0.4 for group A)
+    auto_source    = Column(String(50), nullable=True)     # Null = MANUAL; non-null = auto-metric key
     sort_order     = Column(Integer, nullable=False, default=0)
     description    = Column(Text, nullable=True)
 
@@ -223,6 +224,8 @@ class KPIMetricResult(Base):
         default=DataSource.MANUAL,
     )
     support_calc_id = Column(UUID(as_uuid=True), ForeignKey("support_calc_entries.id"), nullable=True)
+    evidence        = Column(JSON, nullable=True)          # {"source":..., "numerator":..., "denominator":..., "detail":...}
+    override_reason = Column(Text, nullable=True)          # Reason when admin manually overrides an auto-metric
     note            = Column(Text, nullable=True)
 
     # Relationships
@@ -314,6 +317,8 @@ class KpiDispute(Base):
 
     id              = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     kpi_record_id   = Column(UUID(as_uuid=True), ForeignKey("kpi_records.id"), nullable=True)
+    salary_id       = Column(UUID(as_uuid=True), ForeignKey("salaries.id", ondelete="CASCADE"), nullable=True)
+    dispute_type    = Column(String(20), nullable=False, default="KPI", server_default="KPI")
     teacher_id      = Column(UUID(as_uuid=True), nullable=False)
     reason          = Column(Text, nullable=False)
     status          = Column(
@@ -357,6 +362,7 @@ class Salary(Base):
     )
     approved_by  = Column(UUID(as_uuid=True), nullable=True)
     approved_at  = Column(DateTime, nullable=True)
+    teacher_confirmed_at = Column(TIMESTAMP(timezone=True), nullable=True)
     bonus_from_kpi_period_id = Column(UUID(as_uuid=True), ForeignKey("kpi_periods.id"), nullable=True)
 
 

@@ -46,8 +46,23 @@ class GAScheduleRequest(BaseModel):
     mutation_rate: float = Field(0.15, ge=0.0, le=1.0, description="Tỷ lệ đột biến")
     time_limit_seconds: float = Field(30.0, ge=5.0, le=600.0, description="Giới hạn thời gian (giây)")
     scheduling_mode: str = Field("fixed_slot", pattern="^(fixed_slot|flexible)$", description="Chế độ lưới thời gian")
+    w_consec: Optional[float] = Field(None, ge=0.0, description="Trọng số P_consec")
+    w_compact: Optional[float] = Field(None, ge=0.0, description="Trọng số P_compact")
+    w_pref: Optional[float] = Field(None, ge=0.0, description="Trọng số P_pref")
+    w_cap: Optional[float] = Field(None, ge=0.0, description="Trọng số P_cap")
     w_stab: float = Field(0.0, ge=0.0, description="Trọng số ổn định lịch cũ P_stab")
     w_load: float = Field(0.0, ge=0.0, description="Trọng số cân bằng tải GV P_load")
+
+    # Reproducibility & ablation controls
+    solver_seed: Optional[int] = Field(None, ge=0, description="Seed tái lập kết quả")
+    num_search_workers: int = Field(4, ge=1, le=16, description="Số luồng CP-SAT")
+    hint_direction: str = Field(
+        "cpsat_to_population",
+        pattern="^(cpsat_to_population|record_only)$",
+        description="Hướng truyền nghiệm HYBRID_SEL",
+    )
+    enable_repair: bool = Field(True, description="Bật toán tử sửa ràng buộc cứng GA")
+    enable_adaptive_mutation: bool = Field(True, description="Bật đột biến thích nghi GA")
 
     # Soft constraint penalties (optional override)
     penalty_consecutive_limit: float = Field(5.0, ge=0.0, description="Penalty: giáo viên dạy > N tiết liên tiếp")
@@ -153,6 +168,7 @@ class GARunResponse(BaseModel):
     time_to_first_feasible: Optional[float] = None
     optimality_gap: Optional[float] = None
     cpsat_call_count: Optional[int] = None
+    room_metrics: Optional[Dict[str, float]] = None
 
     class Config:
         from_attributes = True
@@ -160,10 +176,70 @@ class GARunResponse(BaseModel):
 
 class GARunDetailResponse(GARunResponse):
     """Response chi tiết bao gồm danh sách sessions và conflicts."""
+    class_ids: Optional[List[UUID]] = None
     sessions: List[GASessionProposal] = []
     conflicts: List[GAConflictInfo] = []
     statistics: Dict[str, Any] = {}
     config: Dict[str, Any] = {}
+    convergence_trace: Optional[List[Dict[str, Any]]] = None
+    solver_telemetry: Optional[Dict[str, Any]] = None
+
+
+# ============================================================================
+# PRE-FLIGHT & MANUAL PROPOSAL EDIT SCHEMAS
+# ============================================================================
+
+class SchedulePreflightRequest(BaseModel):
+    """Request kiểm tra tính hợp lệ dữ liệu đầu vào trước khi chạy bộ giải."""
+    start_date: date = Field(..., description="Ngày bắt đầu khoảng TKB")
+    end_date: date = Field(..., description="Ngày kết thúc")
+    class_ids: Optional[List[UUID]] = Field(None, description="Danh sách class cần kiểm tra (null = tất cả lớp khả dụng)")
+    scheduling_mode: str = Field("fixed_slot", pattern="^(fixed_slot|flexible)$", description="Chế độ lưới thời gian")
+    class_unavailabilities: Optional[List[GAClassUnavailability]] = Field(
+        None,
+        description="Ràng buộc không học được bổ sung cho từng lớp học.",
+    )
+
+    @field_validator('end_date')
+    @classmethod
+    def validate_preflight_date_range(cls, v: date, info) -> date:
+        start = info.data.get('start_date')
+        if start and v < start:
+            raise ValueError('end_date phải >= start_date')
+        return v
+
+
+class SchedulePreflightResponse(BaseModel):
+    """Kết quả kiểm tra pre-flight (HC9 + kích thước mô hình CP-SAT)."""
+    valid: bool
+    hc9_errors: List[str] = []
+    weak_quota_class_ids: List[UUID] = []
+    class_count: int = 0
+    room_count: int = 0
+    teacher_count: int = 0
+    total_sessions: int = 0
+    model_size: Dict[str, Any] = {}
+    warnings: List[str] = []
+
+
+class ProposalPatchRequest(BaseModel):
+    """Request tinh chỉnh thủ công một buổi học trong đề xuất trước khi Apply."""
+    session_date: Optional[date] = None
+    time_slots: Optional[List[int]] = None
+    start_time: Optional[time] = None
+    end_time: Optional[time] = None
+    room_id: Optional[UUID] = None
+    teacher_id: Optional[UUID] = None
+
+
+class ProposalPatchResponse(BaseModel):
+    """Response sau khi cập nhật đề xuất và re-validate HC1-HC9."""
+    proposal: GASessionProposal
+    hard_violations: int
+    soft_score: Optional[float] = None
+    penalty_breakdown: Optional[Dict[str, float]] = None
+    room_metrics: Optional[Dict[str, float]] = None
+    conflict_count: int = 0
 
 
 class GAApplyResponse(BaseModel):

@@ -9,7 +9,11 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.exceptions import AIConfigurationException, AIRequestException
+from app.core.exceptions import (
+    AIConfigurationException,
+    AIRequestException,
+    AIServiceException,
+)
 from app.schemas.schedule.ai_schedule import AIAnalyzeRequest, AIAnalyzeResponse
 from app.services.schedule.ai_prompts import get_system_prompt
 from app.repositories.class_repository import class_repository
@@ -140,11 +144,23 @@ class AIScheduleService:
                     raise
                 result_json = json.loads(json_match.group(1))
 
+            raw_mode = result_json.get("scheduling_mode")
+            scheduling_mode = (
+                raw_mode if raw_mode in ("fixed_slot", "flexible") else None
+            )
+            raw_w_stab = result_json.get("w_stab")
+            raw_w_load = result_json.get("w_load")
+            w_stab = float(raw_w_stab) if isinstance(raw_w_stab, (int, float)) and raw_w_stab >= 0 else None
+            w_load = float(raw_w_load) if isinstance(raw_w_load, (int, float)) and raw_w_load >= 0 else None
+
             return AIAnalyzeResponse(
                 paired_class_ids=result_json.get("paired_class_ids", []),
                 class_preferences=result_json.get("class_preferences", []),
                 class_unavailabilities=result_json.get("class_unavailabilities", []),
                 penalties_override=result_json.get("penalties_override", None),
+                scheduling_mode=scheduling_mode,
+                w_stab=w_stab,
+                w_load=w_load,
                 ai_explanation=result_json.get("ai_explanation", ""),
                 warnings=result_json.get("warnings", []),
                 raw_response=result_json

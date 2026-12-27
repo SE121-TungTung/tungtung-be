@@ -45,4 +45,4 @@ class BroadcastNotificationCreate(BaseModel):
     content: str
     priority: NotificationPriority = NotificationPriority.NORMAL
     action_url: Optional[str] = None
-    channels: List[str] = ["in_app"]
+    channels: List[str] = ["in_app"]

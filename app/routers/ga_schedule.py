@@ -5,7 +5,7 @@ API endpoints for the Genetic Algorithm schedule optimizer.
 
 All endpoints require admin authentication.
 """
-from fastapi import APIRouter, Depends, Path, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, status
 from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 from uuid import UUID
@@ -26,7 +26,7 @@ from app.schemas.schedule.ga_schedule import (
 from app.schemas.schedule.ai_schedule import AIAnalyzeRequest, AIAnalyzeResponse
 from app.services.schedule.ga_service import ga_schedule_service
 from app.services.schedule.ai_service import ai_schedule_service
-from app.tasks.ga_tasks import execute_ga_task
+from app.tasks.ga_tasks import dispatch_ga_task
 
 router = APIRouter(
     prefix="/schedule/ga",
@@ -69,6 +69,7 @@ async def analyze_constraints(
 )
 async def run_ga_schedule(
     request: GAScheduleRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     _: User = Depends(get_current_admin_user),
 ):
@@ -81,8 +82,7 @@ async def run_ga_schedule(
     """
     result = ga_schedule_service.run_ga_schedule(db, request)
 
-    # Trigger Celery background task instead of FastAPI BackgroundTasks
-    execute_ga_task.delay(str(result.run_id), request.model_dump())
+    dispatch_ga_task(background_tasks, result.run_id, request)
 
     return ApiResponse(data=result, message="GA đã bắt đầu chạy. Dùng run_id để theo dõi kết quả.")
 
@@ -130,8 +130,9 @@ async def get_ga_run_detail(
 )
 async def apply_ga_proposal(
     run_id: UUID = Path(..., description="ID của GA run cần apply"),
+    background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db),
-    _: User = Depends(get_current_admin_user),
+    current_user: User = Depends(get_current_admin_user),
 ):
     """
     Admin xác nhận và áp dụng đề xuất GA vào lịch học thực tế.
@@ -141,7 +142,9 @@ async def apply_ga_proposal(
     - Gửi notification tới giáo viên & học viên
     - Cập nhật GA run status → `applied`
     """
-    result = ga_schedule_service.apply_ga_proposal(db, run_id)
+    result = ga_schedule_service.apply_ga_proposal(
+        db, run_id, background_tasks=background_tasks, actor_id=current_user.id
+    )
     return ApiResponse(data=result)
 
 

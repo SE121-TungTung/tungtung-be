@@ -23,21 +23,30 @@ def execute_ga_task(run_id_str: str, request_dict: dict) -> None:
         raise
 
 
-def dispatch_ga_task(background_tasks, run_id: UUID, request: GAScheduleRequest) -> None:
+def dispatch_ga_task_standalone(run_id: UUID, request: GAScheduleRequest) -> str:
     """
-    Dispatch scheduling job to Celery only if at least one Celery worker is online;
-    otherwise fall back to FastAPI BackgroundTasks so local/single-process servers
-    never leave runs stuck in `pending`.
+    Dispatch scheduling job to Celery if at least one worker is online;
+    otherwise submit to a tracked local worker thread managed by
+    `ga_schedule_service` (supports graceful shutdown & startup recovery).
     """
     try:
         workers = celery_app.control.inspect(timeout=0.5).ping()
         if workers:
             execute_ga_task.delay(str(run_id), request.model_dump(mode="json"))
-            return
-        logger.info(f"No Celery workers online; running run_id {run_id} via FastAPI BackgroundTasks")
+            return "celery"
+        logger.info(
+            f"No Celery workers online; running run_id {run_id} via tracked local thread"
+        )
     except Exception as exc:
-        logger.warning(f"Celery inspect/dispatch failed ({exc}); falling back to BackgroundTasks for run_id {run_id}")
+        logger.warning(
+            f"Celery inspect/dispatch failed ({exc}); falling back to tracked local thread for run_id {run_id}"
+        )
 
-    background_tasks.add_task(
-        ga_schedule_service.execute_ga_background, run_id, request
-    )
+    ga_schedule_service.submit_local_run(run_id, request)
+    return "local_thread"
+
+
+def dispatch_ga_task(background_tasks, run_id: UUID, request: GAScheduleRequest) -> None:
+    """Backward-compatible wrapper delegating to `dispatch_ga_task_standalone`."""
+    _ = background_tasks
+    dispatch_ga_task_standalone(run_id, request)

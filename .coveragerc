@@ -1,0 +1,27 @@
+[run]
+branch = False
+source =
+    app/services/kpi
+    app/services/academic
+    app/services/analytics
+omit =
+    */__init__.py
+    app/services/kpi/seed_kpi_templates.py
+
+[report]
+fail_under = 80
+show_missing = True
+include =
+    app/services/kpi/auto_metrics.py
+    app/services/kpi/calculation_service.py
+    app/services/kpi/dashboard_service.py
+    app/services/kpi/dispute_service.py
+    app/services/kpi/payroll_service.py
+    app/services/kpi/payslip_pdf_service.py
+    app/services/kpi/period_service.py
+    app/services/kpi/record_service.py
+    app/services/kpi/support_calc_service.py
+    app/services/kpi/template_service.py
+    app/services/academic/attendance_service.py
+    app/services/academic/substitution_service.py
+    app/services/analytics/operations_service.py

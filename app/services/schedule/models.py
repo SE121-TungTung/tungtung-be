@@ -29,13 +29,16 @@ DAY_NAME_TO_INDEX: Dict[str, int] = {d: i for i, d in enumerate(DAY_NAMES)}
 
 # Default fixed-slot minute windows (mirrors SYSTEM_TIME_SLOTS)
 DEFAULT_FIXED_SLOTS: Dict[int, Tuple[int, int]] = {
-    1: (8 * 60, 9 * 60 + 30),       # 08:00 - 09:30 (90 min)
-    2: (9 * 60 + 45, 11 * 60 + 15), # 09:45 - 11:15 (90 min)
-    3: (13 * 60 + 30, 15 * 60),     # 13:30 - 15:00 (90 min)
-    4: (15 * 60 + 15, 16 * 60 + 45),# 15:15 - 16:45 (90 min)
-    5: (18 * 60, 19 * 60 + 30),     # 18:00 - 19:30 (90 min)
-    6: (19 * 60 + 45, 21 * 60 + 15),# 19:45 - 21:15 (90 min)
+    1: (8 * 60, 9 * 60 + 30),        # 08:00 - 09:30 (90 min)
+    2: (9 * 60 + 45, 11 * 60 + 15),  # 09:45 - 11:15 (90 min)
+    3: (13 * 60, 14 * 60 + 30),      # 13:00 - 14:30 (90 min)
+    4: (14 * 60 + 45, 16 * 60 + 15), # 14:45 - 16:15 (90 min)
+    5: (18 * 60, 19 * 60 + 30),      # 18:00 - 19:30 (90 min)
+    6: (19 * 60 + 45, 21 * 60 + 15), # 19:45 - 21:15 (90 min)
 }
+
+# Canonical class statuses eligible for automated scheduling & snapshots
+SCHEDULABLE_CLASS_STATUSES: Tuple[str, ...] = ("active", "scheduled", "open", "ongoing")
 
 
 def time_to_minutes(t: time) -> int:
@@ -154,7 +157,7 @@ class OperatingHoursConfig:
     open_minute: int = 8 * 60             # 08:00
     close_minute: int = 21 * 60 + 30      # 21:30
     break_windows: List[Tuple[int, int]] = field(
-        default_factory=lambda: [(11 * 60 + 30, 13 * 60 + 30)]  # Lunch break 11:30-13:30
+        default_factory=lambda: [(11 * 60 + 30, 13 * 60)]  # Lunch break 11:30-13:00
     )
     grid_step_minutes: int = 15           # 15-min discrete grid
     scheduling_mode: str = "fixed_slot"   # 'fixed_slot' | 'flexible'

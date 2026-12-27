@@ -10,8 +10,10 @@ import hashlib
 import json
 import logging
 import math
+import threading
+import time as _time
 from datetime import date, time, datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -29,6 +31,10 @@ from app.schemas.schedule.ga_schedule import (
     GARunResponse,
     GAScheduleRequest,
     GASessionProposal,
+    ProposalPatchRequest,
+    ProposalPatchResponse,
+    SchedulePreflightRequest,
+    SchedulePreflightResponse,
     TeacherUnavailabilityCreate,
     TeacherUnavailabilityResponse,
 )
@@ -49,7 +55,24 @@ from app.services.schedule.genetic_algorithm import (
 
 from app.services.schedule.cp_sat_solver import run_cp_sat
 from app.services.schedule.hybrid_solver import run_hybrid, run_hybrid_seq, run_hybrid_sel
+from app.services.schedule.models import (
+    DAY_NAME_TO_INDEX,
+    SCHEDULABLE_CLASS_STATUSES,
+    SessionAssignment,
+    UnavailabilityWindow,
+    time_to_minutes,
+)
+from app.services.schedule.evaluator import (
+    evaluate_room_metrics,
+    evaluate_soft_objective,
+    validate_hard_constraints,
+    validate_hc9_input_data,
+)
+from app.services.schedule.ga_csop import _build_date_list, _session_requirements
+from app.services.schedule.cp_sat_solver import CPSATScheduleSolver
 
+from app.models.audit_log import AuditAction
+from app.services.system.audit_log_service import audit_service
 from app.services.system.notification_service import notification_service
 from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
@@ -79,10 +102,387 @@ class GAScheduleService:
       5. Apply proposals to ClassSession
     """
 
+    MIN_HARD_TIMEOUT_SECONDS = 180.0
+    TIMEOUT_BUFFER_SECONDS = 120.0
+    PENDING_STALE_SECONDS = 600.0
+    STARTUP_PICKUP_MAX_AGE_MINUTES = 30
+    MAX_RECOVERY_ATTEMPTS = 2
+
+    def __init__(self) -> None:
+        self._active_runs_lock = threading.Lock()
+        self._active_threads: Dict[UUID, threading.Thread] = {}
+        self._shutdown_event = threading.Event()
+
+    @staticmethod
+    def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    def _compute_hard_timeout(self, ga_run: GARun) -> float:
+        cfg = ga_run.config if isinstance(ga_run.config, dict) else {}
+        try:
+            time_limit = float(cfg.get("time_limit_seconds") or 60.0)
+        except (TypeError, ValueError):
+            time_limit = 60.0
+        return max(self.MIN_HARD_TIMEOUT_SECONDS, time_limit + self.TIMEOUT_BUFFER_SECONDS)
+
+    def _reconstruct_request_from_run(self, ga_run: GARun) -> GAScheduleRequest:
+        cfg = dict(ga_run.config or {})
+        penalties = cfg.get("penalties") if isinstance(cfg.get("penalties"), dict) else {}
+        raw_class_ids = ga_run.class_ids or None
+        class_ids = [UUID(str(c)) for c in raw_class_ids] if raw_class_ids else None
+
+        alg = cfg.get("algorithm_type") or ga_run.algorithm or "CP_SAT"
+        if alg not in ("GA", "CP_SAT", "HYBRID", "HYBRID_SEQ", "HYBRID_SEL"):
+            alg = "CP_SAT"
+
+        kwargs: Dict[str, Any] = {
+            "start_date": ga_run.start_date,
+            "end_date": ga_run.end_date,
+            "class_ids": class_ids,
+            "algorithm_type": alg,
+            "scheduling_mode": cfg.get("scheduling_mode", "fixed_slot"),
+        }
+        for field in (
+            "time_limit_seconds",
+            "population_size",
+            "generations",
+            "crossover_rate",
+            "mutation_rate",
+            "w_consec",
+            "w_compact",
+            "w_pref",
+            "w_cap",
+            "w_stab",
+            "w_load",
+            "solver_seed",
+            "num_search_workers",
+            "hint_direction",
+            "enable_repair",
+            "enable_adaptive_mutation",
+        ):
+            if field in cfg and cfg[field] is not None:
+                kwargs[field] = cfg[field]
+
+        penalty_map = {
+            "consecutive_limit": "penalty_consecutive_limit",
+            "paired_classes": "penalty_paired_classes",
+            "time_preference": "penalty_time_preference",
+            "room_utilization": "penalty_room_utilization",
+            "preserve_existing": "penalty_preserve_existing",
+        }
+        for src_key, dst_key in penalty_map.items():
+            if src_key in penalties and penalties[src_key] is not None:
+                kwargs[dst_key] = penalties[src_key]
+
+        return GAScheduleRequest(**kwargs)
+
+    def _run_tracked_background(self, run_id: UUID, request: GAScheduleRequest) -> None:
+        try:
+            self.execute_ga_background(run_id, request)
+        finally:
+            with self._active_runs_lock:
+                self._active_threads.pop(run_id, None)
+
+    def submit_local_run(self, run_id: UUID, request: GAScheduleRequest) -> threading.Thread:
+        """Spawn a tracked daemon=False worker thread for a schedule optimization run."""
+        thread = threading.Thread(
+            target=self._run_tracked_background,
+            args=(run_id, request),
+            name=f"ga-run-{str(run_id)[:8]}",
+            daemon=False,
+        )
+        with self._active_runs_lock:
+            self._active_threads[run_id] = thread
+        thread.start()
+        return thread
+
+    def reap_timed_out_runs(self, db: Session) -> Dict[str, int]:
+        """Mark runs stuck past hard timeout or abandoned in pending as failed."""
+        now = datetime.now(timezone.utc)
+        with self._active_runs_lock:
+            active_ids = set(self._active_threads.keys())
+
+        stuck_runs = (
+            db.query(GARun)
+            .filter(
+                GARun.deleted_at.is_(None),
+                GARun.status.in_([GARunStatus.RUNNING, GARunStatus.PENDING]),
+            )
+            .all()
+        )
+        timed_out_running = 0
+        timed_out_pending = 0
+        for run in stuck_runs:
+            status_val = run.status if isinstance(run.status, GARunStatus) else GARunStatus(run.status)
+            if status_val == GARunStatus.RUNNING:
+                ref_time = self._ensure_utc(run.started_at or run.created_at)
+                if ref_time is None:
+                    continue
+                hard_timeout = self._compute_hard_timeout(run)
+                if (now - ref_time).total_seconds() > hard_timeout:
+                    run.status = GARunStatus.FAILED
+                    run.solver_status = "TIMEOUT"
+                    run.completed_at = now
+                    run.error_message = (
+                        f"Tác vụ vượt quá thời gian xử lý tối đa ({int(hard_timeout)}s) "
+                        "và đã tự động dừng."
+                    )
+                    timed_out_running += 1
+            elif status_val == GARunStatus.PENDING and run.id not in active_ids:
+                ref_time = self._ensure_utc(run.created_at)
+                if ref_time is None:
+                    continue
+                if (now - ref_time).total_seconds() > self.PENDING_STALE_SECONDS:
+                    run.status = GARunStatus.FAILED
+                    run.solver_status = "TIMEOUT"
+                    run.completed_at = now
+                    run.error_message = (
+                        "Tác vụ chờ quá 10 phút không có worker nhận xử lý "
+                        "và đã tự động đóng."
+                    )
+                    timed_out_pending += 1
+
+        if timed_out_running or timed_out_pending:
+            db.commit()
+            logger.warning(
+                f"Watchdog reaped timed-out runs: running={timed_out_running}, "
+                f"pending={timed_out_pending}"
+            )
+        return {
+            "timed_out_running": timed_out_running,
+            "timed_out_pending": timed_out_pending,
+        }
+
+    def recover_interrupted_runs(
+        self,
+        db: Session,
+        dispatch_fn: Optional[Callable[[UUID, GAScheduleRequest], Any]] = None,
+    ) -> Dict[str, int]:
+        """
+        Startup recovery hook:
+        - Clear shutdown flag.
+        - Re-queue recent interrupted runs (<= 30m, attempts < 2) and dispatch AFTER commit.
+        - Mark stale/exceeded runs as FAILED with clear reason.
+        """
+        self._shutdown_event.clear()
+        now = datetime.now(timezone.utc)
+        candidates = (
+            db.query(GARun)
+            .filter(
+                GARun.deleted_at.is_(None),
+                GARun.status.in_([GARunStatus.RUNNING, GARunStatus.PENDING]),
+            )
+            .all()
+        )
+        to_dispatch: List[Tuple[UUID, GAScheduleRequest]] = []
+        marked_failed = 0
+
+        for run in candidates:
+            status_val = run.status if isinstance(run.status, GARunStatus) else GARunStatus(run.status)
+            was_running = status_val == GARunStatus.RUNNING
+            ref_time = self._ensure_utc(run.started_at or run.created_at)
+            age_seconds = (now - ref_time).total_seconds() if ref_time else float("inf")
+            cfg = dict(run.config or {})
+            attempts = int(cfg.get("_recovery_attempts", 0) or 0)
+
+            if (
+                dispatch_fn is not None
+                and age_seconds <= self.STARTUP_PICKUP_MAX_AGE_MINUTES * 60
+                and attempts < self.MAX_RECOVERY_ATTEMPTS
+            ):
+                # Clean any partial proposals before re-running
+                db.query(GAScheduleProposal).filter(
+                    GAScheduleProposal.ga_run_id == run.id
+                ).delete(synchronize_session=False)
+                run.status = GARunStatus.PENDING
+                run.started_at = None
+                run.error_message = None
+                cfg["_recovery_attempts"] = attempts + 1
+                run.config = cfg
+                to_dispatch.append((run.id, self._reconstruct_request_from_run(run)))
+            else:
+                run.status = GARunStatus.FAILED
+                run.solver_status = "INTERRUPTED" if was_running else "TIMEOUT"
+                run.completed_at = now
+                run.error_message = (
+                    "Tác vụ bị gián đoạn do máy chủ khởi động lại hoặc vượt quá thời gian xử lý tối đa."
+                    if was_running
+                    else "Tác vụ chờ xử lý đã quá hạn và được tự động đóng khi khởi động máy chủ."
+                )
+                marked_failed += 1
+
+        if to_dispatch or marked_failed:
+            db.commit()
+
+        for rid, req in to_dispatch:
+            try:
+                dispatch_fn(rid, req)
+            except Exception as exc:
+                logger.exception(f"Failed to re-dispatch recovered run {rid}: {exc}")
+
+        logger.info(
+            f"Startup recovery complete: picked_up={len(to_dispatch)}, "
+            f"marked_failed={marked_failed}"
+        )
+        return {"picked_up": len(to_dispatch), "marked_failed": marked_failed}
+
+    def shutdown_active_runs(self, grace_seconds: float = 10.0) -> Dict[str, int]:
+        """Gracefully wait for active solver threads on shutdown; re-queue unfinished ones."""
+        self._shutdown_event.set()
+        with self._active_runs_lock:
+            snapshot = list(self._active_threads.items())
+
+        if not snapshot:
+            return {"joined": 0, "requeued": 0}
+
+        deadline = _time.monotonic() + max(0.0, grace_seconds)
+        joined = 0
+        still_alive: List[UUID] = []
+
+        for rid, thread in snapshot:
+            remaining = max(0.0, deadline - _time.monotonic())
+            thread.join(timeout=remaining)
+            if thread.is_alive():
+                still_alive.append(rid)
+            else:
+                joined += 1
+
+        requeued = 0
+        if still_alive:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            db = SessionLocal()
+            try:
+                runs = (
+                    db.query(GARun)
+                    .filter(
+                        GARun.id.in_(still_alive),
+                        GARun.deleted_at.is_(None),
+                        GARun.status == GARunStatus.RUNNING,
+                    )
+                    .all()
+                )
+                for run in runs:
+                    run.status = GARunStatus.PENDING
+                    run.started_at = None
+                    cfg = dict(run.config or {})
+                    cfg["_interrupted_on_shutdown"] = now_iso
+                    run.config = cfg
+                    requeued += 1
+                if requeued:
+                    db.commit()
+            except Exception as exc:
+                logger.exception(f"Error re-queuing active runs on shutdown: {exc}")
+                db.rollback()
+            finally:
+                db.close()
+
+        logger.info(
+            f"Graceful shutdown complete: joined={joined}, requeued={requeued}"
+        )
+        return {"joined": joined, "requeued": requeued}
+
     # ================================================================
     # RUN GA
     # ================================================================
 
+
+    @staticmethod
+    def _parse_room_unavailability_windows(raw_slots: Any) -> List[UnavailabilityWindow]:
+        """Convert Room.unavailable_slots JSONB rules into CSOP UnavailabilityWindow objects."""
+        if not raw_slots:
+            return []
+        if isinstance(raw_slots, str):
+            try:
+                raw_slots = json.loads(raw_slots)
+            except Exception:
+                return []
+        if not isinstance(raw_slots, list):
+            return []
+
+        windows: List[UnavailabilityWindow] = []
+        for entry in raw_slots:
+            if not isinstance(entry, dict):
+                continue
+            specific_dt: Optional[date] = None
+            day_idx: Optional[int] = None
+
+            raw_date = entry.get("date") or entry.get("unavailable_date")
+            if raw_date:
+                try:
+                    specific_dt = (
+                        raw_date
+                        if isinstance(raw_date, date)
+                        else date.fromisoformat(str(raw_date))
+                    )
+                except ValueError:
+                    continue
+            elif entry.get("day"):
+                day_idx = DAY_NAME_TO_INDEX.get(str(entry["day"]).strip().lower())
+                if day_idx is None:
+                    continue
+            elif entry.get("day_of_week") is not None:
+                try:
+                    candidate = int(entry["day_of_week"])
+                    if 0 <= candidate <= 6:
+                        day_idx = candidate
+                except (TypeError, ValueError):
+                    continue
+
+            if specific_dt is None and day_idx is None:
+                continue
+
+            raw_blocked = entry.get("slots")
+            blocked_slots = [int(s) for s in raw_blocked] if isinstance(raw_blocked, list) and raw_blocked else None
+            start_min = int(entry["start_minute"]) if entry.get("start_minute") is not None else None
+            end_min = int(entry["end_minute"]) if entry.get("end_minute") is not None else None
+
+            windows.append(
+                UnavailabilityWindow(
+                    specific_date=specific_dt,
+                    day_of_week=day_idx,
+                    start_minute=start_min,
+                    end_minute=end_min,
+                    blocked_slots=blocked_slots,
+                    reason=entry.get("reason"),
+                )
+            )
+        return windows
+
+    @staticmethod
+    def _extract_solver_telemetry(
+        csop_res: Any,
+    ) -> Tuple[Dict[str, float], List[Dict[str, Any]], Dict[str, Any]]:
+        """Extract room utilization metrics, convergence trace, and diagnostics from SolverResult."""
+        room_metrics = {
+            "a_room": round(float(getattr(csop_res, "a_room", 0.0) or 0.0), 6),
+            "u_room": round(float(getattr(csop_res, "u_room", 0.0) or 0.0), 6),
+            "f_room": round(float(getattr(csop_res, "f_room", 0.0) or 0.0), 6),
+        }
+        trace = list(getattr(csop_res, "trace", None) or [])
+        telemetry: Dict[str, Any] = {
+            "ga_stop_reason": getattr(csop_res, "ga_stop_reason", None),
+            "hint_used": getattr(csop_res, "hint_used", None),
+            "unused_time_s": round(float(getattr(csop_res, "unused_time_s", 0.0) or 0.0), 6),
+            "rho_free_mean": getattr(csop_res, "rho_free_mean", None),
+            "rho_free_min": getattr(csop_res, "rho_free_min", None),
+            "rho_free_max": getattr(csop_res, "rho_free_max", None),
+            "model_build_s": getattr(csop_res, "model_build_s", None),
+            "n_bool_vars": getattr(csop_res, "n_bool_vars", None),
+            "n_intervals": getattr(csop_res, "n_intervals", None),
+            "z_ga_init": getattr(csop_res, "z_ga_init", None),
+            "z_cpsat": getattr(csop_res, "z_cpsat", None),
+            "ortools_version": getattr(csop_res, "ortools_version", None),
+            "num_search_workers": getattr(csop_res, "num_search_workers", None),
+            "population_updated_by_cpsat": bool(getattr(csop_res, "population_updated_by_cpsat", False)),
+            "callback_eval_s": getattr(csop_res, "callback_eval_s", None),
+            "sel_calls": list(getattr(csop_res, "sel_calls", None) or []),
+            "hard_violation_details": list(getattr(csop_res, "hard_violation_details", None) or []),
+        }
+        return room_metrics, trace, telemetry
 
     @staticmethod
     def _build_input_snapshot(
@@ -92,7 +492,10 @@ class GAScheduleService:
         class_ids: Optional[List[UUID]] = None,
     ) -> Tuple[Dict[str, Any], str]:
         """Build deterministic input snapshot & SHA-256 version hash for STALE_INPUT detection."""
-        q_cls = db.query(Class).filter(Class.deleted_at.is_(None), Class.status.in_(["scheduled", "active", "open", "ongoing"]))
+        q_cls = db.query(Class).filter(
+            Class.deleted_at.is_(None),
+            Class.status.in_(SCHEDULABLE_CLASS_STATUSES),
+        )
         if class_ids:
             q_cls = q_cls.filter(Class.id.in_(class_ids))
         cls_rows = q_cls.order_by(Class.id).all()
@@ -118,6 +521,7 @@ class GAScheduleService:
                     "capacity": r.capacity,
                     "status": r.status.value if hasattr(r.status, "value") else str(r.status),
                     "changeover_buffer_minutes": getattr(r, "changeover_buffer_minutes", 0),
+                    "unavailable_slots": getattr(r, "unavailable_slots", None) or [],
                 }
                 for r in room_rows
             ],
@@ -160,12 +564,25 @@ class GAScheduleService:
         # 1. Create GARun record (status=pending)
         config_dict = {
             "algorithm_type": request.algorithm_type,
+            "scheduling_mode": request.scheduling_mode,
+            "time_limit_seconds": request.time_limit_seconds,
             "population_size": request.population_size,
             "generations": request.generations,
             "crossover_rate": request.crossover_rate,
             "mutation_rate": request.mutation_rate,
             "elitism_count": 5,
             "tournament_size": 5,
+            "w_consec": request.w_consec,
+            "w_compact": request.w_compact,
+            "w_pref": request.w_pref,
+            "w_cap": request.w_cap,
+            "w_stab": request.w_stab,
+            "w_load": request.w_load,
+            "solver_seed": request.solver_seed,
+            "num_search_workers": request.num_search_workers,
+            "hint_direction": request.hint_direction,
+            "enable_repair": request.enable_repair,
+            "enable_adaptive_mutation": request.enable_adaptive_mutation,
             "penalties": {
                 "consecutive_limit": request.penalty_consecutive_limit,
                 "paired_classes": request.penalty_paired_classes,
@@ -173,6 +590,16 @@ class GAScheduleService:
                 "room_utilization": request.penalty_room_utilization,
                 "preserve_existing": request.penalty_preserve_existing,
             },
+            "class_preferences": (
+                [p.model_dump(mode="json") for p in request.class_preferences]
+                if request.class_preferences
+                else None
+            ),
+            "class_unavailabilities": (
+                [u.model_dump(mode="json") for u in request.class_unavailabilities]
+                if request.class_unavailabilities
+                else None
+            ),
         }
 
         try:
@@ -223,6 +650,15 @@ class GAScheduleService:
                 logger.error(f"GA run {run_id} not found for background execution")
                 return
 
+            if ga_run.deleted_at is not None:
+                logger.info(f"GA run {run_id} was deleted before execution; skipping")
+                return
+
+            cur_status = ga_run.status if isinstance(ga_run.status, GARunStatus) else GARunStatus(ga_run.status)
+            if cur_status in (GARunStatus.COMPLETED, GARunStatus.APPLIED, GARunStatus.FAILED):
+                logger.info(f"GA run {run_id} already in terminal state {cur_status.value}; skipping")
+                return
+
             # Mark as running
             ga_run.status = GARunStatus.RUNNING
             ga_run.started_at = datetime.now(timezone.utc)
@@ -258,6 +694,8 @@ class GAScheduleService:
                         csop_classes, csop_rooms, csop_teachers, op_hours, sched_config, date_range
                     )
 
+                room_metrics, conv_trace, solver_telemetry = self._extract_solver_telemetry(csop_res)
+
                 # Handle non-feasible / unknown outcomes without publishing proposals
                 if csop_res.solver_status == "NO_FEASIBLE":
                     ga_run.status = GARunStatus.NO_FEASIBLE
@@ -267,6 +705,9 @@ class GAScheduleService:
                     ga_run.best_fitness = -csop_res.objective_z
                     ga_run.generations_run = csop_res.generations_run
                     ga_run.penalty_breakdown = csop_res.penalty_breakdown.to_dict()
+                    ga_run.room_metrics = room_metrics
+                    ga_run.convergence_trace = conv_trace
+                    ga_run.solver_telemetry = solver_telemetry
                     ga_run.runtime_total = csop_res.runtime_total
                     ga_run.runtime_ga = csop_res.runtime_ga
                     ga_run.runtime_cpsat = csop_res.runtime_cpsat
@@ -281,6 +722,9 @@ class GAScheduleService:
                 if csop_res.solver_status in ("INFEASIBLE", "UNKNOWN") or not csop_res.assignments:
                     ga_run.status = GARunStatus.FAILED
                     ga_run.solver_status = csop_res.solver_status
+                    ga_run.room_metrics = room_metrics
+                    ga_run.convergence_trace = conv_trace
+                    ga_run.solver_telemetry = solver_telemetry
                     ga_run.runtime_total = csop_res.runtime_total
                     ga_run.runtime_ga = csop_res.runtime_ga
                     ga_run.runtime_cpsat = csop_res.runtime_cpsat
@@ -295,7 +739,16 @@ class GAScheduleService:
                     logger.warning(f"Run {run_id} ended with {csop_res.solver_status}")
                     return
 
-                # Persist feasible/optimal proposals
+                # Persist feasible/optimal proposals (guard against deletion/reaping during solve)
+                bg_db.refresh(ga_run)
+                if ga_run.deleted_at is not None:
+                    logger.info(f"GA run {run_id} deleted while solving; discarding proposals")
+                    return
+                latest_status = ga_run.status if isinstance(ga_run.status, GARunStatus) else GARunStatus(ga_run.status)
+                if latest_status in (GARunStatus.COMPLETED, GARunStatus.APPLIED, GARunStatus.FAILED):
+                    logger.info(f"GA run {run_id} changed to {latest_status.value} while solving; skipping write")
+                    return
+
                 for a in csop_res.assignments:
                     proposal = GAScheduleProposal(
                         ga_run_id=run_id,
@@ -320,6 +773,9 @@ class GAScheduleService:
                 ga_run.soft_score = round(csop_res.objective_z, 4)
                 ga_run.generations_run = csop_res.generations_run
                 ga_run.penalty_breakdown = csop_res.penalty_breakdown.to_dict()
+                ga_run.room_metrics = room_metrics
+                ga_run.convergence_trace = conv_trace
+                ga_run.solver_telemetry = solver_telemetry
                 ga_run.runtime_total = csop_res.runtime_total
                 ga_run.runtime_ga = csop_res.runtime_ga
                 ga_run.runtime_cpsat = csop_res.runtime_cpsat
@@ -335,6 +791,7 @@ class GAScheduleService:
                         "classes_scheduled": len({a.class_id for a in csop_res.assignments}),
                         "teachers_scheduled": len({a.teacher_id for a in csop_res.assignments}),
                         "rooms_used": len({a.room_id for a in csop_res.assignments}),
+                        **room_metrics,
                     },
                 }
 
@@ -351,10 +808,20 @@ class GAScheduleService:
 
             except Exception as e:
                 logger.exception(f"GA run {run_id} failed: {e}")
-                ga_run.status = GARunStatus.FAILED
-                ga_run.error_message = str(e)
-                ga_run.completed_at = datetime.now(timezone.utc)
-                bg_db.commit()
+                bg_db.rollback()
+                refreshed = bg_db.query(GARun).filter(GARun.id == run_id).first()
+                if refreshed and refreshed.deleted_at is None:
+                    if self._shutdown_event.is_set():
+                        refreshed.status = GARunStatus.PENDING
+                        refreshed.started_at = None
+                        cfg = dict(refreshed.config or {})
+                        cfg["_interrupted_on_shutdown"] = datetime.now(timezone.utc).isoformat()
+                        refreshed.config = cfg
+                    else:
+                        refreshed.status = GARunStatus.FAILED
+                        refreshed.error_message = str(e)
+                        refreshed.completed_at = datetime.now(timezone.utc)
+                    bg_db.commit()
 
         except Exception as e:
             logger.exception(f"GA background task critical error: {e}")
@@ -371,21 +838,41 @@ class GAScheduleService:
         if not ga_run:
             raise HTTPException(404, "GA run not found")
 
-        # Load proposals with relationships
+        # Load proposals (exclude soft-deleted)
         proposals = (
             db.query(GAScheduleProposal)
-            .filter(GAScheduleProposal.ga_run_id == run_id)
+            .filter(
+                GAScheduleProposal.ga_run_id == run_id,
+                GAScheduleProposal.deleted_at.is_(None),
+            )
             .all()
+        )
+
+        # Bulk-load related classes, teachers, rooms (max 3 queries instead of 3*N)
+        class_ids = {p.class_id for p in proposals if p.class_id}
+        teacher_ids = {p.teacher_id for p in proposals if p.teacher_id}
+        room_ids = {p.room_id for p in proposals if p.room_id}
+
+        classes_by_id = (
+            {c.id: c for c in db.query(Class).filter(Class.id.in_(class_ids)).all()}
+            if class_ids else {}
+        )
+        teachers_by_id = (
+            {u.id: u for u in db.query(User).filter(User.id.in_(teacher_ids)).all()}
+            if teacher_ids else {}
+        )
+        rooms_by_id = (
+            {r.id: r for r in db.query(Room).filter(Room.id.in_(room_ids)).all()}
+            if room_ids else {}
         )
 
         # Build session proposals with names
         sessions = []
         conflicts = []
         for p in proposals:
-            # Get names via relationships
-            cls = db.query(Class).filter(Class.id == p.class_id).first()
-            teacher = db.query(User).filter(User.id == p.teacher_id).first()
-            room = db.query(Room).filter(Room.id == p.room_id).first() if p.room_id else None
+            cls = classes_by_id.get(p.class_id)
+            teacher = teachers_by_id.get(p.teacher_id)
+            room = rooms_by_id.get(p.room_id) if p.room_id else None
 
             session_item = GASessionProposal(
                 id=p.id,
@@ -432,6 +919,7 @@ class GAScheduleService:
             status=status_str,
             review_status=review_status,
             algorithm_type=algorithm_type,
+            class_ids=[UUID(str(c)) for c in ga_run.class_ids] if ga_run.class_ids else None,
             best_fitness=ga_run.best_fitness,
             hard_violations=ga_run.hard_violations,
             soft_score=ga_run.soft_score,
@@ -446,6 +934,9 @@ class GAScheduleService:
             error_message=ga_run.error_message,
             solver_status=ga_run.solver_status if isinstance(getattr(ga_run, "solver_status", None), str) else None,
             penalty_breakdown=ga_run.penalty_breakdown if isinstance(getattr(ga_run, "penalty_breakdown", None), dict) else None,
+            room_metrics=ga_run.room_metrics if isinstance(getattr(ga_run, "room_metrics", None), dict) else None,
+            convergence_trace=ga_run.convergence_trace if isinstance(getattr(ga_run, "convergence_trace", None), list) else None,
+            solver_telemetry=ga_run.solver_telemetry if isinstance(getattr(ga_run, "solver_telemetry", None), dict) else None,
             runtime_ga=ga_run.runtime_ga if isinstance(getattr(ga_run, "runtime_ga", None), (int, float)) else None,
             runtime_cpsat=ga_run.runtime_cpsat if isinstance(getattr(ga_run, "runtime_cpsat", None), (int, float)) else None,
             time_to_first_feasible=ga_run.time_to_first_feasible if isinstance(getattr(ga_run, "time_to_first_feasible", None), (int, float)) else None,
@@ -494,6 +985,12 @@ class GAScheduleService:
             if r.config:
                 algorithm_type = r.config.get("algorithm_type")
 
+            runtime_val = (
+                r.runtime_total
+                if isinstance(getattr(r, "runtime_total", None), (int, float))
+                else (r.config.get("runtime") if r.config else None)
+            )
+
             items.append(GARunResponse(
                 run_id=r.id,
                 status=status_str,
@@ -511,7 +1008,15 @@ class GAScheduleService:
                 completed_at=r.completed_at,
                 created_at=r.created_at,
                 error_message=r.error_message,
-                runtime=r.config.get("runtime") if r.config else None,
+                runtime=runtime_val,
+                solver_status=r.solver_status if isinstance(getattr(r, "solver_status", None), str) else None,
+                penalty_breakdown=r.penalty_breakdown if isinstance(getattr(r, "penalty_breakdown", None), dict) else None,
+                room_metrics=r.room_metrics if isinstance(getattr(r, "room_metrics", None), dict) else None,
+                runtime_ga=r.runtime_ga if isinstance(getattr(r, "runtime_ga", None), (int, float)) else None,
+                runtime_cpsat=r.runtime_cpsat if isinstance(getattr(r, "runtime_cpsat", None), (int, float)) else None,
+                time_to_first_feasible=r.time_to_first_feasible if isinstance(getattr(r, "time_to_first_feasible", None), (int, float)) else None,
+                optimality_gap=r.optimality_gap if isinstance(getattr(r, "optimality_gap", None), (int, float)) else None,
+                cpsat_call_count=r.cpsat_call_count if isinstance(getattr(r, "cpsat_call_count", None), int) else None,
             ))
 
         return PaginationResponse(
@@ -528,7 +1033,13 @@ class GAScheduleService:
     # APPLY PROPOSAL
     # ================================================================
 
-    def apply_ga_proposal(self, db: Session, run_id: UUID) -> GAApplyResponse:
+    def apply_ga_proposal(
+        self,
+        db: Session,
+        run_id: UUID,
+        background_tasks: Optional[Any] = None,
+        actor_id: Optional[UUID] = None,
+    ) -> GAApplyResponse:
         """
         Admin confirms: apply GA proposal into real ClassSession records.
 
@@ -683,11 +1194,41 @@ class GAScheduleService:
             # Update classes.preferred_slots with the new weekly pattern
             self._update_class_preferred_slots(db, proposals)
 
+            # Build plain notification payloads before commit (single bulk Class lookup via repo)
+            classes_for_noti = schedule_apply_repository.get_class_names(db, class_ids)
+            noti_payloads = [
+                {
+                    "class_id": s.class_id,
+                    "class_name": classes_for_noti.get(s.class_id, "Unknown"),
+                    "teacher_id": s.teacher_id,
+                    "session_date": s.session_date,
+                    "start_time": s.start_time,
+                    "end_time": s.end_time,
+                }
+                for s in created_sessions
+            ]
+
+            audit_service.log(
+                db=db,
+                action=AuditAction.CREATE,
+                table_name="ga_runs",
+                record_id=run_id,
+                user_id=actor_id,
+                new_values={
+                    "status": "applied",
+                    "created_sessions": len(created_sessions),
+                    "class_count": len(class_ids),
+                },
+            )
+
             db.flush()
             db.commit()
 
-            # Send notifications in a separate session to avoid blocking
-            self._send_apply_notifications(created_sessions)
+            # Send notifications asynchronously when FastAPI BackgroundTasks is available
+            if background_tasks is not None:
+                background_tasks.add_task(self._send_apply_notifications, noti_payloads)
+            else:
+                self._send_apply_notifications(noti_payloads)
 
             return GAApplyResponse(
                 success=True,
@@ -710,51 +1251,69 @@ class GAScheduleService:
         noti_db = SessionLocal()
         try:
             students_cache: Dict[UUID, list] = {}
+            class_name_cache: Dict[UUID, str] = {}
 
             for session in created_sessions:
-                # Notify teacher
-                cls = noti_db.query(Class).filter(Class.id == session.class_id).first()
-                class_name = cls.name if cls else "Unknown"
+                if isinstance(session, dict):
+                    class_id = session["class_id"]
+                    class_name = session.get("class_name")
+                    teacher_id = session["teacher_id"]
+                    session_date = session["session_date"]
+                    start_time = session["start_time"]
+                    end_time = session["end_time"]
+                else:
+                    class_id = session.class_id
+                    class_name = None
+                    teacher_id = session.teacher_id
+                    session_date = session.session_date
+                    start_time = session.start_time
+                    end_time = session.end_time
+
+                if not class_name:
+                    if class_id not in class_name_cache:
+                        cls = noti_db.query(Class).filter(Class.id == class_id).first()
+                        class_name_cache[class_id] = cls.name if cls else "Unknown"
+                    class_name = class_name_cache[class_id]
 
                 teacher_noti = NotificationCreate(
-                    user_id=session.teacher_id,
+                    user_id=teacher_id,
                     title="Lịch dạy mới đã được xếp (GA)",
                     content=(
                         f"Bạn có buổi dạy lớp {class_name} "
-                        f"vào {session.session_date} "
-                        f"{session.start_time}-{session.end_time}"
+                        f"vào {session_date} "
+                        f"{start_time}-{end_time}"
                     ),
                     notification_type=NotificationType.SCHEDULE_CHANGE,
                     priority=NotificationPriority.NORMAL,
-                    action_url="",
+                    action_url="/teacher/schedule",
                 )
                 notification_service.send_notification_sync(db=noti_db, noti_info=teacher_noti)
 
                 # Notify students
-                if session.class_id not in students_cache:
-                    students_cache[session.class_id] = (
+                if class_id not in students_cache:
+                    students_cache[class_id] = (
                         noti_db.query(User)
                         .join(ClassEnrollment, ClassEnrollment.student_id == User.id)
                         .filter(
-                            ClassEnrollment.class_id == session.class_id,
+                            ClassEnrollment.class_id == class_id,
                             User.deleted_at.is_(None),
                             ClassEnrollment.deleted_at.is_(None),
                         )
                         .all()
                     )
 
-                for student in students_cache[session.class_id]:
+                for student in students_cache[class_id]:
                     student_noti = NotificationCreate(
                         user_id=student.id,
                         title="Lịch học mới (GA)",
                         content=(
                             f"Lớp {class_name} có buổi học "
-                            f"vào {session.session_date} "
-                            f"{session.start_time}-{session.end_time}"
+                            f"vào {session_date} "
+                            f"{start_time}-{end_time}"
                         ),
                         notification_type=NotificationType.SCHEDULE_CHANGE,
                         priority=NotificationPriority.NORMAL,
-                        action_url="",
+                        action_url="/student/class",
                     )
                     notification_service.send_notification_sync(db=noti_db, noti_info=student_noti)
 
@@ -794,6 +1353,310 @@ class GAScheduleService:
         db.commit()
 
         return {"success": True, "message": f"Đã xóa GA run {run_id}"}
+
+    # ================================================================
+    # PRE-FLIGHT VALIDATION & MANUAL PROPOSAL PATCH
+    # ================================================================
+
+    def preflight_schedule(
+        self,
+        db: Session,
+        request: SchedulePreflightRequest,
+    ) -> SchedulePreflightResponse:
+        """Validate CSOP HC9 quotas, room capacity, and probe CP-SAT model size before launch."""
+        temp_req = GAScheduleRequest(
+            start_date=request.start_date,
+            end_date=request.end_date,
+            class_ids=request.class_ids,
+            scheduling_mode=request.scheduling_mode,
+            class_unavailabilities=request.class_unavailabilities,
+        )
+        csop_classes, csop_rooms, csop_teachers, op_hours, sched_config = (
+            self._load_csop_inputs(db, temp_req)
+        )
+        date_range = (request.start_date, request.end_date)
+        all_dates = _build_date_list(date_range)
+
+        classes_by_id = {c.class_id: c for c in csop_classes}
+        teachers_by_id = {t.teacher_id: t for t in csop_teachers}
+
+        reqs = _session_requirements(classes_by_id, all_dates) if csop_classes else []
+        total_sessions_by_class: Dict[UUID, int] = {}
+        for cid, _ in reqs:
+            total_sessions_by_class[cid] = total_sessions_by_class.get(cid, 0) + 1
+
+        hc9_errors: List[str] = []
+        weak_quota_ids: List[UUID] = []
+        warnings: List[str] = []
+
+        if not csop_classes:
+            warnings.append("Không tìm thấy lớp học nào khả dụng để xếp lịch.")
+        if not csop_rooms:
+            warnings.append("Không có phòng học khả dụng (status=available).")
+
+        if csop_classes and csop_rooms:
+            max_cap = max(r.capacity for r in csop_rooms)
+            for c in csop_classes:
+                if c.current_students > max_cap:
+                    hc9_errors.append(
+                        f"Lớp {c.class_name} có {c.current_students} HV vượt sức chứa phòng lớn nhất ({max_cap})."
+                    )
+
+        if csop_classes:
+            quota_errs, weak_quota_ids = validate_hc9_input_data(
+                classes_by_id, teachers_by_id, total_sessions_by_class
+            )
+            hc9_errors.extend(quota_errs)
+            for wid in weak_quota_ids:
+                cls_obj = classes_by_id.get(wid)
+                label = cls_obj.class_name if cls_obj else str(wid)
+                warnings.append(
+                    f"Lớp {label} có quota HC9 tối thiểu bằng 0 (ràng buộc yếu, nên kiểm tra lại nếu cần phân bổ bắt buộc)."
+                )
+
+        model_size: Dict[str, Any] = {}
+        if csop_classes and csop_rooms:
+            try:
+                model_size = CPSATScheduleSolver.from_csop(
+                    csop_classes,
+                    csop_rooms,
+                    csop_teachers,
+                    op_hours,
+                    sched_config,
+                    date_range,
+                ).probe_model_size()
+            except Exception as probe_err:
+                logger.warning(f"probe_model_size skipped during preflight: {probe_err}")
+                warnings.append(f"Không thể ước lượng kích thước mô hình CP-SAT: {probe_err}")
+
+        valid = bool(csop_classes) and bool(csop_rooms) and len(hc9_errors) == 0
+        return SchedulePreflightResponse(
+            valid=valid,
+            hc9_errors=hc9_errors,
+            weak_quota_class_ids=weak_quota_ids,
+            class_count=len(csop_classes),
+            room_count=len(csop_rooms),
+            teacher_count=len(csop_teachers),
+            total_sessions=len(reqs),
+            model_size=model_size,
+            warnings=warnings,
+        )
+
+    def patch_proposal(
+        self,
+        db: Session,
+        run_id: UUID,
+        proposal_id: UUID,
+        patch_data: ProposalPatchRequest,
+    ) -> ProposalPatchResponse:
+        """Manually adjust one proposal session inside a completed run and re-validate HC1-HC9."""
+        ga_run = (
+            db.query(GARun)
+            .filter(GARun.id == run_id, GARun.deleted_at.is_(None))
+            .first()
+        )
+        if not ga_run:
+            raise HTTPException(404, "GA run not found")
+
+        status_val = ga_run.status if isinstance(ga_run.status, GARunStatus) else GARunStatus(ga_run.status)
+        if status_val != GARunStatus.COMPLETED:
+            raise HTTPException(
+                409,
+                f"Chỉ có thể chỉnh sửa đề xuất khi run ở trạng thái 'completed'. Trạng thái hiện tại: {status_val.value}",
+            )
+
+        proposal = (
+            db.query(GAScheduleProposal)
+            .filter(
+                GAScheduleProposal.id == proposal_id,
+                GAScheduleProposal.ga_run_id == run_id,
+                GAScheduleProposal.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if not proposal:
+            raise HTTPException(404, "Proposal session not found")
+
+        if patch_data.room_id is not None and patch_data.room_id != proposal.room_id:
+            room_exists = (
+                db.query(Room)
+                .filter(Room.id == patch_data.room_id, Room.deleted_at.is_(None))
+                .first()
+            )
+            if not room_exists:
+                raise HTTPException(404, "Room not found")
+            proposal.room_id = patch_data.room_id
+
+        if patch_data.teacher_id is not None and patch_data.teacher_id != proposal.teacher_id:
+            teacher_exists = (
+                db.query(User)
+                .filter(User.id == patch_data.teacher_id, User.deleted_at.is_(None))
+                .first()
+            )
+            if not teacher_exists:
+                raise HTTPException(404, "Teacher not found")
+            proposal.teacher_id = patch_data.teacher_id
+
+        if patch_data.session_date is not None:
+            proposal.session_date = patch_data.session_date
+
+        slot_map = {ts.slot_number: ts for ts in SYSTEM_TIME_SLOTS}
+        if patch_data.time_slots is not None:
+            if not patch_data.time_slots or any(s not in slot_map for s in patch_data.time_slots):
+                raise HTTPException(400, "time_slots phải gồm các ca hợp lệ từ 1 đến 6")
+            ordered_slots = sorted(set(patch_data.time_slots))
+            proposal.time_slots = ordered_slots
+            if patch_data.start_time is None and patch_data.end_time is None:
+                proposal.start_time = slot_map[ordered_slots[0]].start_time
+                proposal.end_time = slot_map[ordered_slots[-1]].end_time
+
+        if patch_data.start_time is not None:
+            proposal.start_time = patch_data.start_time
+        if patch_data.end_time is not None:
+            proposal.end_time = patch_data.end_time
+
+        if proposal.start_time >= proposal.end_time:
+            raise HTTPException(400, "start_time phải nhỏ hơn end_time")
+
+        db.flush()
+
+        # Reload all active proposals for full HC1-HC9 + soft + room metrics recomputation
+        all_proposals = (
+            db.query(GAScheduleProposal)
+            .filter(
+                GAScheduleProposal.ga_run_id == run_id,
+                GAScheduleProposal.deleted_at.is_(None),
+            )
+            .order_by(GAScheduleProposal.session_date, GAScheduleProposal.start_time)
+            .all()
+        )
+
+        cfg_raw = dict(ga_run.config or {})
+        temp_req = GAScheduleRequest(
+            start_date=ga_run.start_date,
+            end_date=ga_run.end_date,
+            class_ids=[UUID(str(c)) for c in ga_run.class_ids] if ga_run.class_ids else None,
+            scheduling_mode=cfg_raw.get("scheduling_mode", "fixed_slot"),
+            w_consec=cfg_raw.get("w_consec"),
+            w_compact=cfg_raw.get("w_compact"),
+            w_pref=cfg_raw.get("w_pref"),
+            w_cap=cfg_raw.get("w_cap"),
+            w_stab=float(cfg_raw.get("w_stab") or 0.0),
+            w_load=float(cfg_raw.get("w_load") or 0.0),
+        )
+        csop_classes, csop_rooms, csop_teachers, op_hours, sched_config = (
+            self._load_csop_inputs(db, temp_req)
+        )
+        classes_by_id = {c.class_id: c for c in csop_classes}
+        rooms_by_id = {r.room_id: r for r in csop_rooms}
+        teachers_by_id = {t.teacher_id: t for t in csop_teachers}
+        date_range = (ga_run.start_date, ga_run.end_date)
+
+        session_idx_counter: Dict[UUID, int] = {}
+        assignments: List[SessionAssignment] = []
+        for p in all_proposals:
+            s_idx = session_idx_counter.get(p.class_id, 0)
+            session_idx_counter[p.class_id] = s_idx + 1
+            assignments.append(
+                SessionAssignment(
+                    class_id=p.class_id,
+                    session_index=s_idx,
+                    teacher_id=p.teacher_id,
+                    session_date=p.session_date,
+                    start_minute=time_to_minutes(p.start_time),
+                    end_minute=time_to_minutes(p.end_time),
+                    room_id=p.room_id,
+                    time_slots=list(p.time_slots or []),
+                    lesson_topic=p.lesson_topic,
+                )
+            )
+
+        hard_count, violations = validate_hard_constraints(
+            assignments, teachers_by_id, rooms_by_id, classes_by_id, op_hours, date_range
+        )
+        bd = evaluate_soft_objective(
+            assignments, teachers_by_id, rooms_by_id, classes_by_id, sched_config, op_hours
+        )
+        rm_raw = evaluate_room_metrics(
+            assignments, rooms_by_id, classes_by_id, op_hours, date_range
+        )
+        room_metrics = {
+            "a_room": round(float(rm_raw.get("A_room", 0.0)), 6),
+            "u_room": round(float(rm_raw.get("U_room", 0.0)), 6),
+            "f_room": round(float(rm_raw.get("F_room", 0.0)), 6),
+        }
+
+        # Reset conflict flags then mark proposals referenced by violations
+        for p in all_proposals:
+            p.is_conflict = False
+            p.conflict_details = None
+
+        for v in violations:
+            v_cid = v.get("class_id")
+            v_rid = v.get("room_id")
+            v_tid = v.get("teacher_id")
+            v_date = v.get("session_date")
+            reason = v.get("message") or v.get("reason") or v.get("constraint", "Hard constraint violation")
+            for p in all_proposals:
+                match_date = (v_date is None) or (str(p.session_date) == str(v_date))
+                match_entity = (
+                    (v_cid and str(p.class_id) == str(v_cid))
+                    or (v_rid and p.room_id and str(p.room_id) == str(v_rid))
+                    or (v_tid and str(p.teacher_id) == str(v_tid))
+                )
+                if match_date and match_entity and not p.is_conflict:
+                    p.is_conflict = True
+                    p.conflict_details = {
+                        "type": str(v.get("constraint", "hard_violation")).lower(),
+                        "reason": str(reason),
+                    }
+
+        conflict_count = sum(1 for p in all_proposals if p.is_conflict)
+        ga_run.hard_violations = hard_count
+        ga_run.soft_score = round(bd.z_total, 4)
+        ga_run.best_fitness = -bd.z_total
+        ga_run.penalty_breakdown = bd.to_dict()
+        ga_run.room_metrics = room_metrics
+        summary = dict(ga_run.result_summary or {})
+        summary["conflict_count"] = conflict_count
+        ga_run.result_summary = summary
+
+        telemetry = dict(ga_run.solver_telemetry or {})
+        telemetry["hard_violation_details"] = violations
+        ga_run.solver_telemetry = telemetry
+
+        db.commit()
+        db.refresh(proposal)
+
+        cls_row = db.query(Class).filter(Class.id == proposal.class_id).first()
+        teacher_row = db.query(User).filter(User.id == proposal.teacher_id).first()
+        room_row = db.query(Room).filter(Room.id == proposal.room_id).first() if proposal.room_id else None
+
+        proposal_resp = GASessionProposal(
+            id=proposal.id,
+            class_id=proposal.class_id,
+            class_name=cls_row.name if cls_row else "Unknown",
+            teacher_id=proposal.teacher_id,
+            teacher_name=f"{teacher_row.first_name} {teacher_row.last_name}" if teacher_row else "Unknown",
+            room_id=proposal.room_id,
+            room_name=room_row.name if room_row else None,
+            session_date=proposal.session_date,
+            time_slots=proposal.time_slots,
+            start_time=proposal.start_time,
+            end_time=proposal.end_time,
+            lesson_topic=proposal.lesson_topic,
+            is_conflict=proposal.is_conflict,
+            conflict_details=proposal.conflict_details,
+        )
+
+        return ProposalPatchResponse(
+            proposal=proposal_resp,
+            hard_violations=hard_count,
+            soft_score=ga_run.soft_score,
+            penalty_breakdown=ga_run.penalty_breakdown,
+            room_metrics=room_metrics,
+            conflict_count=conflict_count,
+        )
 
     # ================================================================
     # TEACHER UNAVAILABILITY CRUD
@@ -893,9 +1756,9 @@ class GAScheduleService:
             TeacherInput, UnavailabilityWindow, time_to_minutes,
         )
 
-        # 1. Load active classes
+        # 1. Load schedulable classes
         query = db.query(Class).filter(
-            Class.status == "active",
+            Class.status.in_(SCHEDULABLE_CLASS_STATUSES),
             Class.deleted_at.is_(None),
         )
         if request.class_ids:
@@ -991,6 +1854,9 @@ class GAScheduleService:
                 equipment=list(r.equipment or []),
                 changeover_buffer_minutes=int(getattr(r, "changeover_buffer_minutes", 0) or 0),
                 status=r.status.value if hasattr(r.status, "value") else str(r.status),
+                unavailability_windows=self._parse_room_unavailability_windows(
+                    getattr(r, "unavailable_slots", None)
+                ),
             )
             for r in rooms_db
         ]
@@ -1036,19 +1902,88 @@ class GAScheduleService:
         op_hours = OperatingHoursConfig(
             open_minute=min((s[0] for s in fixed_slots.values()), default=8 * 60),
             close_minute=max((s[1] for s in fixed_slots.values()), default=21 * 60 + 30),
-            break_windows=[] if getattr(request, "scheduling_mode", "fixed_slot") == "fixed_slot" else [(11 * 60 + 30, 13 * 60 + 30)],
+            break_windows=[] if getattr(request, "scheduling_mode", "fixed_slot") == "fixed_slot" else [(11 * 60 + 30, 13 * 60)],
             scheduling_mode=getattr(request, "scheduling_mode", "fixed_slot"),
             fixed_slots=fixed_slots,
         )
+
+        fields_set = getattr(request, "model_fields_set", set()) or set()
+        w_consec = (
+            request.w_consec
+            if request.w_consec is not None
+            else (
+                request.penalty_consecutive_limit
+                if "penalty_consecutive_limit" in fields_set
+                else 10.0
+            )
+        )
+        w_compact = request.w_compact if request.w_compact is not None else 8.0
+        w_pref = (
+            request.w_pref
+            if request.w_pref is not None
+            else (
+                request.penalty_time_preference
+                if "penalty_time_preference" in fields_set
+                else 5.0
+            )
+        )
+        w_cap = (
+            request.w_cap
+            if request.w_cap is not None
+            else (
+                request.penalty_room_utilization
+                if "penalty_room_utilization" in fields_set
+                else 3.0
+            )
+        )
+
+        if getattr(request, "paired_class_ids", None):
+            logger.warning(
+                "paired_class_ids received (%d pairs) but CSOP solver optimizes Z_core "
+                "(P_consec/P_compact/P_pref/P_cap) and does not currently enforce paired_class_ids.",
+                len(request.paired_class_ids),
+            )
+
+        baseline_assignments: List[Dict[str, Any]] = []
+        w_stab = float(getattr(request, "w_stab", 0.0) or 0.0)
+        if w_stab > 0:
+            q_base = db.query(ClassSession).filter(
+                ClassSession.session_date >= request.start_date,
+                ClassSession.session_date <= request.end_date,
+                ClassSession.deleted_at.is_(None),
+                ClassSession.status != "cancelled",
+            )
+            target_class_ids = [c.class_id for c in csop_classes]
+            if target_class_ids:
+                q_base = q_base.filter(ClassSession.class_id.in_(target_class_ids))
+            for s in q_base.all():
+                baseline_assignments.append(
+                    {
+                        "class_id": str(s.class_id),
+                        "session_date": s.session_date.isoformat(),
+                        "start_minute": time_to_minutes(s.start_time) if s.start_time else 0,
+                        "room_id": str(s.room_id) if s.room_id else "",
+                    }
+                )
 
         sched_config = ScheduleConfig(
             population_size=request.population_size,
             generations=request.generations,
             crossover_rate=request.crossover_rate,
             mutation_rate=request.mutation_rate,
+            w_consec=w_consec,
+            w_compact=w_compact,
+            w_pref=w_pref,
+            w_cap=w_cap,
+            w_stab=w_stab,
+            w_load=float(getattr(request, "w_load", 0.0) or 0.0),
             time_limit_seconds=getattr(request, "time_limit_seconds", 30.0),
-            w_stab=getattr(request, "w_stab", 0.0),
-            w_load=getattr(request, "w_load", 0.0),
+            solver_seed=getattr(request, "solver_seed", None),
+            num_search_workers=int(getattr(request, "num_search_workers", 4) or 4),
+            hint_direction=getattr(request, "hint_direction", "cpsat_to_population") or "cpsat_to_population",
+            enable_repair=bool(getattr(request, "enable_repair", True)),
+            enable_adaptive_mutation=bool(getattr(request, "enable_adaptive_mutation", True)),
+            baseline_assignments=baseline_assignments,
         )
         return csop_classes, csop_rooms, csop_teachers, op_hours, sched_config
 

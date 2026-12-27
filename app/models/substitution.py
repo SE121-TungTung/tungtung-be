@@ -8,6 +8,7 @@ import enum
 class SubstitutionStatus(enum.Enum):
     PENDING = "PENDING" # Đang chờ substitute teacher confirm
     ACCEPTED = "ACCEPTED" # Substitute teacher đồng ý, chuyển sang chờ admin duyệt
+    ADMIN_ASSIGNED = "ADMIN_ASSIGNED" # Admin đã chỉ định GV dạy thế, chờ GV đó xác nhận
     DECLINED = "DECLINED" # Substitute teacher từ chối
     APPROVED = "APPROVED" # Admin đã duyệt (hoàn tất)
     REJECTED = "REJECTED" # Admin từ chối

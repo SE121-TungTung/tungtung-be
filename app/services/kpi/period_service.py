@@ -111,12 +111,19 @@ class KPIPeriodService:
                     config = sc
                     break
 
-            # Map template based on User Role (TEACHER -> FULL_TIME, TA -> PART_TIME)
-            template_key = "FULL_TIME" if teacher.role == UserRole.TEACHER else "PART_TIME"
-            template = template_map.get(template_key)
+            # Prefer contract_type from TeacherPayrollConfig, fallback to UserRole
+            fallback_key = "FULL_TIME" if teacher.role == UserRole.TEACHER else "PART_TIME"
+            config_key = (
+                config.contract_type.value
+                if config and config.contract_type
+                else None
+            )
+            template = (template_map.get(config_key) if config_key else None) or template_map.get(fallback_key)
 
             if not template:
-                skipped.append(f"Staff {teacher.id}: No template for role {teacher.role.value} (mapped to {template_key})")
+                skipped.append(
+                    f"Staff {teacher.id}: No template for contract {config_key or fallback_key}"
+                )
                 continue
 
             # Create KPI record
@@ -129,7 +136,7 @@ class KPIPeriodService:
             db.add(record)
             db.flush()
 
-            # Create empty metric results from template
+            # Create empty metric results from template (tagging auto-metrics as AUTO_SYNC)
             for tm in template.metrics:
                 if tm.is_group_header:
                     continue  # Skip group headers (A, B, C, D)
@@ -137,7 +144,7 @@ class KPIPeriodService:
                 result = KPIMetricResult(
                     kpi_record_id=record.id,
                     metric_id=tm.id,
-                    data_source=DataSource.MANUAL,
+                    data_source=DataSource.AUTO_SYNC if tm.auto_source else DataSource.MANUAL,
                 )
                 db.add(result)
 

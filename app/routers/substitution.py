@@ -120,3 +120,21 @@ def admin_reject_substitution(
     """
     request = substitution_service.admin_reject(db, request_id, current_user.id, admin_note)
     return ApiResponse(data=SubstitutionRequestResponse.model_validate(request))
+
+
+@router.post("/{request_id}/cancel", response_model=ApiResponse[SubstitutionRequestResponse])
+def cancel_substitution(
+    request_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_teacher_or_admin),
+):
+    """
+    Requester or Admin cancels a substitution request before final approval.
+    """
+    is_admin = current_user.role in (
+        UserRole.OFFICE_ADMIN,
+        UserRole.CENTER_ADMIN,
+        UserRole.SYSTEM_ADMIN,
+    )
+    request = substitution_service.cancel_request(db, request_id, current_user.id, is_admin=is_admin)
+    return ApiResponse(data=SubstitutionRequestResponse.model_validate(request))

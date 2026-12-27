@@ -1,3 +1,4 @@
+import json
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional, Dict, Any, List
 from datetime import datetime, date, time
@@ -17,6 +18,9 @@ class UserBase(BaseModel):
 
 class UserCreate(UserBase):
     role: UserRole = UserRole.STUDENT
+    teacher_type: Optional[str] = Field(None, pattern="^(native|local)$")
+    contract_type: Optional[str] = Field(None, pattern="^(full_time|part_time)$")
+    scheduling_profile: Optional[Dict[str, Any]] = None
     
 class UserBulkCreate(BaseModel):
     email: EmailStr
@@ -36,6 +40,9 @@ class UserUpdate(BaseModel):
     address: Optional[str] = None
     emergency_contact: Optional[Dict[str, Any]] = None
     preferences: Optional[Dict[str, Any]] = None
+    teacher_type: Optional[str] = Field(None, pattern="^(native|local)$")
+    contract_type: Optional[str] = Field(None, pattern="^(full_time|part_time)$")
+    scheduling_profile: Optional[Dict[str, Any]] = None
 
 class UserUpdateForm(BaseModel):
     first_name: Optional[str] = Form(None)
@@ -44,9 +51,20 @@ class UserUpdateForm(BaseModel):
     address: Optional[str] = Form(None)
     emergency_contact: Optional[str] = Form(None)
     preferences: Optional[str] = Form(None)
+    teacher_type: Optional[str] = Form(None)
+    contract_type: Optional[str] = Form(None)
+    scheduling_profile: Optional[str] = Form(None)
     
     def to_update_schema(self, user_update_schema_class):
-        data = self.model_dump(exclude_none=True) 
+        data = self.model_dump(exclude_none=True)
+        for json_key in ("emergency_contact", "preferences", "scheduling_profile"):
+            raw_val = data.get(json_key)
+            if isinstance(raw_val, str):
+                stripped = raw_val.strip()
+                if not stripped:
+                    data.pop(json_key, None)
+                else:
+                    data[json_key] = json.loads(stripped)
         return user_update_schema_class(**data)
 
 class UserPasswordUpdate(BaseModel):
@@ -73,6 +91,9 @@ class UserResponse(UserBase):
     last_login: Optional[datetime] = None
     emergency_contact: Optional[Dict[str, Any]] = None
     preferences: Optional[Dict[str, Any]] = None
+    teacher_type: Optional[str] = None
+    contract_type: Optional[str] = None
+    scheduling_profile: Optional[Dict[str, Any]] = None
     created_at: datetime
     updated_at: datetime
     
@@ -149,6 +170,11 @@ class ClassSessionResponse(BaseModel):
     # QR Code fields
     qr_token: Optional[str] = None
     qr_expires_at: Optional[datetime] = None
+
+    # P2: Session journal & make-up linkage
+    lesson_summary: Optional[str] = None
+    homework_assigned: Optional[str] = None
+    makeup_for_session_id: Optional[UUID] = None
 
     class Config:
         from_attributes = True

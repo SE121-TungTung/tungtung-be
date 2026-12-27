@@ -30,8 +30,21 @@ class KPITemplateMetricBase(BaseModel):
     target_max     : Optional[float] = None
     weight         : Optional[float] = None
     group_weight   : Optional[float] = None
+    auto_source    : Optional[str] = Field(None, max_length=50)
     sort_order     : int = Field(default=0)
     description    : Optional[str] = None
+
+    @field_validator("auto_source")
+    @classmethod
+    def validate_auto_source(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or v == "":
+            return None
+        from app.services.kpi.auto_metrics import VALID_AUTO_SOURCES
+        if v not in VALID_AUTO_SOURCES:
+            raise ValueError(
+                f"auto_source '{v}' không hợp lệ. Các nguồn được hỗ trợ: {sorted(VALID_AUTO_SOURCES)}"
+            )
+        return v
 
 
 class KPITemplateMetricCreate(KPITemplateMetricBase):
@@ -151,8 +164,9 @@ class KPIPeriodDetailResponse(KPIPeriodResponse):
 # ============================================================================
 
 class MetricActualValueInput(BaseModel):
-    metric_code : str
-    actual_value: float
+    metric_code    : str
+    actual_value   : float
+    override_reason: Optional[str] = None
 
 
 class MetricResultResponse(BaseModel):
@@ -165,9 +179,12 @@ class MetricResultResponse(BaseModel):
     target_max     : Optional[float] = None
     weight         : Optional[float] = None
     group_weight   : Optional[float] = None
+    auto_source    : Optional[str] = None
     actual_value   : Optional[float] = None
     converted_score: Optional[float] = None
     data_source    : Optional[DataSource] = None
+    evidence       : Optional[Dict[str, Any]] = None
+    override_reason: Optional[str] = None
     note           : Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
 
@@ -330,6 +347,73 @@ class StaffKPIHistoryItem(BaseModel):
     approval_status: ApprovalStatus
 
 
+class AutoMetricCatalogItem(BaseModel):
+    key            : str
+    label          : str
+    description    : str
+    unit           : str
+    default_min    : float
+    default_max    : float
+    supported_roles: List[str] = Field(default_factory=list)
+
+
+class MetricBenchmarkItem(BaseModel):
+    metric_code  : str
+    metric_name  : str
+    unit         : Optional[MetricUnit] = None
+    my_actual    : Optional[float] = None
+    my_score     : Optional[float] = None
+    center_avg_actual: Optional[float] = None
+    center_avg_score : Optional[float] = None
+    weight       : Optional[float] = None
+
+
+class KPIBenchmarkResponse(BaseModel):
+    period_id          : UUID
+    period_name        : str
+    contract_group     : Optional[str] = None
+    sample_size        : int = 0
+    center_avg_score   : Optional[float] = None
+    center_median_score: Optional[float] = None
+    group_avg_score    : Optional[float] = None
+    my_score           : Optional[float] = None
+    my_percentile      : Optional[float] = None
+    metric_benchmarks  : List[MetricBenchmarkItem] = Field(default_factory=list)
+
+
+class KpiLiveNudge(BaseModel):
+    severity  : str = "info"  # info | warning | urgent
+    title     : str
+    detail    : str
+    action_url: Optional[str] = None
+
+
+class KPILivePreviewMetric(BaseModel):
+    metric_code    : str
+    metric_name    : str
+    unit           : Optional[MetricUnit] = None
+    auto_source    : Optional[str] = None
+    actual_value   : Optional[float] = None
+    converted_score: Optional[float] = None
+    weight         : Optional[float] = None
+    evidence       : Optional[Dict[str, Any]] = None
+
+
+class KPILivePreviewResponse(BaseModel):
+    period_id             : Optional[UUID] = None
+    period_name           : Optional[str] = None
+    teaching_hours        : float = 0.0
+    regular_hours         : float = 0.0
+    substitute_hours      : float = 0.0
+    estimated_total_score : Optional[float] = None
+    estimated_bonus_amount: Optional[float] = None
+    pending_grading_count : int = 0
+    urgent_grading_count  : int = 0
+    avg_attendance_rate   : Optional[float] = None
+    metrics               : List[KPILivePreviewMetric] = Field(default_factory=list)
+    nudges                : List[KpiLiveNudge] = Field(default_factory=list)
+
+
 # KPI Dispute
 class KpiDisputeCreate(BaseModel):
     kpi_record_id: UUID
@@ -338,6 +422,8 @@ class KpiDisputeCreate(BaseModel):
 class KpiDisputeResponse(BaseModel):
     id              : UUID
     kpi_record_id   : Optional[UUID] = None
+    salary_id       : Optional[UUID] = None
+    dispute_type    : str = "KPI"
     teacher_id      : UUID
     reason          : str
     status          : DisputeStatus
@@ -348,6 +434,10 @@ class KpiDisputeResponse(BaseModel):
     teacher_name    : Optional[str] = None
     period_name     : Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
+
+
+class SalaryDisputeCreate(BaseModel):
+    reason: str = Field(..., min_length=10, max_length=1000)
 
 
 # ============================================================================
@@ -386,7 +476,10 @@ class SalaryResponse(BaseModel):
     status            : SalaryStatus
     approved_by       : Optional[UUID] = None
     approved_at       : Optional[datetime] = None
+    teacher_confirmed_at : Optional[datetime] = None
+    open_disputes_count  : int = 0
     bonus_from_kpi_period_id : Optional[UUID] = None
+    adjustments       : List["SalaryAdjustmentResponse"] = Field(default_factory=list)
     model_config = ConfigDict(from_attributes=True)
 
 class SalaryAdjustmentCreate(BaseModel):
@@ -419,6 +512,18 @@ class PayrollRunResponse(BaseModel):
 
 class PayrollRunCreate(BaseModel):
     period: str = Field(..., pattern=PERIOD_REGEX)
+
+
+class PayrollPrecheckResponse(BaseModel):
+    period                       : str
+    kpi_period_id                : Optional[UUID] = None
+    kpi_period_name              : Optional[str] = None
+    approved_kpi_count           : int = 0
+    unapproved_kpi_count         : int = 0
+    pending_disputes_count       : int = 0
+    missing_payroll_config_count : int = 0
+    warnings                     : List[str] = Field(default_factory=list)
+    can_run                      : bool = False
 
 
 # ============================================================================
