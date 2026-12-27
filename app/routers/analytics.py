@@ -26,6 +26,7 @@ from app.models.substitution import SubstitutionRequest
 from app.models.test import AttemptStatus, QuestionBank, TestAttempt, TestResponse
 from app.models.user import User, UserRole
 from app.schemas.base_schema import ApiResponse
+from app.services.analytics.analytics_export_service import analytics_export_service
 
 router = APIRouter(
     prefix="/analytics",
@@ -304,6 +305,18 @@ def _csv_response(rows: List[List[Any]], filename: str) -> Response:
     return Response(
         content=payload.encode("utf-8"),
         media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _xlsx_response(content: bytes, filename: str) -> Response:
+    """Trả file Excel (.xlsx) có định dạng đầy đủ, tên file ASCII an toàn cho header."""
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "no-store",
@@ -679,3 +692,55 @@ def export_class_analytics_csv(
         ])
 
     return _csv_response(rows, f"tungtung-class-report-{today_str}.csv")
+
+
+@router.get("/center/export-xlsx")
+def export_center_analytics_xlsx(
+    days: int = Query(30, ge=7, le=365),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_any_role(UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN)),
+):
+    """Xuất báo cáo tổng quan trung tâm định dạng Excel (.xlsx) có định dạng đầy đủ."""
+    overview = _compute_center_overview(db, days)
+    classes = _compute_classes_comparison(db)
+    xlsx_bytes, filename = analytics_export_service.build_center_analytics_xlsx(
+        overview=overview,
+        classes=classes,
+        days=days,
+    )
+    return _xlsx_response(xlsx_bytes, filename)
+
+
+@router.get("/classes/{class_id}/export-xlsx")
+def export_class_analytics_xlsx(
+    class_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Xuất báo cáo chi tiết học viên của một lớp định dạng Excel (.xlsx) có định dạng đầy đủ."""
+    class_obj = db.query(Class).filter(Class.id == class_id, Class.deleted_at.is_(None)).first()
+    if not class_obj:
+        raise APIException(status_code=404, code="CLASS_NOT_FOUND", message="Lớp học không tồn tại.")
+
+    _check_class_staff(current_user, class_obj)
+
+    insights_resp = get_class_academic_insights(class_id=class_id, db=db, current_user=current_user)
+    insights_data = insights_resp.data or {}
+
+    active_enrolls = [
+        e for e in class_obj.enrollments
+        if e.status == EnrollmentStatus.ACTIVE and e.deleted_at is None and e.student is not None
+    ]
+    student_ids = [e.student_id for e in active_enrolls]
+    streak_map: Dict[UUID, UserStreak] = {}
+    if student_ids:
+        for s_row in db.query(UserStreak).filter(UserStreak.user_id.in_(student_ids), UserStreak.deleted_at.is_(None)).all():
+            streak_map[s_row.user_id] = s_row
+
+    xlsx_bytes, filename = analytics_export_service.build_class_analytics_xlsx(
+        class_obj=class_obj,
+        insights_data=insights_data,
+        active_enrolls=active_enrolls,
+        streak_map=streak_map,
+    )
+    return _xlsx_response(xlsx_bytes, filename)
