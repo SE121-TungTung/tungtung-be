@@ -4,11 +4,11 @@ from typing import List, Any, Optional
 from uuid import UUID
 
 from app.core.database import get_db
-from app.dependencies import get_current_user, CommonQueryParams
+from app.dependencies import get_current_user, get_current_active_user, CommonQueryParams
 from app.schemas.system.notification import NotificationResponse, BroadcastNotificationCreate
 from app.repositories.notification import notification_repo
 from app.services.system.notification_service import notification_service
-from app.models.user import User
+from app.models.user import User, UserRole
 
 # Step 1: Import core components
 from app.core.route import ResponseWrapperRoute
@@ -95,14 +95,13 @@ def broadcast_notification(
     payload: BroadcastNotificationCreate,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_active_user)
 ):
     """Gửi thông báo diện rộng tới toàn bộ hệ thống hoặc nhóm người dùng cụ thể."""
-    from app.schemas.system.notification import BroadcastNotificationCreate
     from app.services.system.notification_service import run_broadcast_task
 
-    # Only Admin or CenterAdmin can broadcast
-    if current_user.role not in ["admin", "center_admin"]:
+    # Only System Admin or Center Admin can broadcast
+    if current_user.role not in (UserRole.SYSTEM_ADMIN, UserRole.CENTER_ADMIN):
         raise APIException(status_code=403, code="FORBIDDEN", message="Only admins can broadcast notifications")
         
     # Determine target users
@@ -114,7 +113,15 @@ def broadcast_notification(
     elif payload.target_type == "role":
         if not payload.target_role:
             raise APIException(status_code=400, code="BAD_REQUEST", message="target_role is required when target_type is 'role'")
-        users = db.query(User.id).filter(User.role == payload.target_role, User.deleted_at.is_(None)).all()
+        normalized_role = payload.target_role.strip().lower()
+        if normalized_role == "admin":
+            target_role_enum = UserRole.SYSTEM_ADMIN
+        else:
+            try:
+                target_role_enum = UserRole(normalized_role)
+            except ValueError:
+                raise APIException(status_code=400, code="BAD_REQUEST", message=f"Invalid target_role: {payload.target_role}")
+        users = db.query(User.id).filter(User.role == target_role_enum, User.deleted_at.is_(None)).all()
         user_ids = [u.id for u in users]
     elif payload.target_type == "specific_users":
         if not payload.target_user_ids:
