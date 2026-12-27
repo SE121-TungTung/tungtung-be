@@ -1522,9 +1522,25 @@ class GAScheduleService:
             for wid in weak_quota_ids:
                 cls_obj = classes_by_id.get(wid)
                 label = cls_obj.class_name if cls_obj else str(wid)
-                warnings.append(
-                    f"Lớp {label} có quota HC9 tối thiểu bằng 0 (ràng buộc yếu, nên kiểm tra lại nếu cần phân bổ bắt buộc)."
-                )
+                q = (cls_obj.teacher_quota if cls_obj else None) or {}
+                n_min = int((q.get("native") or {}).get("min", 0))
+                l_min = int((q.get("local") or {}).get("min", 0))
+                if n_min == 0 and l_min > 0:
+                    msg = (
+                        f"Lớp {label} chưa đặt số buổi tối thiểu với giáo viên nước ngoài "
+                        "— hệ thống có thể xếp toàn bộ bằng giáo viên Việt Nam."
+                    )
+                elif l_min == 0 and n_min > 0:
+                    msg = (
+                        f"Lớp {label} chưa đặt số buổi tối thiểu với giáo viên Việt Nam "
+                        "— hệ thống có thể xếp toàn bộ bằng giáo viên nước ngoài."
+                    )
+                else:
+                    msg = (
+                        f"Lớp {label} chưa đặt số buổi tối thiểu giữa giáo viên Việt Nam "
+                        "và giáo viên nước ngoài."
+                    )
+                warnings.append(msg)
 
         model_size: Dict[str, Any] = {}
         if csop_classes and csop_rooms:

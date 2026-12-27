@@ -412,19 +412,25 @@ def validate_hc9_input_data(
 
         # Condition 1: arithmetic validity
         if not (0 <= n_min <= n_max <= n_s) or not (0 <= l_min <= l_max <= n_s):
-            errors.append(f"Class {cls.class_name}: invalid HC9 bounds for |S_c|={n_s}")
+            errors.append(
+                f"Lớp {cls.class_name}: định mức số buổi GV nước ngoài/GV Việt Nam không hợp lệ với {n_s} buổi trong kỳ."
+            )
             continue
 
         # Condition 2: sum compatibility
         if n_min + l_min > n_s or n_s > n_max + l_max:
-            errors.append(f"Class {cls.class_name}: HC9 bounds incompatible with |S_c|={n_s}")
+            errors.append(
+                f"Lớp {cls.class_name}: tổng số buổi tối thiểu/tối đa của GV nước ngoài và GV Việt Nam không khớp với {n_s} buổi trong kỳ."
+            )
             continue
 
         # Condition 3: effective native interval [a_c, b_c]
         a_c = max(n_min, n_s - l_max)
         b_c = min(n_max, n_s - l_min)
         if a_c > b_c:
-            errors.append(f"Class {cls.class_name}: empty effective native interval [{a_c}, {b_c}]")
+            errors.append(
+                f"Lớp {cls.class_name}: không tìm được số buổi GV nước ngoài hợp lệ từ định mức hiện tại."
+            )
             continue
 
         # Condition 4: sufficient eligible teachers by type
@@ -435,8 +441,7 @@ def validate_hc9_input_data(
         e_l = n_s if has_local else 0
         if max(a_c, n_s - e_l) > min(b_c, e_n):
             errors.append(
-                f"Class {cls.class_name}: insufficient eligible teachers for HC9 "
-                f"(a_c={a_c}, b_c={b_c}, E_N={e_n}, E_L={e_l})"
+                f"Lớp {cls.class_name}: chưa có đủ giáo viên nước ngoài hoặc giáo viên Việt Nam đủ điều kiện dạy theo định mức đã đặt."
             )
             continue
 
