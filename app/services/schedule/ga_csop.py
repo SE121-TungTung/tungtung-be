@@ -39,6 +39,7 @@ from app.services.schedule.models import (
     UnavailabilityWindow,
     WEEKLY_PATTERN_DAYS,
     intervals_overlap,
+    parse_unavailability_windows,
 )
 
 HARD_WEIGHT = 10_000.0
@@ -73,6 +74,8 @@ def _generate_candidate_starts(
             h += step
     else:
         for slot_num, (s_min, e_min) in sorted(op_hours.fixed_slots.items()):
+            if (e_min - s_min) != cls.session_duration_minutes:
+                continue
             if s_min >= op_hours.open_minute and e_min <= op_hours.close_minute:
                 if not any(intervals_overlap(s_min, e_min, bs, be) for bs, be in op_hours.break_windows):
                     candidates.append((s_min, e_min, [slot_num]))
@@ -133,18 +136,13 @@ def _is_class_slot_blocked(
     slots: List[int],
     op_hours: OperatingHoursConfig,
 ) -> bool:
-    """Match evaluator.py HC5 class unavailable_slots check."""
+    """Match evaluator.py HC5 class unavailable_slots check (supports time ranges & dates)."""
     if not cls.unavailable_slots:
         return False
-    d_name = DAY_NAMES[d.weekday()]
     dummy = SessionAssignment(cls.class_id, 0, cls.class_id, d, s_m, e_m, cls.class_id, list(slots))
-    for u in cls.unavailable_slots:
-        u_day = str(u.get("day", "")).lower()
-        u_slots = u.get("slots", [])
-        if u_day == d_name:
-            win = UnavailabilityWindow(day_of_week=d.weekday(), blocked_slots=u_slots or None)
-            if _window_blocks_assignment(win, dummy, op_hours):
-                return True
+    for win in parse_unavailability_windows(cls.unavailable_slots):
+        if _window_blocks_assignment(win, dummy, op_hours):
+            return True
     return False
 
 
@@ -504,6 +502,15 @@ def run_ga_csop(
     class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in class_map.items()}
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in class_map.items()}
     class_rooms = {cid: _eligible_rooms_for_class(c, room_map) for cid, c in class_map.items()}
+    req_cids = {cid for cid, _ in reqs}
+    for cid in req_cids:
+        if not class_dates.get(cid) or not class_starts.get(cid) or not class_rooms.get(cid):
+            return SolverResult(
+                assignments=[],
+                solver_status="INFEASIBLE",
+                hard_violations=1,
+                runtime_total=_time.perf_counter() - t_start,
+            )
     class_date_starts = {
         cid: _eligible_date_starts_for_class(c, class_dates[cid], class_starts[cid], op_hours)
         for cid, c in class_map.items()

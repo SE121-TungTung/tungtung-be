@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, model_validator, validator
 from typing import List, Optional, Dict, Any, Union
 from datetime import date, time, datetime
 from uuid import UUID
@@ -86,21 +86,43 @@ class SessionCreate(BaseModel):
     """Tạo session thủ công (UC MF.3.1)"""
     class_id: UUID
     session_date: date
-    time_slots: List[int] = Field(..., min_items=1, max_items=4)
+    time_slots: Optional[List[int]] = Field(None, min_length=1, max_length=20)
+    start_time: Optional[time] = None
+    end_time: Optional[time] = None
     room_id: Optional[UUID] = Field(None, description="Nếu None, AI tự chọn phòng")
     teacher_id: Optional[UUID] = Field(None, description="Nếu None, dùng teacher của class")
     topic: Optional[str] = None
     notes: Optional[str] = None
 
+    @model_validator(mode="after")
+    def validate_session_time(self):
+        if (self.start_time is None) != (self.end_time is None):
+            raise ValueError("Cần nhập đủ cả giờ bắt đầu và giờ kết thúc")
+        if self.start_time is not None and self.end_time is not None and self.start_time >= self.end_time:
+            raise ValueError("Giờ bắt đầu phải nhỏ hơn giờ kết thúc")
+        if not self.time_slots and self.start_time is None:
+            raise ValueError("Cần chọn ca học hoặc nhập giờ bắt đầu và kết thúc")
+        return self
+
 class SessionUpdate(BaseModel):
     """Cập nhật session (UC MF.3.3)"""
     session_date: Optional[date] = None
     time_slots: Optional[List[int]] = None
+    start_time: Optional[time] = None
+    end_time: Optional[time] = None
     room_id: Optional[UUID] = None
     teacher_id: Optional[UUID] = None  # Substitute teacher
     topic: Optional[str] = None
     notes: Optional[str] = None
     status: Optional[str] = None  # scheduled, cancelled, completed
+
+    @model_validator(mode="after")
+    def validate_session_time(self):
+        if (self.start_time is None) != (self.end_time is None):
+            raise ValueError("Cần nhập đủ cả giờ bắt đầu và giờ kết thúc")
+        if self.start_time is not None and self.end_time is not None and self.start_time >= self.end_time:
+            raise ValueError("Giờ bắt đầu phải nhỏ hơn giờ kết thúc")
+        return self
 
 
 class MakeupSessionCreate(BaseModel):
@@ -111,6 +133,12 @@ class MakeupSessionCreate(BaseModel):
     room_id: Optional[UUID] = None
     teacher_id: Optional[UUID] = None
     topic: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_makeup_time(self):
+        if self.start_time >= self.end_time:
+            raise ValueError("Giờ bắt đầu phải nhỏ hơn giờ kết thúc")
+        return self
 
 class SessionResponse(BaseModel):
     """Response cho session"""

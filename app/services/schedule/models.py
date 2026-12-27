@@ -37,6 +37,13 @@ DEFAULT_FIXED_SLOTS: Dict[int, Tuple[int, int]] = {
     6: (19 * 60 + 45, 21 * 60 + 15), # 19:45 - 21:15 (90 min)
 }
 
+# Default period minute ranges (mirrors schedule_config_service defaults)
+DEFAULT_PERIOD_RANGES: Dict[str, Tuple[int, int]] = {
+    "morning": (8 * 60, 12 * 60),
+    "afternoon": (13 * 60, 17 * 60 + 30),
+    "evening": (17 * 60 + 30, 21 * 60 + 30),
+}
+
 # Canonical class statuses eligible for automated scheduling & snapshots
 SCHEDULABLE_CLASS_STATUSES: Tuple[str, ...] = ("active", "scheduled", "open", "ongoing")
 
@@ -68,6 +75,140 @@ def intervals_overlap(a_start: int, a_end: int, b_start: int, b_end: int, buffer
     Specifically: a_start < b_end + buffer and b_start < a_end + buffer.
     """
     return a_start < (b_end + buffer) and b_start < (a_end + buffer)
+
+
+def times_overlap(
+    a_start: Optional[time],
+    a_end: Optional[time],
+    b_start: Optional[time],
+    b_end: Optional[time],
+    buffer_minutes: int = 0,
+) -> bool:
+    """True iff [a_start, a_end) and [b_start, b_end) overlap (or within buffer_minutes)."""
+    if (
+        not isinstance(a_start, time)
+        or not isinstance(a_end, time)
+        or not isinstance(b_start, time)
+        or not isinstance(b_end, time)
+    ):
+        return False
+    return intervals_overlap(
+        time_to_minutes(a_start),
+        time_to_minutes(a_end),
+        time_to_minutes(b_start),
+        time_to_minutes(b_end),
+        buffer=max(0, int(buffer_minutes or 0)),
+    )
+
+
+def parse_hhmm_to_minutes(val: Any) -> Optional[int]:
+    """Parse int minutes, datetime.time, or 'HH:MM' / 'HH:MM:SS' string to minutes since midnight."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if 0 <= val <= 1440 else None
+    if isinstance(val, time):
+        return val.hour * 60 + val.minute
+    if isinstance(val, str):
+        parts = val.strip().split(":")
+        if len(parts) not in (2, 3):
+            return None
+        try:
+            hh = int(parts[0])
+            mm = int(parts[1])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                return hh * 60 + mm
+            if hh == 24 and mm == 0:
+                return 1440
+        except ValueError:
+            return None
+    return None
+
+
+def parse_unavailability_entry(entry: Dict[str, Any]) -> Optional["UnavailabilityWindow"]:
+    """Parse a single JSONB unavailability rule into an UnavailabilityWindow."""
+    if not isinstance(entry, dict):
+        return None
+
+    specific_dt: Optional[date] = None
+    day_idx: Optional[int] = None
+
+    raw_date = entry.get("date") or entry.get("unavailable_date")
+    if raw_date:
+        try:
+            specific_dt = (
+                raw_date
+                if isinstance(raw_date, date)
+                else date.fromisoformat(str(raw_date))
+            )
+        except ValueError:
+            return None
+    elif entry.get("day"):
+        day_idx = DAY_NAME_TO_INDEX.get(str(entry["day"]).strip().lower())
+        if day_idx is None:
+            return None
+    elif entry.get("day_of_week") is not None:
+        try:
+            candidate = int(entry["day_of_week"])
+            if 0 <= candidate <= 6:
+                day_idx = candidate
+        except (TypeError, ValueError):
+            return None
+
+    if specific_dt is None and day_idx is None:
+        return None
+
+    raw_blocked = entry.get("slots")
+    blocked_slots = (
+        [int(s) for s in raw_blocked]
+        if isinstance(raw_blocked, list) and raw_blocked
+        else None
+    )
+
+    start_min = parse_hhmm_to_minutes(
+        entry.get("start_minute") if entry.get("start_minute") is not None else entry.get("start_time")
+    )
+    end_min = parse_hhmm_to_minutes(
+        entry.get("end_minute") if entry.get("end_minute") is not None else entry.get("end_time")
+    )
+
+    if (start_min is None) != (end_min is None):
+        start_min = None
+        end_min = None
+    elif start_min is not None and end_min is not None and start_min >= end_min:
+        start_min = None
+        end_min = None
+        if not blocked_slots:
+            return None
+
+    return UnavailabilityWindow(
+        specific_date=specific_dt,
+        day_of_week=day_idx,
+        start_minute=start_min,
+        end_minute=end_min,
+        blocked_slots=blocked_slots,
+        reason=entry.get("reason"),
+    )
+
+
+def parse_unavailability_windows(raw: Any) -> List["UnavailabilityWindow"]:
+    """Convert JSONB unavailability list (or JSON string) into UnavailabilityWindow objects."""
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        import json as _json
+        try:
+            raw = _json.loads(raw)
+        except Exception:
+            return []
+    if not isinstance(raw, list):
+        return []
+    windows: List[UnavailabilityWindow] = []
+    for entry in raw:
+        win = parse_unavailability_entry(entry)
+        if win is not None:
+            windows.append(win)
+    return windows
 
 
 # ============================================================================
@@ -163,6 +304,9 @@ class OperatingHoursConfig:
     scheduling_mode: str = "fixed_slot"   # 'fixed_slot' | 'flexible'
     fixed_slots: Dict[int, Tuple[int, int]] = field(
         default_factory=lambda: dict(DEFAULT_FIXED_SLOTS)
+    )
+    period_ranges: Dict[str, Tuple[int, int]] = field(
+        default_factory=lambda: dict(DEFAULT_PERIOD_RANGES)
     )
 
 

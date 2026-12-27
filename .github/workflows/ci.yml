@@ -70,7 +70,10 @@ jobs:
             tests/test_p1_kpi_and_payslip.py \
             tests/test_p2_erp_operations.py \
             tests/test_erp_services_coverage.py \
-            tests/test_erp_chain.py
+            tests/test_erp_chain.py \
+            tests/unit/test_schedule_config_phase1.py \
+            tests/unit/test_schedule_solver_phase2.py \
+            tests/unit/test_schedule_conflicts_phase3.py
 
       - name: Enforce 80% coverage gate
         run: |

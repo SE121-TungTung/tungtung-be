@@ -229,8 +229,12 @@ class TeacherUnavailability(BaseModel):
     # For one-time unavailability
     unavailable_date = Column(Date, nullable=True)
 
-    # Specific time slots (null = entire day)
+    # Specific time slots (null = entire day or defined by start_time/end_time)
     time_slots = Column(ARRAY(SmallInteger), nullable=True)
+
+    # Optional free-form time range (backward-compatible with legacy time_slots)
+    start_time = Column(Time, nullable=True)
+    end_time = Column(Time, nullable=True)
 
     # Reason
     reason = Column(String(255), nullable=True)
@@ -250,6 +254,10 @@ class TeacherUnavailability(BaseModel):
         CheckConstraint(
             'day_of_week IS NULL OR (day_of_week >= 0 AND day_of_week <= 6)',
             name='teacher_unavailability_day_of_week_check'
+        ),
+        CheckConstraint(
+            '(start_time IS NULL AND end_time IS NULL) OR (start_time IS NOT NULL AND end_time IS NOT NULL AND start_time < end_time)',
+            name='teacher_unavailability_time_range_check',
         ),
     )
 

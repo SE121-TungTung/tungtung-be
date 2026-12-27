@@ -92,6 +92,14 @@ def run_hybrid_seq(
         config=ga_cfg,
         date_range=date_range,
     )
+    if ga_res.solver_status == "INFEASIBLE":
+        return SolverResult(
+            assignments=[],
+            solver_status="INFEASIBLE",
+            hard_violations=ga_res.hard_violations,
+            runtime_total=_time.perf_counter() - t_total_start,
+            runtime_ga=ga_res.runtime_total,
+        )
     runtime_ga = ga_res.runtime_total
     hint_used = ga_res.hard_violations == 0
     warm_start = ga_res.assignments if hint_used else None
@@ -201,6 +209,15 @@ def run_hybrid_sel(
     class_dates = {cid: _eligible_dates_for_class(c, all_dates) for cid, c in class_map.items()}
     class_starts = {cid: _generate_candidate_starts(c, op_hours) for cid, c in class_map.items()}
     class_rooms = {cid: _eligible_rooms_for_class(c, room_map) for cid, c in class_map.items()}
+    req_cids = {cid for cid, _ in reqs}
+    for cid in req_cids:
+        if not class_dates.get(cid) or not class_starts.get(cid) or not class_rooms.get(cid):
+            return SolverResult(
+                assignments=[],
+                solver_status="INFEASIBLE",
+                hard_violations=1,
+                runtime_total=_time.perf_counter() - t_total_start,
+            )
     class_date_starts = {
         cid: _eligible_date_starts_for_class(c, class_dates[cid], class_starts[cid], op_hours)
         for cid, c in class_map.items()

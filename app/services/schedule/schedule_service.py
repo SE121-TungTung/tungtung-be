@@ -25,6 +25,8 @@ from app.repositories.schedule_apply import schedule_apply_repository
 from app.core import config
 
 from app.services.system.notification_service import notification_service
+from app.services.schedule.models import minutes_to_time, times_overlap
+from app.services.schedule.schedule_config_service import schedule_config_service
 from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
 
@@ -77,134 +79,224 @@ class ScheduleService:
     # CORE HELPERS
     # =========================================================================
     
+    @staticmethod
+    def _sessions_overlap(
+        req_start: Optional[time],
+        req_end: Optional[time],
+        req_slots: Optional[List[int]],
+        other_start: Optional[time],
+        other_end: Optional[time],
+        other_slots: Optional[List[int]],
+        buffer_minutes: int = 0,
+    ) -> bool:
+        """Check [start_time, end_time) overlap (with optional buffer); fallback to slot set for legacy mocks."""
+        if (
+            isinstance(req_start, time)
+            and isinstance(req_end, time)
+            and isinstance(other_start, time)
+            and isinstance(other_end, time)
+        ):
+            return times_overlap(
+                req_start, req_end, other_start, other_end, buffer_minutes=buffer_minutes
+            )
+        return bool(set(req_slots or []) & set(other_slots or []))
+
+    def _resolve_req_times(
+        self,
+        db: Optional[Session],
+        time_slots: Optional[List[int]],
+        start_time: Optional[time],
+        end_time: Optional[time],
+    ) -> Tuple[Optional[time], Optional[time]]:
+        if isinstance(start_time, time) and isinstance(end_time, time):
+            return start_time, end_time
+        if time_slots:
+            return self._get_time_range(time_slots, db=db)
+        return None, None
+
+    def _get_room_buffer(self, db: Session, room_id: UUID) -> int:
+        room = self.room_repo.get(db, room_id) if self.room_repo else None
+        raw = getattr(room, "changeover_buffer_minutes", 0) if room is not None else 0
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) else 0
+
     def _check_teacher_conflict(
-        self, 
-        db: Session, 
+        self,
+        db: Session,
         teacher_id: UUID,
         session_date: date,
-        time_slots: List[int],
+        time_slots: Optional[List[int]] = None,
         exclude_session_id: UUID = None,
-        proposed_sessions: List[SessionProposal] = None
+        proposed_sessions: List[SessionProposal] = None,
+        *,
+        start_time: Optional[time] = None,
+        end_time: Optional[time] = None,
     ) -> bool:
-        """Kiểm tra teacher có bận vào time slots này không (bằng cách so sánh time_slots)."""
-        
+        """Kiểm tra teacher có bận vào khung giờ [start_time, end_time) này không."""
+        req_start, req_end = self._resolve_req_times(db, time_slots, start_time, end_time)
+
         # 1. Check trong DB (Lịch đã lưu)
         query = db.query(ClassSession).filter(
             ClassSession.session_date == session_date,
+            ClassSession.deleted_at.is_(None),
             ClassSession.status.in_(['scheduled', 'in_progress'])
         ).filter(
             ((ClassSession.teacher_id == teacher_id) & (ClassSession.substitute_teacher_id.is_(None))) |
             (ClassSession.substitute_teacher_id == teacher_id)
         )
-        
+
         if exclude_session_id:
             query = query.filter(ClassSession.id != exclude_session_id)
-            
+
         existing_sessions = query.all()
-        
+
         for session in existing_sessions:
-            if set(session.time_slots) & set(time_slots):
+            if self._sessions_overlap(
+                req_start, req_end, time_slots,
+                getattr(session, "start_time", None),
+                getattr(session, "end_time", None),
+                session.time_slots,
+                buffer_minutes=0,
+            ):
                 return True
 
         if proposed_sessions:
             for p in proposed_sessions:
-                # Nếu cùng giáo viên và cùng ngày
                 if p.teacher_id == teacher_id and p.session_date == session_date:
-                    # Kiểm tra trùng giờ
-                    if set(p.time_slots) & set(time_slots):
+                    if self._sessions_overlap(
+                        req_start, req_end, time_slots,
+                        getattr(p, "start_time", None),
+                        getattr(p, "end_time", None),
+                        p.time_slots,
+                        buffer_minutes=0,
+                    ):
                         return True
-                
+
         return False
-    
+
     def _check_room_conflict(
         self,
         db: Session,
         room_id: UUID,
         session_date: date,
-        time_slots: List[int],
+        time_slots: Optional[List[int]] = None,
         exclude_session_id: UUID = None,
-        proposed_sessions: List[SessionProposal] = None # <--- FIX 3: Thêm tham số này
+        proposed_sessions: List[SessionProposal] = None,
+        *,
+        start_time: Optional[time] = None,
+        end_time: Optional[time] = None,
+        buffer_minutes: Optional[int] = None,
     ) -> bool:
-        """Kiểm tra phòng có trống không (bằng cách so sánh time_slots)."""
-        
+        """Kiểm tra phòng có trống trong khung giờ [start_time, end_time) (có tính buffer đổi phòng)."""
+        req_start, req_end = self._resolve_req_times(db, time_slots, start_time, end_time)
+        buf = (
+            max(0, int(buffer_minutes))
+            if buffer_minutes is not None
+            else self._get_room_buffer(db, room_id)
+        )
+
         # 1. Check trong DB
         query = db.query(ClassSession).filter(
             ClassSession.room_id == room_id,
             ClassSession.session_date == session_date,
+            ClassSession.deleted_at.is_(None),
             ClassSession.status.in_(['scheduled', 'in_progress'])
         )
-        
+
         if exclude_session_id:
             query = query.filter(ClassSession.id != exclude_session_id)
-            
+
         existing_sessions = query.all()
-        
+
         for session in existing_sessions:
-            if set(session.time_slots) & set(time_slots):
+            if self._sessions_overlap(
+                req_start, req_end, time_slots,
+                getattr(session, "start_time", None),
+                getattr(session, "end_time", None),
+                session.time_slots,
+                buffer_minutes=buf,
+            ):
                 return True
-        
-        # 2. Check trong RAM <--- FIX 4: Check thêm ở đây để tránh trùng phòng giữa các lớp đang xếp
+
+        # 2. Check trong RAM
         if proposed_sessions:
             for p in proposed_sessions:
                 if p.room_id == room_id and p.session_date == session_date:
-                    if set(p.time_slots) & set(time_slots):
+                    if self._sessions_overlap(
+                        req_start, req_end, time_slots,
+                        getattr(p, "start_time", None),
+                        getattr(p, "end_time", None),
+                        p.time_slots,
+                        buffer_minutes=buf,
+                    ):
                         return True
-                
+
         return False
-    
+
     def _find_available_room(
         self,
         db: Session,
         session_date: date,
-        time_slots: List[int],
+        time_slots: Optional[List[int]],
         min_capacity: int,
-        proposed_sessions: List[SessionProposal] = None # <--- FIX 5: Thêm tham số này
+        proposed_sessions: List[SessionProposal] = None,
+        *,
+        start_time: Optional[time] = None,
+        end_time: Optional[time] = None,
     ) -> Optional[UUID]:
         """Tìm phòng trống phù hợp (ưu tiên phòng nhỏ nhất)."""
-        
+
         rooms = db.query(Room).filter(
             Room.status == 'available',
             Room.deleted_at == None,
             Room.capacity >= min_capacity
         ).order_by(Room.capacity).all()
-        
+
         for room in rooms:
-            # Truyền proposed_sessions xuống để check conflict
-            if not self._check_room_conflict(db, room.id, session_date, time_slots, proposed_sessions=proposed_sessions):
+            raw_buf = getattr(room, "changeover_buffer_minutes", 0)
+            room_buf = raw_buf if isinstance(raw_buf, int) and not isinstance(raw_buf, bool) else 0
+            if not self._check_room_conflict(
+                db, room.id, session_date, time_slots,
+                proposed_sessions=proposed_sessions,
+                start_time=start_time,
+                end_time=end_time,
+                buffer_minutes=room_buf,
+            ):
                 return room.id
-        
+
         return None
-    
-    def _get_time_range(self, time_slots: List[int]) -> Tuple[time, time]:
-        """Convert time_slots to start_time, end_time"""
+
+    def _get_time_range(self, time_slots: List[int], db: Optional[Session] = None) -> Tuple[time, time]:
+        """Convert time_slots to (start_time, end_time) using dynamic center schedule config."""
         if not time_slots:
             raise ValueError("time_slots cannot be empty")
-        
+
         slots = sorted(time_slots)
-        
-        start_slot = next(s for s in SYSTEM_TIME_SLOTS if s.slot_number == slots[0])
-        end_slot = next(s for s in SYSTEM_TIME_SLOTS if s.slot_number == slots[-1])
-        
-        return start_slot.start_time, end_slot.end_time
-    
+        slot_map = schedule_config_service.get_slot_map(db)
+        for s in slots:
+            if s not in slot_map:
+                raise ValueError(f"Ca học không hợp lệ: {s}")
+
+        return minutes_to_time(slot_map[slots[0]][0]), minutes_to_time(slot_map[slots[-1]][1])
+
     def _suggest_alternatives(
         self, db: Session, class_obj: Class, original_date: date, original_slots: List[int], max_slots: int = DEFAULT_MAX_SLOT_PER_SESSION
     ) -> List[Dict[str, Any]]:
-        """AI đề xuất giải pháp thay thế (EX1) - Logic gợi ý được giữ nguyên"""
+        """AI đề xuất giải pháp thay thế (EX1) - dùng mẫu ca động."""
         suggestions = []
         teacher_id = class_obj.teacher_id
-        
+        active_slots = schedule_config_service.get_time_slots(db)
+        slot_numbers = [s.slot_number for s in active_slots]
+
         # Suggest 1: Try different time slots same day
-        for slot_num in range(1, len(SYSTEM_TIME_SLOTS)):
-            alt_slots = [slot_num, slot_num + 1] if slot_num < len(SYSTEM_TIME_SLOTS) else [slot_num]
-            
-            if alt_slots == original_slots or len(alt_slots) != len(original_slots):
+        for idx in range(len(slot_numbers)):
+            alt_slots = slot_numbers[idx: idx + len(original_slots)]
+            if len(alt_slots) != len(original_slots) or alt_slots == original_slots:
                 continue
-            
+
             if not self._check_teacher_conflict(db, teacher_id, original_date, alt_slots):
                 room_id = self._find_available_room(db, original_date, alt_slots, class_obj.max_students)
                 if room_id:
-                    start_time, end_time = self._get_time_range(alt_slots)
+                    start_time, end_time = self._get_time_range(alt_slots, db=db)
                     suggestions.append({
                         "type": "time_shift",
                         "date": str(original_date),
@@ -213,21 +305,24 @@ class ScheduleService:
                         "end_time": str(end_time),
                         "room_id": str(room_id)
                     })
-                    if len(suggestions) >= 2: break
-        
+                    if len(suggestions) >= 2:
+                        break
+
         # Suggest 2: Try next day
         next_day = original_date + timedelta(days=1)
         if not self._check_teacher_conflict(db, teacher_id, next_day, original_slots):
             room_id = self._find_available_room(db, next_day, original_slots, class_obj.max_students)
             if room_id:
-                start_time, end_time = self._get_time_range(original_slots)
+                start_time, end_time = self._get_time_range(original_slots, db=db)
                 suggestions.append({
                     "type": "date_shift",
                     "date": str(next_day),
                     "time_slots": original_slots,
+                    "start_time": str(start_time),
+                    "end_time": str(end_time),
                     "room_id": str(room_id)
                 })
-                
+
         return suggestions[:3]
 
     # =========================================================================
@@ -606,15 +701,36 @@ class ScheduleService:
         # Coordinate manual inserts with proposal apply transactions.
         schedule_apply_repository.lock_resources(db, [teacher_id], [])
 
-        # 3. Check Teacher Conflict
-        if self._check_teacher_conflict(db, teacher_id, data.session_date, data.time_slots):
+        # 3. Resolve [start_time, end_time) & derived time_slots BEFORE conflict checks
+        if data.start_time is not None and data.end_time is not None:
+            start_time, end_time = data.start_time, data.end_time
+            derived_slots = (
+                sorted(set(data.time_slots))
+                if data.time_slots
+                else schedule_config_service.time_range_to_slots(start_time, end_time, db=db)
+            )
+        else:
+            try:
+                start_time, end_time = self._get_time_range(data.time_slots or [], db=db)
+            except Exception as e:
+                raise HTTPException(400, f"Invalid time slots: {str(e)}")
+            derived_slots = sorted(set(data.time_slots or []))
+
+        # 4. Check Teacher Conflict (interval overlap)
+        if self._check_teacher_conflict(
+            db, teacher_id, data.session_date, derived_slots,
+            start_time=start_time, end_time=end_time,
+        ):
             raise HTTPException(409, "Teacher has conflict at this time")
-        
-        # 4. Handle Room Logic
+
+        # 5. Handle Room Logic (interval overlap + room buffer)
         room_id = data.room_id
         if not room_id:
-            room_id = self._find_available_room(db, data.session_date, data.time_slots, class_obj.max_students)
-            if not room_id: 
+            room_id = self._find_available_room(
+                db, data.session_date, derived_slots, class_obj.max_students,
+                start_time=start_time, end_time=end_time,
+            )
+            if not room_id:
                 raise HTTPException(409, "No available room found")
         schedule_apply_repository.lock_resources(db, [], [room_id], [class_obj.id])
         capacity = schedule_apply_repository.get_capacity_map(
@@ -622,21 +738,19 @@ class ScheduleService:
         ).get((class_obj.id, room_id))
         if capacity is None or capacity[1] < capacity[0]:
             raise HTTPException(409, "Room capacity is insufficient for this class")
-        if self._check_room_conflict(db, room_id, data.session_date, data.time_slots):
+        if self._check_room_conflict(
+            db, room_id, data.session_date, derived_slots,
+            start_time=start_time, end_time=end_time,
+        ):
             raise HTTPException(409, "Room is not available at this time")
-            
-        # 5. Calculate Time Range
-        try:
-            start_time, end_time = self._get_time_range(data.time_slots)
-        except Exception as e:
-            raise HTTPException(400, f"Invalid time slots: {str(e)}")
-        
+
         # 6. Prepare Data & Insert
         session_data = data.model_dump(exclude_unset=True)
         session_data.update({
-            "teacher_id": teacher_id, 
-            "room_id": room_id, 
-            "start_time": start_time, 
+            "teacher_id": teacher_id,
+            "room_id": room_id,
+            "time_slots": derived_slots,
+            "start_time": start_time,
             "end_time": end_time,
             "status": "scheduled"
         })
@@ -754,15 +868,37 @@ class ScheduleService:
         if not session:
             raise HTTPException(404, "Session not found")
         
-        # Check conflicts if changing time/date
+        # Check conflicts if changing time/date/teacher/room
+        time_changed = (
+            update_data.time_slots is not None
+            or update_data.start_time is not None
+            or update_data.end_time is not None
+        )
+        new_start = session.start_time
+        new_end = session.end_time
+        new_slots = session.time_slots
+
+        if update_data.start_time is not None and update_data.end_time is not None:
+            new_start, new_end = update_data.start_time, update_data.end_time
+            new_slots = (
+                sorted(set(update_data.time_slots))
+                if update_data.time_slots is not None
+                else schedule_config_service.time_range_to_slots(new_start, new_end, db=db)
+            )
+        elif update_data.time_slots is not None:
+            try:
+                new_start, new_end = self._get_time_range(update_data.time_slots, db=db)
+            except Exception as e:
+                raise HTTPException(400, f"Invalid time slots: {str(e)}")
+            new_slots = sorted(set(update_data.time_slots))
+
         if (
             update_data.session_date
-            or update_data.time_slots
+            or time_changed
             or update_data.teacher_id
             or update_data.room_id
         ):
             new_date = update_data.session_date or session.session_date
-            new_slots = update_data.time_slots or session.time_slots
             teacher_id = update_data.teacher_id or session.teacher_id
             room_id = update_data.room_id or session.room_id
             schedule_apply_repository.lock_resources(
@@ -777,25 +913,27 @@ class ScheduleService:
                 ).get((session.class_id, room_id))
                 if capacity is None or capacity[1] < capacity[0]:
                     raise HTTPException(409, "Room capacity is insufficient for this class")
-            
+
             if self._check_teacher_conflict(
-                db, teacher_id, new_date, new_slots, exclude_session_id=session_id
+                db, teacher_id, new_date, new_slots, exclude_session_id=session_id,
+                start_time=new_start, end_time=new_end,
             ):
                 raise HTTPException(409, "Teacher conflict")
-            
+
             if room_id:
                 if self._check_room_conflict(
-                    db, room_id, new_date, new_slots, exclude_session_id=session_id
+                    db, room_id, new_date, new_slots, exclude_session_id=session_id,
+                    start_time=new_start, end_time=new_end,
                 ):
                     raise HTTPException(409, "Room conflict")
-        
+
         # Update
-        update_dict = update_data.dict(exclude_unset=True)
-        
-        if update_data.time_slots:
-            start_time, end_time = self._get_time_range(update_data.time_slots)
-            update_dict['start_time'] = start_time
-            update_dict['end_time'] = end_time
+        update_dict = update_data.model_dump(exclude_unset=True)
+
+        if time_changed:
+            update_dict['start_time'] = new_start
+            update_dict['end_time'] = new_end
+            update_dict['time_slots'] = new_slots
         
         updated_session = self.session_repo.update(db, db_obj=session, obj_in=update_dict)
         db.commit()
@@ -1065,7 +1203,7 @@ class ScheduleService:
             )
 
         # 3. SUCCESS: Create Session Proposal
-        start_time, end_time = self._get_time_range(time_slots)
+        start_time, end_time = self._get_time_range(time_slots, db=db)
         teacher = self.user_repo.get(db, teacher_id)
         room = self.room_repo.get(db, room_id)
         
@@ -1108,15 +1246,18 @@ class ScheduleService:
         target_teacher_id = data.teacher_id or orig.teacher_id
         target_room_id = data.room_id or orig.room_id
 
-        # Check teacher time-range overlap conflict (regular OR substitute)
-        from sqlalchemy import or_
+        # Check teacher time-range overlap conflict (regular with no substitute OR assigned as substitute)
+        from sqlalchemy import and_, or_
 
         teacher_conflict = (
             db.query(ClassSession)
             .filter(
                 ClassSession.session_date == data.session_date,
                 or_(
-                    ClassSession.teacher_id == target_teacher_id,
+                    and_(
+                        ClassSession.teacher_id == target_teacher_id,
+                        ClassSession.substitute_teacher_id.is_(None),
+                    ),
                     ClassSession.substitute_teacher_id == target_teacher_id,
                 ),
                 ClassSession.status.notin_([SessionStatus.CANCELLED, SessionStatus.POSTPONED]),
@@ -1138,22 +1279,29 @@ class ScheduleService:
             if not room:
                 raise HTTPException(status_code=404, detail="Không tìm thấy phòng học")
 
-            room_conflict = (
+            raw_buf = getattr(room, "changeover_buffer_minutes", 0)
+            room_buf = raw_buf if isinstance(raw_buf, int) and not isinstance(raw_buf, bool) else 0
+            room_sessions = (
                 db.query(ClassSession)
                 .filter(
                     ClassSession.session_date == data.session_date,
                     ClassSession.room_id == target_room_id,
                     ClassSession.status.notin_([SessionStatus.CANCELLED, SessionStatus.POSTPONED]),
                     ClassSession.deleted_at.is_(None),
-                    ClassSession.start_time < data.end_time,
-                    ClassSession.end_time > data.start_time,
                 )
-                .first()
+                .all()
             )
-            if room_conflict:
+            if any(
+                times_overlap(
+                    data.start_time, data.end_time,
+                    s.start_time, s.end_time,
+                    buffer_minutes=room_buf,
+                )
+                for s in room_sessions
+            ):
                 raise HTTPException(
                     status_code=409,
-                    detail="Phòng học đã được sử dụng trong khung giờ này.",
+                    detail="Phòng học đã được sử dụng trong khung giờ này (hoặc vi phạm thời gian chuyển đổi phòng).",
                 )
 
             enrolled_count = (
@@ -1173,6 +1321,9 @@ class ScheduleService:
                 )
 
         makeup_topic = (data.topic or "").strip() or f"[Học bù] {orig.topic or ''}".strip()
+        derived_slots = schedule_config_service.time_range_to_slots(
+            data.start_time, data.end_time, db=db
+        )
         new_session = ClassSession(
             class_id=orig.class_id,
             room_id=target_room_id,
@@ -1180,7 +1331,7 @@ class ScheduleService:
             session_date=data.session_date,
             start_time=data.start_time,
             end_time=data.end_time,
-            time_slots=orig.time_slots or [1],
+            time_slots=derived_slots,
             topic=makeup_topic,
             status=SessionStatus.SCHEDULED,
             makeup_for_session_id=orig.id,

@@ -4,6 +4,7 @@ source =
     app/services/kpi
     app/services/academic
     app/services/analytics
+    app/services/schedule
 omit =
     */__init__.py
     app/services/kpi/seed_kpi_templates.py
@@ -25,3 +26,4 @@ include =
     app/services/academic/attendance_service.py
     app/services/academic/substitution_service.py
     app/services/analytics/operations_service.py
+    app/services/schedule/schedule_config_service.py

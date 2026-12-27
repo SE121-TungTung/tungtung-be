@@ -12,6 +12,7 @@ class ClassRepository(BaseRepository[Class]):
         Fetch all active classes with their enrollments and students loaded eagerly.
         """
         return db.query(Class).options(
+            joinedload(Class.course),
             joinedload(Class.enrollments).joinedload(ClassEnrollment.student)
         ).filter(
             Class.status == 'active',

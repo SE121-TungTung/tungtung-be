@@ -232,10 +232,18 @@ def test_patch_proposal_detects_collision_and_updates_metrics():
     db.query.return_value.filter.return_value.order_by.return_value.all.return_value = [p1, p2]
 
     # Move p2 onto the EXACT same date/slot as p1 -> must trigger HC conflicts & update metrics
-    with patch.object(
-        ga_schedule_service,
-        "_load_csop_inputs",
-        return_value=(classes, rooms, teachers, op, cfg),
+    from app.schemas.schedule.schedule_config import ScheduleOperatingConfig
+
+    with (
+        patch.object(
+            ga_schedule_service,
+            "_load_csop_inputs",
+            return_value=(classes, rooms, teachers, op, cfg),
+        ),
+        patch(
+            "app.services.schedule.ga_service.schedule_config_service.get_config",
+            return_value=ScheduleOperatingConfig(version=1),
+        ),
     ):
         resp = ga_schedule_service.patch_proposal(
             db,

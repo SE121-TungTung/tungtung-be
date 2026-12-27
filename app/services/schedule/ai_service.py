@@ -16,6 +16,7 @@ from app.core.exceptions import (
 )
 from app.schemas.schedule.ai_schedule import AIAnalyzeRequest, AIAnalyzeResponse
 from app.services.schedule.ai_prompts import get_system_prompt
+from app.services.schedule.schedule_config_service import schedule_config_service
 from app.repositories.class_repository import class_repository
 
 logger = logging.getLogger(__name__)
@@ -49,9 +50,23 @@ class AIScheduleService:
         
         context_classes = []
         for c in classes:
+            raw_cls_dur = getattr(c, "session_duration_minutes", None)
+            cls_dur = (
+                raw_cls_dur
+                if isinstance(raw_cls_dur, int) and not isinstance(raw_cls_dur, bool)
+                else None
+            )
+            course_obj = getattr(c, "course", None)
+            raw_course_dur = getattr(course_obj, "session_duration_minutes", None) if course_obj else None
+            course_dur = (
+                raw_course_dur
+                if isinstance(raw_course_dur, int) and not isinstance(raw_course_dur, bool)
+                else None
+            )
             class_info = {
                 "class_id": str(c.id),
                 "class_name": c.name,
+                "session_duration_minutes": cls_dur or course_dur or 90,
                 "students": []
             }
             
@@ -126,9 +141,26 @@ class AIScheduleService:
             raise AIConfigurationException(message="Gemini API key is not configured.")
 
         context_data = self._get_context_data(db, request.natural_language_text)
-        
+
+        cur_prefs = (
+            [p.model_dump(mode="json") for p in request.current_class_preferences]
+            if request.current_class_preferences
+            else None
+        )
+        cur_unavails = (
+            [u.model_dump(mode="json") for u in request.current_class_unavailabilities]
+            if request.current_class_unavailabilities
+            else None
+        )
+
         # Load system prompt template from decoupled module
-        system_prompt = get_system_prompt(context_data)
+        center_cfg = schedule_config_service.get_config(db)
+        system_prompt = get_system_prompt(
+            context_data,
+            current_preferences=cur_prefs,
+            current_unavailabilities=cur_unavails,
+            schedule_config=center_cfg.model_dump(),
+        )
         user_prompt = request.natural_language_text
         prompt = system_prompt + "\n\n" + user_prompt
 
@@ -153,10 +185,50 @@ class AIScheduleService:
             w_stab = float(raw_w_stab) if isinstance(raw_w_stab, (int, float)) and raw_w_stab >= 0 else None
             w_load = float(raw_w_load) if isinstance(raw_w_load, (int, float)) and raw_w_load >= 0 else None
 
+            raw_rem_prefs = result_json.get("remove_class_preferences") or []
+            remove_prefs = []
+            for item in raw_rem_prefs:
+                try:
+                    from uuid import UUID as _UUID
+                    remove_prefs.append(_UUID(str(item)))
+                except (TypeError, ValueError):
+                    continue
+
+            raw_rem_unavails = result_json.get("remove_class_unavailabilities") or []
+            remove_unavails = []
+            valid_slot_nums = {s.slot_number for s in center_cfg.slot_template}
+            for item in raw_rem_unavails:
+                if not isinstance(item, dict):
+                    continue
+                if "class_id" not in item or "day" not in item:
+                    continue
+                try:
+                    from uuid import UUID as _UUID
+                    cid = _UUID(str(item["class_id"]))
+                    day = str(item["day"]).strip().lower()
+                    slots = [
+                        int(s)
+                        for s in (item.get("slots") or [])
+                        if int(s) in valid_slot_nums
+                    ]
+                    entry: Dict[str, Any] = {
+                        "class_id": cid,
+                        "day": day,
+                        "slots": slots if slots else None,
+                    }
+                    if item.get("start_time") and item.get("end_time"):
+                        entry["start_time"] = str(item["start_time"]).strip()
+                        entry["end_time"] = str(item["end_time"]).strip()
+                    remove_unavails.append(entry)
+                except (TypeError, ValueError):
+                    continue
+
             return AIAnalyzeResponse(
                 paired_class_ids=result_json.get("paired_class_ids", []),
                 class_preferences=result_json.get("class_preferences", []),
                 class_unavailabilities=result_json.get("class_unavailabilities", []),
+                remove_class_preferences=remove_prefs,
+                remove_class_unavailabilities=remove_unavails,
                 penalties_override=result_json.get("penalties_override", None),
                 scheduling_mode=scheduling_mode,
                 w_stab=w_stab,

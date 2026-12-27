@@ -7,6 +7,14 @@ from app.schemas.schedule.ga_schedule import GAClassPreference, GAClassUnavailab
 class AIAnalyzeRequest(BaseModel):
     """Request gửi lên từ client để AI phân tích ràng buộc tự nhiên."""
     natural_language_text: str = Field(..., description="Câu yêu cầu bằng ngôn ngữ tự nhiên của admin")
+    current_class_preferences: Optional[List[GAClassPreference]] = Field(
+        default=None,
+        description="Các ưu tiên buổi học hiện đang áp dụng trong form",
+    )
+    current_class_unavailabilities: Optional[List[GAClassUnavailability]] = Field(
+        default=None,
+        description="Các khung giờ cần tránh hiện đang áp dụng trong form",
+    )
 
 class AIAnalyzeResponse(BaseModel):
     """Response trả về kết quả AI đã phân tích."""
@@ -22,6 +30,14 @@ class AIAnalyzeResponse(BaseModel):
     class_unavailabilities: Optional[List[GAClassUnavailability]] = Field(
         default=[],
         description="Các ràng buộc không học được của lớp học (ngày bận do học viên hoặc giáo viên)"
+    )
+    remove_class_preferences: Optional[List[UUID]] = Field(
+        default=[],
+        description="Danh sách class_id cần gỡ bỏ ưu tiên buổi học hiện có",
+    )
+    remove_class_unavailabilities: Optional[List[GAClassUnavailability]] = Field(
+        default=[],
+        description="Danh sách (class_id, day, slots) cần gỡ khỏi khung giờ tránh hiện có (slots rỗng = gỡ cả ngày)",
     )
     penalties_override: Optional[Dict[str, float]] = Field(
         default=None,

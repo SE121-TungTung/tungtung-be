@@ -25,6 +25,7 @@ from app.services.schedule.models import (
     UnavailabilityWindow,
     WEEKLY_PATTERN_DAYS,
     intervals_overlap,
+    parse_unavailability_windows,
 )
 
 # Period minute ranges for P_pref evaluation
@@ -131,15 +132,14 @@ def validate_hard_constraints(
         sessions_per_day: Dict[date, int] = defaultdict(int)
         for a in cls_assigns:
             sessions_per_day[a.session_date] += 1
-            # Duration check in flexible mode
-            if op_hours.scheduling_mode == "flexible":
-                dur = a.end_minute - a.start_minute
-                if dur != cls.session_duration_minutes:
-                    add_v(
-                        "HC2",
-                        f"Class {cls.class_name} duration {dur} != required {cls.session_duration_minutes}",
-                        class_id=str(cid),
-                    )
+            # Duration check in both flexible and fixed_slot modes
+            dur = a.end_minute - a.start_minute
+            if dur != cls.session_duration_minutes:
+                add_v(
+                    "HC2",
+                    f"Class {cls.class_name} duration {dur} != required {cls.session_duration_minutes}",
+                    class_id=str(cid),
+                )
             # Weekly pattern check
             if allowed_days is not None and a.session_date.weekday() not in allowed_days:
                 add_v(
@@ -180,10 +180,16 @@ def validate_hard_constraints(
         for i in range(len(g_sorted) - 1):
             a1, a2 = g_sorted[i], g_sorted[i + 1]
             if intervals_overlap(a1.abs_start, a1.abs_end, a2.abs_start, a2.abs_end):
+                v_kwargs: Dict[str, Any] = {
+                    "group": gkey,
+                    "session_date": str(a1.session_date),
+                }
+                if gkey.startswith("class:"):
+                    v_kwargs["class_id"] = str(a1.class_id)
                 add_v(
                     "HC3",
                     f"Student group/class overlap on {gkey} at {a1.session_date}",
-                    group=gkey,
+                    **v_kwargs,
                 )
 
     # ── HC4: Teacher Eligibility, No Overlap & Daily/Weekly Caps ─────────────
@@ -197,6 +203,7 @@ def validate_hard_constraints(
                 f"Teacher {a.teacher_id} not eligible for class {cls.class_name}",
                 class_id=str(a.class_id),
                 teacher_id=str(a.teacher_id),
+                session_date=str(a.session_date),
             )
 
     for tid, t_assigns in teacher_sessions.items():
@@ -210,6 +217,7 @@ def validate_hard_constraints(
                     "HC4",
                     f"Teacher {tid} double-booked on {a1.session_date}",
                     teacher_id=str(tid),
+                    session_date=str(a1.session_date),
                 )
         if teacher:
             # Daily cap
@@ -227,6 +235,7 @@ def validate_hard_constraints(
                         "HC4",
                         f"Teacher {tid} daily load {total_min}m > cap {teacher.max_daily_minutes}m on {d}",
                         teacher_id=str(tid),
+                        session_date=str(d),
                     )
             for wk, total_min in by_week.items():
                 if total_min > teacher.max_weekly_minutes:
@@ -246,28 +255,40 @@ def validate_hard_constraints(
                         "HC5",
                         f"Teacher {a.teacher_id} unavailable on {a.session_date} ({win.reason or 'blocked'})",
                         teacher_id=str(a.teacher_id),
+                        session_date=str(a.session_date),
                     )
                     break
 
         room = rooms.get(a.room_id)
         if room:
             if room.status != "available":
-                add_v("HC5", f"Room {room.name} status is {room.status}", room_id=str(a.room_id))
+                add_v(
+                    "HC5",
+                    f"Room {room.name} status is {room.status}",
+                    room_id=str(a.room_id),
+                    session_date=str(a.session_date),
+                )
             for win in room.unavailability_windows:
                 if _window_blocks_assignment(win, a, op_hours):
-                    add_v("HC5", f"Room {room.name} unavailable on {a.session_date}", room_id=str(a.room_id))
+                    add_v(
+                        "HC5",
+                        f"Room {room.name} unavailable on {a.session_date}",
+                        room_id=str(a.room_id),
+                        session_date=str(a.session_date),
+                    )
                     break
 
         cls = classes.get(a.class_id)
         if cls and cls.unavailable_slots:
-            for u in cls.unavailable_slots:
-                u_day = str(u.get("day", "")).lower()
-                u_slots = u.get("slots", [])
-                if u_day == a.day_name:
-                    win = UnavailabilityWindow(day_of_week=a.session_date.weekday(), blocked_slots=u_slots or None)
-                    if _window_blocks_assignment(win, a, op_hours):
-                        add_v("HC5", f"Class {cls.class_name} unavailable on {u_day}", class_id=str(a.class_id))
-                        break
+            for win in parse_unavailability_windows(cls.unavailable_slots):
+                if _window_blocks_assignment(win, a, op_hours):
+                    add_v(
+                        "HC5",
+                        f"Class {cls.class_name} unavailable on {a.session_date} ({win.reason or 'blocked'})",
+                        class_id=str(a.class_id),
+                        session_date=str(a.session_date),
+                    )
+                    break
 
     # ── HC6: No Room Overlap + Changeover Buffer θ_room ──────────────────────
     room_sessions: Dict[UUID, List[SessionAssignment]] = defaultdict(list)
@@ -285,6 +306,7 @@ def validate_hard_constraints(
                     "HC6",
                     f"Room {rid} overlap/buffer({buf}m) violation on {a1.session_date}",
                     room_id=str(rid),
+                    session_date=str(a1.session_date),
                 )
 
     # ── HC7: Room Capacity, Room Type & Equipment ────────────────────────────
@@ -390,19 +412,25 @@ def validate_hc9_input_data(
 
         # Condition 1: arithmetic validity
         if not (0 <= n_min <= n_max <= n_s) or not (0 <= l_min <= l_max <= n_s):
-            errors.append(f"Class {cls.class_name}: invalid HC9 bounds for |S_c|={n_s}")
+            errors.append(
+                f"Lớp {cls.class_name}: định mức số buổi GV nước ngoài/GV Việt Nam không hợp lệ với {n_s} buổi trong kỳ."
+            )
             continue
 
         # Condition 2: sum compatibility
         if n_min + l_min > n_s or n_s > n_max + l_max:
-            errors.append(f"Class {cls.class_name}: HC9 bounds incompatible with |S_c|={n_s}")
+            errors.append(
+                f"Lớp {cls.class_name}: tổng số buổi tối thiểu/tối đa của GV nước ngoài và GV Việt Nam không khớp với {n_s} buổi trong kỳ."
+            )
             continue
 
         # Condition 3: effective native interval [a_c, b_c]
         a_c = max(n_min, n_s - l_max)
         b_c = min(n_max, n_s - l_min)
         if a_c > b_c:
-            errors.append(f"Class {cls.class_name}: empty effective native interval [{a_c}, {b_c}]")
+            errors.append(
+                f"Lớp {cls.class_name}: không tìm được số buổi GV nước ngoài hợp lệ từ định mức hiện tại."
+            )
             continue
 
         # Condition 4: sufficient eligible teachers by type
@@ -413,8 +441,7 @@ def validate_hc9_input_data(
         e_l = n_s if has_local else 0
         if max(a_c, n_s - e_l) > min(b_c, e_n):
             errors.append(
-                f"Class {cls.class_name}: insufficient eligible teachers for HC9 "
-                f"(a_c={a_c}, b_c={b_c}, E_N={e_n}, E_L={e_l})"
+                f"Lớp {cls.class_name}: chưa có đủ giáo viên nước ngoài hoặc giáo viên Việt Nam đủ điều kiện dạy theo định mức đã đặt."
             )
             continue
 
@@ -510,6 +537,7 @@ def evaluate_soft_objective(
     p_compact = 0.5 * p_gap + 0.5 * p_spread
 
     # ── P_pref: preference mismatch ──────────────────────────────────────────
+    period_ranges = op_hours.period_ranges or PERIOD_MINUTE_RANGES
     pref_mismatches = 0.0
     for a in assignments:
         cls = classes.get(a.class_id)
@@ -518,8 +546,8 @@ def evaluate_soft_objective(
         mismatch = 0.0
 
         # Class preferred_time_period
-        if cls and cls.preferred_time_period and cls.preferred_time_period in PERIOD_MINUTE_RANGES:
-            lo, hi = PERIOD_MINUTE_RANGES[cls.preferred_time_period]
+        if cls and cls.preferred_time_period and cls.preferred_time_period in period_ranges:
+            lo, hi = period_ranges[cls.preferred_time_period]
             if not (lo <= session_mid <= hi):
                 mismatch += 0.5
 
@@ -536,8 +564,8 @@ def evaluate_soft_objective(
                 mismatch += 0.5
 
         # Teacher preferred_time_period
-        if teacher and teacher.preferred_time_period and teacher.preferred_time_period in PERIOD_MINUTE_RANGES:
-            lo, hi = PERIOD_MINUTE_RANGES[teacher.preferred_time_period]
+        if teacher and teacher.preferred_time_period and teacher.preferred_time_period in period_ranges:
+            lo, hi = period_ranges[teacher.preferred_time_period]
             if not (lo <= session_mid <= hi):
                 mismatch += 0.5
 

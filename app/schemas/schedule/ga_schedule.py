@@ -3,7 +3,7 @@ GA Schedule Schemas
 ===================
 Pydantic models for GA schedule optimizer API.
 """
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Any, Dict, List, Optional
 from datetime import date, time, datetime
 from uuid import UUID
@@ -22,10 +22,20 @@ class GAClassPreference(BaseModel):
     )
 
 class GAClassUnavailability(BaseModel):
-    """Ràng buộc không học được của lớp học (ngày bận)."""
+    """Ràng buộc không học được của lớp học (ngày bận theo ca hoặc khung giờ)."""
     class_id: UUID
     day: str = Field(..., description="Thứ trong tuần (tiếng Anh viết thường: monday, tuesday...)")
-    slots: List[int] = Field(..., description="Các tiết bận, ví dụ: [1, 2, 3, 4, 5]")
+    slots: Optional[List[int]] = Field(None, description="Các ca bận (tương thích ngược), ví dụ: [1, 2]")
+    start_time: Optional[time] = Field(None, description="Giờ bắt đầu tránh (HH:MM)")
+    end_time: Optional[time] = Field(None, description="Giờ kết thúc tránh (HH:MM)")
+
+    @model_validator(mode="after")
+    def validate_unavailability_range(self):
+        if (self.start_time is None) != (self.end_time is None):
+            raise ValueError("Cần nhập đủ cả giờ bắt đầu và giờ kết thúc")
+        if self.start_time is not None and self.end_time is not None and self.start_time >= self.end_time:
+            raise ValueError("Giờ bắt đầu phải nhỏ hơn giờ kết thúc")
+        return self
 
 class GAScheduleRequest(BaseModel):
     """Request body for running the GA schedule optimizer."""
@@ -259,21 +269,24 @@ class TeacherUnavailabilityCreate(BaseModel):
     """Request tạo lịch bận giáo viên."""
     teacher_id: UUID
     unavailable_date: Optional[date] = Field(None, description="Ngày bận (bắt buộc nếu is_recurring=false)")
-    time_slots: Optional[List[int]] = Field(None, description="Tiết bận (null = cả ngày)")
+    time_slots: Optional[List[int]] = Field(None, description="Tiết bận (null = cả ngày hoặc theo khung giờ)")
+    start_time: Optional[time] = Field(None, description="Giờ bắt đầu bận (HH:MM)")
+    end_time: Optional[time] = Field(None, description="Giờ kết thúc bận (HH:MM)")
     reason: str = Field("", max_length=255)
     is_recurring: bool = Field(False, description="True = lặp hàng tuần")
     day_of_week: Optional[int] = Field(None, ge=0, le=6, description="0=Mon, 6=Sun (bắt buộc nếu is_recurring=true)")
 
-    @field_validator('day_of_week')
-    @classmethod
-    def validate_recurring(cls, v, info):
-        is_recurring = info.data.get('is_recurring', False)
-        unavailable_date = info.data.get('unavailable_date')
-        if is_recurring and v is None:
-            raise ValueError('day_of_week bắt buộc khi is_recurring=true')
-        if not is_recurring and unavailable_date is None:
-            raise ValueError('unavailable_date bắt buộc khi is_recurring=false')
-        return v
+    @model_validator(mode="after")
+    def validate_unavailability(self):
+        if self.is_recurring and self.day_of_week is None:
+            raise ValueError("day_of_week bắt buộc khi is_recurring=true")
+        if not self.is_recurring and self.unavailable_date is None:
+            raise ValueError("unavailable_date bắt buộc khi is_recurring=false")
+        if (self.start_time is None) != (self.end_time is None):
+            raise ValueError("Cần nhập đủ cả giờ bắt đầu và giờ kết thúc")
+        if self.start_time is not None and self.end_time is not None and self.start_time >= self.end_time:
+            raise ValueError("Giờ bắt đầu phải nhỏ hơn giờ kết thúc")
+        return self
 
 
 class TeacherUnavailabilityResponse(BaseModel):
@@ -282,6 +295,8 @@ class TeacherUnavailabilityResponse(BaseModel):
     teacher_id: UUID
     unavailable_date: Optional[date] = None
     time_slots: Optional[List[int]] = None
+    start_time: Optional[time] = None
+    end_time: Optional[time] = None
     reason: Optional[str] = None
     is_recurring: bool
     day_of_week: Optional[int] = None

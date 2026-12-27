@@ -1,12 +1,24 @@
 from fastapi import APIRouter, Depends, Path, Query, BackgroundTasks, status
 from datetime import date
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from sqlalchemy.orm import Session
 from uuid import UUID
 
 from app.core.database import get_db
-from app.dependencies import get_current_admin_user, get_current_active_user, get_current_week_range
+from app.dependencies import (
+    get_current_admin_user,
+    get_current_active_user,
+    get_current_week_range,
+    require_any_role,
+)
+from app.models.user import UserRole
 from app.services.schedule.schedule_service import schedule_service
+from app.services.schedule.schedule_config_service import schedule_config_service
+from app.schemas.schedule.schedule_config import (
+    ScheduleConfigHistoryItem,
+    ScheduleOperatingConfig,
+    ScheduleOperatingConfigUpdate,
+)
 from app.schemas.schedule.schedule import (
     ScheduleGenerateRequest, 
     ScheduleProposal, 
@@ -25,6 +37,43 @@ from app.core.exceptions import APIException
 
 # Step 1: Khai báo Router với ResponseWrapperRoute
 router = APIRouter(prefix="/schedule", tags=["Schedule Management"], route_class=ResponseWrapperRoute)
+
+# ============================================================
+# SCHEDULE OPERATING HOURS CONFIGURATION
+# ============================================================
+
+@router.get("/config", response_model=ApiResponse[ScheduleOperatingConfig])
+def get_schedule_config(
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_active_user),
+):
+    """Lấy cấu hình khung giờ hoạt động, bước lưới và mẫu ca học của trung tâm."""
+    return ApiResponse(data=schedule_config_service.get_config(db))
+
+
+@router.put("/config", response_model=ApiResponse[ScheduleOperatingConfig])
+def update_schedule_config(
+    payload: ScheduleOperatingConfigUpdate,
+    db: Session = Depends(get_db),
+    current_user = Depends(require_any_role(UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN)),
+):
+    """Cập nhật cấu hình khung giờ hoạt động, khoảng nghỉ và mẫu ca học của trung tâm."""
+    updated = schedule_config_service.update_config(
+        db, payload, actor_id=current_user.id
+    )
+    return ApiResponse(data=updated, message="Đã cập nhật cấu hình khung giờ học")
+
+
+@router.get("/config/history", response_model=ApiResponse[List[ScheduleConfigHistoryItem]])
+def get_schedule_config_history(
+    limit: int = Query(20, ge=1, le=50),
+    db: Session = Depends(get_db),
+    current_user = Depends(require_any_role(UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN)),
+):
+    """Lấy lịch sử các phiên bản đã lưu của cấu hình khung giờ học."""
+    history = schedule_config_service.get_history(db, limit=limit)
+    return ApiResponse(data=history)
+
 
 # ============================================================
 # SCHEDULE GENERATION & APPLY
