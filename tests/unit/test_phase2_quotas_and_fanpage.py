@@ -211,6 +211,13 @@ async def test_submit_attempt_enforces_ai_grader_quota_and_rolls_back_on_all_err
         graded_by=None,
         ai_feedback=None,
         teacher_feedback=None,
+        ai_grading_status=None,
+        ai_grading_error=None,
+        ai_grading_progress=None,
+        ai_band_score=None,
+        teacher_band_score=None,
+        skill_bands=None,
+        test=SimpleNamespace(class_id=uuid4(), passing_score=5.0, ai_grading_enabled=True),
     )
     qb_writing = SimpleNamespace(
         id=q_writing_id,
@@ -232,31 +239,22 @@ async def test_submit_attempt_enforces_ai_grader_quota_and_rolls_back_on_all_err
     )
 
     with patch("app.core.rate_limit.redis_manager", fake_redis):
-        # 1. All AI tasks fail -> quota rolled back
+        # 1. Submitting writing attempt consumes 1 unit and queues async AI grading
         attempt_obj.status = AttemptStatus.IN_PROGRESS
         with (
-            patch(
-                "app.services.test.test_attempt_service.ai_grade_service.ai_grade_writing",
-                new=AsyncMock(side_effect=RuntimeError("Gemini outage")),
-            ),
             patch("app.services.test.test_attempt_service.audit_service.log"),
+            patch.object(attempt_service, "_recompute_attempt_scores"),
         ):
-            await attempt_service.submit_attempt(_build_db(), attempt_id, payload, student.id)
-        usage_after_fail = await ai_grader_user_limiter.get_usage(student.id, UserRole.STUDENT)
-        assert usage_after_fail["used"] == 0
+            res_q = await attempt_service.submit_attempt(_build_db(), attempt_id, payload, student.id)
+        assert res_q.status == AttemptStatus.SUBMITTED.value
+        assert res_q.ai_grading_status == "queued"
+        usage_after_queue = await ai_grader_user_limiter.get_usage(student.id, UserRole.STUDENT)
+        assert usage_after_queue["used"] == 1
 
-        # 2. Successful AI grading consumes 1 unit
-        attempt_obj.status = AttemptStatus.IN_PROGRESS
-        with (
-            patch(
-                "app.services.test.test_attempt_service.ai_grade_service.ai_grade_writing",
-                new=AsyncMock(return_value={"raw": {"overallScore": 7.0, "criteriaScores": {}}}),
-            ),
-            patch("app.services.test.test_attempt_service.audit_service.log"),
-        ):
-            await attempt_service.submit_attempt(_build_db(), attempt_id, payload, student.id)
-        usage_after_ok = await ai_grader_user_limiter.get_usage(student.id, UserRole.STUDENT)
-        assert usage_after_ok["used"] == 1
+        # 2. Direct rollback returns quota to 0
+        await ai_grader_user_limiter.rollback(student.id)
+        usage_after_rollback = await ai_grader_user_limiter.get_usage(student.id, UserRole.STUDENT)
+        assert usage_after_rollback["used"] == 0
 
         # 3. Exhausted quota -> 429 BEFORE executing AI grading
         _memory_store[ai_grader_user_limiter.get_cache_key(student.id)] = (20, 9999999999.0)

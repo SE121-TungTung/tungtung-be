@@ -17,6 +17,10 @@ Tài liệu tra cứu nhanh cho toàn bộ script CLI của Backend. Mọi scrip
 | `scripts/seeds/seed_irt_params.py` | Khởi tạo & hiệu chỉnh tham số IRT (`a`, `b`, `c`) cho QuestionBank | Write |
 | `scripts/seeds/seed_finance_data.py` | Xóa & seed lại dữ liệu mẫu Lương, Hóa đơn, Thanh toán, Hoàn tiền | Destructive + Write |
 | `scripts/seeds/seed_test_users.py` | Tạo/reset mật khẩu 6 tài khoản kiểm thử theo từng role (`@test.com`) | Write |
+| `scripts/seeds/enrich_diverse_schedule_data.py` | Bổ sung dữ liệu đa dạng phục vụ kiểm thử xếp lịch CSOP | Write |
+| `scripts/seeds/seed_class_feed_ielts_fd01.py` | Seed bài đăng, bình luận, học liệu mẫu cho lớp IELTS-FD-01 | Write |
+| `scripts/seeds/seed_ielts_trainer_2.py` | Trích xuất & seed 12 đề IELTS Trainer 2 | Write |
+| `scripts/seeds/seed_pronunciation_practice_items.py` | Seed 14 chủ đề luyện phát âm & lộ trình mẫu | Write |
 
 ## 3. Nhóm Học máy / Hiệu chỉnh (`scripts/ml/`)
 | Script | Mục đích | Tác động DB |
@@ -28,6 +32,7 @@ Tài liệu tra cứu nhanh cho toàn bộ script CLI của Backend. Mọi scrip
 | :--- | :--- | :--- |
 | `scripts/benchmarks/load_test_cat.py` | Đo tải đồng thời (50 workers) cho `cat_engine` (MFI + theta update) | Không (Pure Compute) |
 | `scripts/benchmarks/perf_test_fsrs.py` | Load test HTTP endpoint `/api/v1/flashcards/reviews` | Read DB + Live HTTP |
+| `scripts/benchmarks/benchmark_schedule.py` | Benchmark GA, CP-SAT, HYBRID_SEQ, HYBRID_SEL theo nhiều scale/seed | Không (Pure Compute) |
 
 ## 5. Nhóm Bảo trì / Dọn dữ liệu (`scripts/maintenance/`)
 > [!WARNING]
@@ -39,6 +44,7 @@ Tài liệu tra cứu nhanh cho toàn bộ script CLI của Backend. Mọi scrip
 | `scripts/maintenance/clear_recs.py` | Xóa `recommendation_logs` của user mẫu `usr@example.com` | Destructive |
 | `scripts/maintenance/clear_student_recs.py` | Xóa `recommendation_logs` của học viên mẫu theo UUID | Destructive |
 | `scripts/maintenance/fix_alembic.py` | Cập nhật thủ công `alembic_version.version_num` về revision chỉ định | Destructive |
+| `scripts/maintenance/backfill_system_streaks.py` | Backfill idempotent bảng `user_daily_activities` và `user_streaks` từ lịch sử | Write |
 
 ## 6. Nhóm Chẩn đoán & Smoke Probe (`scripts/diagnostics/`)
 | Script | Mục đích | Tác động DB / HTTP |
@@ -49,3 +55,4 @@ Tài liệu tra cứu nhanh cho toàn bộ script CLI của Backend. Mọi scrip
 | `scripts/diagnostics/smoke_get_endpoints.py` | Khởi động Uvicorn cục bộ và smoke test toàn bộ route `GET` -> `artifacts/audit/smoke_get_report.md` | Live Server HTTP |
 | `scripts/diagnostics/smoke_all_methods.py` | Khởi động Uvicorn cục bộ và kiểm tra các endpoint `GET/POST/PUT/DELETE` -> `artifacts/audit/smoke_all_report.md` | Live Server HTTP |
 | `scripts/diagnostics/check_ai_schedule_prompt.py` | Kiểm thử prompt phân tích ràng buộc lịch học Gemini AI với dữ liệu giả lập | Không DB (Gọi AI API) |
+| `scripts/diagnostics/test_schedule_api_e2e.py` | Kiểm thử tích hợp E2E tạo/chạy/áp dụng lịch CP-SAT & calendar API | Write |

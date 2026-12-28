@@ -132,3 +132,57 @@ def test_stopping_condition():
     stop, reason = is_stopping_condition_met(se_current=0.35, items_administered=20, max_items=20)
     assert stop
     assert reason == "max_items"
+
+
+def test_cat_engine_edge_cases_and_fallbacks():
+    # Empty responses
+    assert estimate_theta_eap([]) == (0.0, 1.0)
+    assert estimate_theta_mle(0.5, []) == (0.5, 999.0)
+    assert update_theta(0.3, []) == (0.3, 1.0)
+
+    # Fisher info returns 0 when guessing c >= 1.0 or p*q is degenerate
+    assert fisher_information(0.0, 1.0, 0.0, 1.0) == 0.0
+    assert fisher_information(100.0, 2.0, 0.0, 0.2) == 0.0
+
+    # EAP handles degenerate quadrature weights gracefully
+    # MLE skips invalid item with c >= 1.0 and still returns bounded estimate
+    mixed_with_invalid = [
+        {"a": 1.0, "b": 0.0, "c": 1.0, "is_correct": True},
+        {"a": 1.2, "b": -0.5, "c": 0.2, "is_correct": True},
+        {"a": 1.2, "b": 0.5, "c": 0.2, "is_correct": False},
+    ]
+    theta_m, se_m = estimate_theta_mle(0.0, mixed_with_invalid)
+    assert -4.0 <= theta_m <= 4.0
+    assert se_m > 0.0
+
+    # update_theta falls back to EAP when MLE diverges from EAP
+    from unittest.mock import patch
+    six_mixed = [
+        {"a": 1.2, "b": -0.5, "c": 0.25, "is_correct": True},
+        {"a": 1.2, "b": 0.5, "c": 0.25, "is_correct": False},
+    ] * 3
+    with patch("app.services.adaptive_quiz.cat_engine.estimate_theta_mle", return_value=(3.5, 0.9)):
+        th, se = update_theta(0.0, six_mixed)
+        assert abs(th) < 1.5
+        assert se > 0.0
+
+    # select_next_question: empty list & all used -> None; tie-breaker picks smaller ID
+    assert select_next_question(0.0, [], []) is None
+    candidates = [
+        {"id": "q-b", "a": 1.5, "b": 0.0, "c": 0.25},
+        {"id": "q-a", "a": 1.5, "b": 0.0, "c": 0.25},
+    ]
+    best, info = select_next_question(0.0, candidates, [])
+    assert best["id"] == "q-a"
+    assert info > 0.0
+    assert select_next_question(0.0, candidates, ["q-a", "q-b"]) is None
+
+    # All theta_to_band brackets
+    assert theta_to_band(-2.0) == 4.5
+    assert theta_to_band(-1.0) == 5.5
+    assert theta_to_band(0.0) == 6.5
+    assert theta_to_band(1.0) == 7.5
+    assert theta_to_band(2.0) == 8.5
+    assert theta_to_band(3.0) == 9.0
+    assert is_stopping_condition_met(0.5, 10, max_items=20, min_items=5, se_threshold=0.30) == (False, None)
+

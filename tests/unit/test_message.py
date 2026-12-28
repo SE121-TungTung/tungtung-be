@@ -256,9 +256,15 @@ async def test_get_chat_history_filters_deleted_and_maps_flags(sender_receiver_i
     }
 
     service = ConversationService()
-    with patch(
-        "app.services.message.conversation_service.recipient_repo.get_statuses_for_user",
-        return_value=statuses,
+    with (
+        patch(
+            "app.services.message.conversation_service.recipient_repo.get_statuses_for_user",
+            return_value=statuses,
+        ),
+        patch(
+            "app.services.message.conversation_service.get_center_support_user",
+            return_value=SimpleNamespace(id=uuid4()),
+        ),
     ):
         resp = await service.get_chat_history(mock_db, room_id, user_id)
 

@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from app.models.self_study import StudentDailyGoal
 from app.repositories.self_study import daily_goal_repo
-from app.services import self_study_tasks
+from app.services.self_study import self_study_tasks
 from app.routers import self_study
 
 

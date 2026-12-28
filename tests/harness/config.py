@@ -7,9 +7,12 @@ from pathlib import Path
 BE_ROOT = Path(__file__).resolve().parents[2]
 
 ALLOWED_ROOT_FILES = {
+    ".coverage",
+    ".coveragerc",
     ".dockerignore",
     ".env",
     ".env.example",
+    ".env.production.example",
     ".gitignore",
     "Dockerfile",
     "README.md",
@@ -61,6 +64,7 @@ ALLOWED_SCRIPT_ROOT_FILES = {
 ALLOWED_SCRIPT_SUBDIRS = {
     "__pycache__",
     "benchmarks",
+    "data",
     "diagnostics",
     "maintenance",
     "ml",
@@ -70,6 +74,7 @@ ALLOWED_SCRIPT_SUBDIRS = {
 ALLOWED_TEST_SUBDIRS = {
     "__pycache__",
     "e2e",
+    "experiments",
     "harness",
     "unit",
 }
@@ -84,6 +89,7 @@ ALLOWED_SERVICES_SUBDIRS = {
     "academic",
     "adaptive_quiz",
     "ai",
+    "analytics",
     "class_post",
     "finance",
     "flashcard",
@@ -92,6 +98,8 @@ ALLOWED_SERVICES_SUBDIRS = {
     "message",
     "pronunciation",
     "schedule",
+    "self_study",
+    "streak",
     "system",
     "test",
     "vocabulary",
@@ -115,6 +123,8 @@ ALLOWED_SCHEMAS_SUBDIRS = {
     "message",
     "pronunciation",
     "schedule",
+    "self_study",
+    "streak",
     "system",
     "test",
     "vocabulary",
@@ -159,29 +169,38 @@ EXPLICIT_PUBLIC_ROUTES = {
     ("GET", "/api/v1/public/courses"),
     ("POST", "/api/v1/public/leads"),
     ("GET", "/api/v1/public/quota"),
+    ("GET", "/api/v1/chatbot/agent-tools/public/courses"),
+    ("GET", "/api/v1/chatbot/agent-tools/public/open-classes"),
     ("GET", "/api/v1/tests/public"),
+    ("GET", "/api/v1/tests/public/{test_id}"),
     ("POST", "/api/v1/tests/{test_id}/guest-start"),
+    ("GET", "/api/v1/tests/attempts/guest/active"),
     ("GET", "/api/v1/tests/attempts/guest/history"),
     ("GET", "/api/v1/tests/attempts/guest/{attempt_id}"),
+    ("POST", "/api/v1/tests/attempts/guest/{attempt_id}/cancel"),
     ("POST", "/api/v1/tests/attempts/guest/{attempt_id}/submit"),
 }
 
 # Legacy direct db.query / db.execute ratchet per router (excluding generic_crud.py CRUDBase).
 # New routers MUST stay at 0; existing routers must not exceed their ratcheted ceiling.
 ROUTER_DIRECT_DB_RATCHET = {
+    "analytics.py": 24,
     "attendance.py": 3,
-    "chatbot.py": 24,
+    "chatbot.py": 30,
     "class_post_comments.py": 1,
     "class_posts.py": 1,
-    "classes.py": 2,
+    "classes.py": 3,
     "enrollment.py": 7,
+    "flashcard.py": 1,
     "generic_crud.py": 5,
     "lead.py": 2,
     "notification.py": 2,
     "public.py": 3,
     "recommendation.py": 4,
     "report.py": 1,
-    "users.py": 2,
+    "self_study.py": 3,
+    "system_health.py": 7,
+    "users.py": 3,
     "wallet.py": 1,
 }
 

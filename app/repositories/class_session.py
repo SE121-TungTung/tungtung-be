@@ -2,7 +2,7 @@ import math
 from datetime import date
 
 from app.models.academic import Room
-from app.services.academic.class_status import (
+from app.repositories.class_status_helpers import (
     compute_effective_class_status,
     teacher_class_membership_filter,
 )

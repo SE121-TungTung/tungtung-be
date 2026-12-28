@@ -23,7 +23,8 @@ import uuid
 from datetime import date, timedelta
 from typing import Dict, List, Tuple
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.services.schedule.cp_sat_solver import CPSATScheduleSolver
 from app.services.schedule.ga_csop import run_ga_csop

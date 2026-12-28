@@ -15,6 +15,17 @@ from app.models.kpi import (
 # Shared constants & validators
 # ---------------------------------------------------------------------------
 PERIOD_REGEX = r"^\d{4}-(0[1-9]|1[0-2])$"
+VALID_AUTO_SOURCES = frozenset({
+    "TEACHING_COMPLETION",
+    "ATTENDANCE_RATE",
+    "GRADING_SLA",
+    "PUNCTUALITY",
+    "LESSON_PREP_RATE",
+    "EXAM_PASS_RATE",
+    "EXAM_HIGH_RATE",
+    "RETENTION_RATE",
+    "STUDENT_SATISFACTION",
+})
 
 
 # ============================================================================
@@ -39,7 +50,6 @@ class KPITemplateMetricBase(BaseModel):
     def validate_auto_source(cls, v: Optional[str]) -> Optional[str]:
         if v is None or v == "":
             return None
-        from app.services.kpi.auto_metrics import VALID_AUTO_SOURCES
         if v not in VALID_AUTO_SOURCES:
             raise ValueError(
                 f"auto_source '{v}' không hợp lệ. Các nguồn được hỗ trợ: {sorted(VALID_AUTO_SOURCES)}"

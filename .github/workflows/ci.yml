@@ -65,15 +65,19 @@ jobs:
             tests/unit/test_audit_action_enum.py \
             tests/unit/test_kpi_calculation.py \
             tests/unit/test_kpi_api.py \
-            tests/test_schedule_apply.py \
-            tests/test_p0_erp_hardening.py \
-            tests/test_p1_kpi_and_payslip.py \
-            tests/test_p2_erp_operations.py \
-            tests/test_erp_services_coverage.py \
-            tests/test_erp_chain.py \
+            tests/unit/test_schedule_apply.py \
+            tests/unit/test_p0_erp_hardening.py \
+            tests/unit/test_p1_kpi_and_payslip.py \
+            tests/unit/test_p2_erp_operations.py \
+            tests/unit/test_erp_services_coverage.py \
+            tests/unit/test_erp_chain.py \
             tests/unit/test_schedule_config_phase1.py \
             tests/unit/test_schedule_solver_phase2.py \
-            tests/unit/test_schedule_conflicts_phase3.py
+            tests/unit/test_schedule_conflicts_phase3.py \
+            tests/unit/test_cat_engine.py \
+            tests/unit/test_fsrs_engine.py \
+            tests/unit/test_payment_service.py \
+            tests/unit/test_hybrid_solver.py
 
       - name: Enforce 80% coverage gate
         run: |

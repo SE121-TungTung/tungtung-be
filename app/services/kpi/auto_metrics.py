@@ -112,7 +112,10 @@ AUTO_METRIC_CATALOG: Dict[str, Dict[str, Any]] = {
     },
 }
 
+from app.schemas.kpi.kpi import VALID_AUTO_SOURCES as _SCHEMA_AUTO_SOURCES
+
 VALID_AUTO_SOURCES = set(AUTO_METRIC_CATALOG.keys())
+assert VALID_AUTO_SOURCES == set(_SCHEMA_AUTO_SOURCES), "AUTO_METRIC_CATALOG and VALID_AUTO_SOURCES diverged"
 
 
 def list_auto_metric_catalog() -> List[Dict[str, Any]]:

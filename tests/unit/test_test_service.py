@@ -1,6 +1,6 @@
 import pytest
 from uuid import uuid4
-from unittest.mock import MagicMock, AsyncMock
+from unittest.mock import MagicMock, AsyncMock, patch
 from fastapi import HTTPException, UploadFile
 from datetime import datetime
 
@@ -74,17 +74,25 @@ async def test_create_test_success(mock_db_session, mock_upload_service, sample_
     mock_db_session.query.return_value.filter.return_value.first.return_value = None
 
     # --- Act ---
-    result = await test_service.create_test(
-        db=mock_db_session,
-        data=test_create_data,
-        created_by=sample_user_id,
-        files=mock_files
-    )
+    with patch(
+        "app.services.test.test.upload_many_and_save_metadata",
+        new=AsyncMock(return_value=[
+            MagicMock(file_path="http://mock-url.com/q1_audio.mp3"),
+            MagicMock(file_path="http://mock-url.com/group_img.png"),
+            MagicMock(file_path="http://mock-url.com/part_audio.mp3"),
+        ]),
+    ) as mock_many_upload:
+        result = await test_service.create_test(
+            db=mock_db_session,
+            data=test_create_data,
+            created_by=sample_user_id,
+            files=mock_files
+        )
 
     # --- Assert ---
     assert mock_db_session.add.call_count >= 6 
     assert mock_db_session.commit.called
-    assert mock_upload_service.call_count == 3
+    assert mock_many_upload.call_count == 1
 
 # ==========================================
 # 2. TEST GET TEST (Fix Pydantic Error)
@@ -98,6 +106,7 @@ def test_get_test_for_student_success(mock_db_session):
     mock_test.id = test_id
     mock_test.title = "Sample Test Title"          # str
     mock_test.description = "Sample Desc"          # str
+    mock_test.class_id = None
     mock_test.instructions = "Do this"             # str
     mock_test.test_type = TestType.QUIZ            # Enum
     mock_test.time_limit_minutes = 60              # int
@@ -478,11 +487,12 @@ async def test_update_test_syncs_sections_and_updates_question_explanation(
         mq.options.return_value = mq
         mq.filter.return_value = mq
         mq.delete.return_value = 0
-        if model == Test:
+        mq.all.return_value = []
+        if model is Test:
             mq.first.return_value = mock_test
-        elif model == QuestionBank:
+        elif model is QuestionBank:
             mq.first.return_value = mock_qb
-        elif model == TestQuestion:
+        elif model is TestQuestion:
             mq.delete.return_value = 0
         return mq
 

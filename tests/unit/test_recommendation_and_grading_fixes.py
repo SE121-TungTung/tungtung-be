@@ -293,6 +293,7 @@ async def test_ai_grade_writing_enriches_rule_fallback_without_changing_scores()
 
     with (
         patch("app.services.test.ai_grade.httpx.AsyncClient", return_value=mock_client),
+        patch.object(svc, "_is_grader_healthy", new=AsyncMock(return_value=True)),
         patch("app.services.test.ai_grade.call_gemini_json", new=AsyncMock(return_value=gemini_enriched)),
     ):
         out = await svc.ai_grade_writing(question=question, task_type=1, answer="HiHi, so greate")

@@ -140,3 +140,60 @@ def test_fsrs_other_ratings():
     
     assert state3 == ReviewState.LEARNING
     assert s3 == engine.w[0]
+
+
+def test_fsrs_edge_cases_and_monotonic_growth():
+    # Custom weights initialization
+    custom_w = [0.5] * 20
+    custom_engine = FSRSEngine(weights=custom_w)
+    assert custom_engine.w == custom_w
+
+    engine = FSRSEngine()
+    now = datetime(2026, 9, 25, 10, 0, 0)
+
+    # Non-NEW card with last_review_date=None falls back to retrievability=1.0
+    state, s, d, r, lapses, reps, due = engine.calculate_next_review(
+        rating=Rating.GOOD,
+        state=ReviewState.REVIEW,
+        stability=4.0,
+        difficulty=5.0,
+        retrievability=0.5,
+        lapses=0,
+        reps=2,
+        last_review_date=None,
+        now=now,
+    )
+    assert state == ReviewState.REVIEW
+    assert r == 1.0
+    assert reps == 3
+    assert due > now
+
+    # Unknown rating fallback in _rating_to_int returns 3 (GOOD)
+    assert engine._rating_to_int("UNKNOWN") == 3
+
+    # Interval strictly grows across repeated GOOD reviews
+    intervals = []
+    cur_state, cur_s, cur_d, cur_r, cur_lapses, cur_reps = (
+        ReviewState.NEW, 0.0, 0.0, 0.0, 0, 0
+    )
+    last_dt = None
+    cur_dt = now
+    for _ in range(4):
+        cur_state, cur_s, cur_d, cur_r, cur_lapses, cur_reps, due_dt = engine.calculate_next_review(
+            rating=Rating.GOOD,
+            state=cur_state,
+            stability=cur_s,
+            difficulty=cur_d,
+            retrievability=cur_r,
+            lapses=cur_lapses,
+            reps=cur_reps,
+            last_review_date=last_dt,
+            now=cur_dt,
+        )
+        interval = (due_dt - cur_dt).days
+        intervals.append(interval)
+        last_dt = cur_dt
+        cur_dt = due_dt
+    assert intervals == sorted(intervals)
+    assert intervals[-1] > intervals[0]
+

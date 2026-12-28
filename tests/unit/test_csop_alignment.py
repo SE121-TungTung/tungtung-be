@@ -160,10 +160,10 @@ def test_ga_csop_feasible_and_no_feasible():
     assert res.solver_status == "FEASIBLE"
     assert res.hard_violations == 0
 
-    # Impossible constraint -> NO_FEASIBLE
+    # Impossible constraint -> INFEASIBLE (empty room domain)
     classes[0].current_students = 999
     res_inf = run_ga_csop(classes, rooms, teachers, op, ScheduleConfig(population_size=10, generations=10, time_limit_seconds=2.0), dr)
-    assert res_inf.solver_status == "NO_FEASIBLE"
+    assert res_inf.solver_status == "INFEASIBLE"
     assert res_inf.hard_violations > 0
 
 

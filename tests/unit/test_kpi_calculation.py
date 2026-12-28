@@ -332,3 +332,218 @@ class TestSupportCalcFormula:
         result = svc.calculate_rates(payload)
         assert result["rate_above_avg"] == 1.0      # (15+5)/20
         assert result["rate_above_high"] == 0.25     # 5/20
+
+
+class TestKPICalculationServicePaths:
+    """Comprehensive unit tests for KPICalculationService orchestration and edge cases."""
+
+    def test_calculate_metric_score_remaining_branches(self):
+        # PERCENT/SCORE denominator <= 0
+        assert calc.calculate_metric_score(
+            Decimal("0.8"), Decimal("0.8"), Decimal("0.8"), Decimal("0.1"), MetricUnit.PERCENT
+        ) == Decimal("0.1")
+        # COUNT negative & target_max <= 0
+        assert calc.calculate_metric_score(
+            Decimal("-1"), Decimal("0"), Decimal("5"), Decimal("0.1"), MetricUnit.COUNT
+        ) == Decimal("0")
+        assert calc.calculate_metric_score(
+            Decimal("1"), Decimal("0"), Decimal("0"), Decimal("0.1"), MetricUnit.COUNT
+        ) == Decimal("0.1")
+        # Fallback unit=None branches
+        assert calc.calculate_metric_score(
+            Decimal("0.2"), Decimal("0.5"), Decimal("1.0"), Decimal("0.2"), None
+        ) == Decimal("0")
+        assert calc.calculate_metric_score(
+            Decimal("1.2"), Decimal("0.5"), Decimal("1.0"), Decimal("0.2"), None
+        ) == Decimal("0.2")
+        assert calc.calculate_metric_score(
+            Decimal("0.75"), Decimal("0.5"), Decimal("1.0"), Decimal("0.2"), None
+        ) == Decimal("0.1000")
+
+    def test_calculate_record_validation_errors(self):
+        from unittest.mock import MagicMock
+        from uuid import uuid4
+        from app.models.kpi import ApprovalStatus, KPIPeriod, KPIRecord, KPITemplate
+
+        rid = uuid4()
+        # Not found
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = None
+        with pytest.raises(ValueError, match="not found"):
+            calc.calculate_record(db, rid)
+
+        # Approved record rejected
+        approved = MagicMock(spec=KPIRecord, id=rid, approval_status=ApprovalStatus.APPROVED)
+        db.query.return_value.filter.return_value.first.return_value = approved
+        with pytest.raises(ValueError, match="đã được duyệt"):
+            calc.calculate_record(db, rid)
+
+        # Missing template
+        draft = MagicMock(spec=KPIRecord, id=rid, approval_status=ApprovalStatus.DRAFT, template_id=uuid4(), period_id=uuid4())
+        db.query.side_effect = [
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=draft)))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=None)))),
+        ]
+        with pytest.raises(ValueError, match="Template"):
+            calc.calculate_record(db, rid)
+
+        # Closed period rejected
+        tmpl = MagicMock(spec=KPITemplate, id=draft.template_id)
+        closed_period = MagicMock(spec=KPIPeriod, id=draft.period_id, is_active=False)
+        db.query.side_effect = [
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=draft)))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=tmpl)))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=closed_period)))),
+        ]
+        with pytest.raises(ValueError, match="đã đóng"):
+            calc.calculate_record(db, rid)
+
+    def test_calculate_record_auto_sync_override_and_notes(self):
+        from datetime import date
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from uuid import uuid4
+        from app.models.kpi import ApprovalStatus, BonusType, DataSource, KPIPeriod, KPIRecord, KPITemplate
+        from app.models.user import UserRole
+
+        rid, tid, pid, sid = uuid4(), uuid4(), uuid4(), uuid4()
+        m_header = SimpleNamespace(is_group_header=True)
+        m_auto_low = SimpleNamespace(
+            is_group_header=False, auto_source="ATTENDANCE_RATE",
+            target_min=Decimal("0.8"), target_max=Decimal("1.0"),
+            weight=Decimal("0.5"), unit=MetricUnit.PERCENT,
+        )
+        m_override = SimpleNamespace(
+            is_group_header=False, auto_source="GRADING_SLA",
+            target_min=Decimal("0.5"), target_max=Decimal("1.0"),
+            weight=Decimal("0.3"), unit=MetricUnit.PERCENT,
+        )
+        m_none = SimpleNamespace(
+            is_group_header=False, auto_source=None,
+            target_min=Decimal("0.0"), target_max=Decimal("1.0"),
+            weight=Decimal("0.2"), unit=MetricUnit.PERCENT,
+        )
+        r_header = SimpleNamespace(metric=m_header, actual_value=None, data_source=DataSource.MANUAL, override_reason=None, evidence=None, converted_score=None, note=None)
+        r_auto_low = SimpleNamespace(metric=m_auto_low, actual_value=None, data_source=DataSource.MANUAL, override_reason=None, evidence=None, converted_score=None, note=None)
+        r_override = SimpleNamespace(metric=m_override, actual_value=Decimal("0.9"), data_source=DataSource.MANUAL, override_reason="Admin adjusted", evidence={"detail": "ok"}, converted_score=None, note=None)
+        r_none = SimpleNamespace(metric=m_none, actual_value=None, data_source=DataSource.MANUAL, override_reason=None, evidence=None, converted_score=None, note=None)
+
+        record = SimpleNamespace(
+            id=rid, template_id=tid, period_id=pid, staff_id=sid,
+            approval_status=ApprovalStatus.DRAFT,
+            metric_results=[r_header, r_auto_low, r_override, r_none],
+            teaching_hours=Decimal("0"), total_score=Decimal("0"), bonus_amount=Decimal("0"),
+        )
+        tmpl = SimpleNamespace(id=tid, bonus_type=BonusType.FIXED_PER_PERIOD, max_bonus_amount=Decimal("10000000"))
+        period = SimpleNamespace(id=pid, is_active=True, start_date=date(2026, 9, 1), end_date=date(2026, 9, 30))
+        user = SimpleNamespace(id=sid, role=UserRole.TEACHER)
+
+        db = MagicMock()
+        db.query.side_effect = [
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=record)))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=tmpl)))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=period)))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=user)))),
+        ]
+        with (
+            patch("app.services.kpi.calculation_service.compute_teaching_hours", return_value={"total_hours": Decimal("20")}),
+            patch("app.services.kpi.calculation_service.compute_auto_metric", return_value=(Decimal("0.5"), {"detail": "low attendance"})),
+            patch("app.services.kpi.calculation_service.audit_service.log"),
+        ):
+            out = calc.calculate_record(db, rid, actor_id=sid, force_sync=False)
+
+        assert out.teaching_hours == Decimal("20")
+        assert r_auto_low.converted_score == Decimal("0")
+        assert "Dưới ngưỡng tối thiểu" in r_auto_low.note
+        assert r_override.actual_value == Decimal("0.9")  # preserved manual override
+        assert r_none.converted_score is None
+        assert db.commit.called
+
+    def test_bulk_calculate_period_and_recalculate_bonus(self):
+        from unittest.mock import MagicMock, patch
+        from uuid import uuid4
+        from app.models.kpi import BonusType
+
+        pid, r1_id, r2_id, tid = uuid4(), uuid4(), uuid4(), uuid4()
+        db = MagicMock()
+        db.query.return_value.filter.return_value.all.return_value = [
+            MagicMock(id=r1_id),
+            MagicMock(id=r2_id),
+        ]
+        with (
+            patch.object(calc, "calculate_record", side_effect=[MagicMock(), ValueError("boom")]),
+            patch("app.services.kpi.calculation_service.audit_service.log"),
+        ):
+            res = calc.bulk_calculate_period(db, pid, actor_id=uuid4())
+        assert res["total"] == 2
+        assert res["processed"] == 1
+        assert len(res["errors"]) == 1
+
+        # recalculate_bonus: missing record, missing template, PER_HOUR & unknown bonus_type
+        db2 = MagicMock()
+        db2.query.return_value.filter.return_value.first.return_value = None
+        with pytest.raises(ValueError, match="not found"):
+            calc.recalculate_bonus(db2, r1_id)
+
+        rec = MagicMock(id=r1_id, template_id=tid, total_score=Decimal("0.8"), teaching_hours=Decimal("10"))
+        tmpl_hour = MagicMock(bonus_type=BonusType.PER_HOUR, max_bonus_amount=Decimal("50000"))
+        db3 = MagicMock()
+        db3.query.side_effect = [
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=rec)))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=tmpl_hour)))),
+        ]
+        out = calc.recalculate_bonus(db3, r1_id)
+        assert out.bonus_amount == Decimal("400000.00")
+
+        # Unknown bonus_type -> 0.00
+        assert calc._calculate_bonus(Decimal("0.8"), MagicMock(bonus_type="OTHER", max_bonus_amount=100), Decimal("5")) == Decimal("0.00")
+
+    def test_get_live_preview_no_period_and_with_nudges(self):
+        from datetime import date, datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from uuid import uuid4
+        from app.models.kpi import BonusType
+        from app.models.user import UserRole
+
+        sid = uuid4()
+        # No active period
+        db_empty = MagicMock()
+        db_empty.query.return_value.filter.return_value.order_by.return_value.first.return_value = None
+        empty_res = calc.get_live_preview(db_empty, sid)
+        assert empty_res["period_id"] is None
+        assert empty_res["nudges"] == []
+
+        # Active period with weak ATTENDANCE_RATE, weak LESSON_PREP_RATE & urgent grading attempt
+        pid, tid = uuid4(), uuid4()
+        period = SimpleNamespace(id=pid, name="Tháng 9", start_date=date(2026, 9, 1), end_date=date(2026, 9, 30))
+        user = SimpleNamespace(id=sid, role=UserRole.TEACHER)
+        m1 = SimpleNamespace(id=uuid4(), is_group_header=False, metric_code="A1", metric_name="Chuyên cần", unit=MetricUnit.PERCENT, auto_source="ATTENDANCE_RATE", target_min=0.7, target_max=1.0, weight=0.5)
+        m2 = SimpleNamespace(id=uuid4(), is_group_header=False, metric_code="A2", metric_name="Giáo án", unit=MetricUnit.PERCENT, auto_source="LESSON_PREP_RATE", target_min=0.7, target_max=1.0, weight=0.5)
+        tmpl = SimpleNamespace(id=tid, metrics=[m1, m2], bonus_type=BonusType.FIXED_PER_PERIOD, max_bonus_amount=Decimal("1000000"))
+        rec = SimpleNamespace(template_id=tid, metric_results=[])
+        urgent_sub = datetime.now(timezone.utc) - timedelta(hours=40)
+
+        db = MagicMock()
+        db.query.side_effect = [
+            MagicMock(filter=MagicMock(return_value=MagicMock(order_by=MagicMock(return_value=MagicMock(first=MagicMock(return_value=period)))))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=user)))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=rec)))),
+            MagicMock(filter=MagicMock(return_value=MagicMock(first=MagicMock(return_value=tmpl)))),
+            MagicMock(join=MagicMock(return_value=MagicMock(filter=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[(urgent_sub,)])))))),
+        ]
+        with (
+            patch("app.services.kpi.calculation_service.compute_teaching_hours", return_value={"total_hours": Decimal("10"), "regular_hours": Decimal("8"), "substitute_hours": Decimal("2")}),
+            patch("app.services.kpi.calculation_service.compute_auto_metric", side_effect=[(Decimal("0.75"), {"detail": "att low"}), (Decimal("0.80"), {"detail": "prep low"})]),
+            patch("app.services.kpi.calculation_service.system_setting_service.get_setting_int", return_value=48),
+            patch("app.services.kpi.calculation_service._get_staff_class_ids", return_value=[uuid4()]),
+        ):
+            preview = calc.get_live_preview(db, sid)
+
+        assert preview["urgent_grading_count"] == 1
+        assert preview["avg_attendance_rate"] == 75.0
+        severities = [n["severity"] for n in preview["nudges"]]
+        assert "urgent" in severities
+        assert "warning" in severities
+        assert "info" in severities
+

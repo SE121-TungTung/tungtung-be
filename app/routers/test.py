@@ -42,7 +42,7 @@ from app.schemas.test.test_attempt import (
 
 from app.services.test.test import test_service
 from app.services.test.test_attempt_service import attempt_service
-from app.services.self_study_tasks import collect_test_mistakes
+from app.services.self_study.self_study_tasks import collect_test_mistakes
 
 from app.schemas.test.speaking import (
     PreUploadResponse,

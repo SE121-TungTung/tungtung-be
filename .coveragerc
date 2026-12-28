@@ -5,6 +5,9 @@ source =
     app/services/academic
     app/services/analytics
     app/services/schedule
+    app/services/adaptive_quiz
+    app/services/flashcard
+    app/services/finance
 omit =
     */__init__.py
     app/services/kpi/seed_kpi_templates.py
@@ -13,6 +16,10 @@ omit =
 fail_under = 80
 show_missing = True
 include =
+    app/services/adaptive_quiz/cat_engine.py
+    app/services/flashcard/fsrs_engine.py
+    app/services/finance/payment_service.py
+    app/services/schedule/hybrid_solver.py
     app/services/kpi/auto_metrics.py
     app/services/kpi/calculation_service.py
     app/services/kpi/dashboard_service.py

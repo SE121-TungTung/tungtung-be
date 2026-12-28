@@ -5,7 +5,8 @@ import sys
 from typing import Dict, Set, Tuple
 from uuid import UUID
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from app.core.database import SessionLocal
 from app.models.academic import ClassEnrollment

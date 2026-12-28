@@ -6,7 +6,8 @@ import sys
 import uuid
 from datetime import date, timedelta
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.stdout.reconfigure(encoding='utf-8')
 
 from app.core.database import SessionLocal
@@ -14,9 +15,9 @@ from app.models.academic import Class, Room, Course
 from app.models.user import User, UserRole
 from app.models.session_attendance import ClassSession
 from app.models.ga_schedule import GARun, GAScheduleProposal
-from app.schemas.ga_schedule import GAScheduleRequest
+from app.schemas.schedule.ga_schedule import GAScheduleRequest
 from app.services.schedule.ga_service import ga_schedule_service
-from app.services.schedule_service import schedule_service
+from app.services.schedule.schedule_service import schedule_service
 
 def test_e2e_schedule_run_and_apply():
     db = SessionLocal()
