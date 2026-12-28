@@ -79,16 +79,23 @@ def test_cluster_c_full_erp_chain():
     )
     db = MagicMock()
     db.query.return_value = _q(first_val=session)
-    with patch("app.services.academic.attendance_service.audit_service.log"):
-        qr_res = attendance_service.generate_qr_token(db, session.id, gv_id)
-    assert session.status == SessionStatus.IN_PROGRESS
-    assert qr_res.qr_svg_data_uri.startswith("data:image/svg+xml;base64,")
+    cfg = {
+        "min_rate_percent": 80.0,
+        "grace_period_min": 5,
+        "early_checkin_min": 15,
+        "alert_absence_count": 3,
+    }
+    with patch.object(attendance_service, "_get_config", return_value=cfg):
+        with patch("app.services.academic.attendance_service.audit_service.log"):
+            qr_res = attendance_service.generate_qr_token(db, session.id, gv_id)
+        assert session.status == SessionStatus.IN_PROGRESS
+        assert qr_res.qr_svg_data_uri.startswith("data:image/svg+xml;base64,")
 
-    # 2. Complete session
-    with patch("app.services.academic.attendance_service.audit_service.log"):
-        with patch.object(attendance_service, "update_enrollment_attendance_rate", return_value=1):
-            attendance_service.complete_session(db, session.id, gv_id, actor_role=UserRole.TEACHER)
-    assert session.status == SessionStatus.COMPLETED
+        # 2. Complete session
+        with patch("app.services.academic.attendance_service.audit_service.log"):
+            with patch.object(attendance_service, "update_enrollment_attendance_rate", return_value=1):
+                attendance_service.complete_session(db, session.id, gv_id, actor_role=UserRole.TEACHER)
+        assert session.status == SessionStatus.COMPLETED
 
     # 3. Substitution Flow B (admin assigns -> substitute confirms -> APPROVED)
     sub_session = SimpleNamespace(

@@ -24,7 +24,7 @@ from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse
 from app.core.exceptions import APIException
 from app.dependencies import (
-    get_current_user, get_current_admin_user,
+    get_current_user, get_current_active_user, get_current_admin_user,
     get_current_teacher_or_admin, require_any_role,
 )
 
@@ -61,11 +61,15 @@ def mark_attendance(
     Điểm danh hàng loạt.
     CHỈ cho phép khi session đang SCHEDULED hoặc IN_PROGRESS.
     """
+    is_admin = current_user.role in (
+        UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN
+    )
     attendance_service.bulk_mark_attendance(
         db=db,
         session_id=session_id,
         data=payload,
         marker_id=current_user.id,
+        is_admin=is_admin,
     )
     return ApiResponse(success=True, data={}, message="Điểm danh hàng loạt thành công")
 
@@ -282,7 +286,7 @@ def get_absent_alerts(
 @global_router.get("/config", response_model=ApiResponse[AttendanceConfigResponse])
 def get_attendance_config(
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_admin_user),
+    current_user=Depends(get_current_active_user),
 ):
     """Lấy cấu hình điểm danh."""
     res = attendance_service.get_attendance_config(db=db)

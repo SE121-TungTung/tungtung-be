@@ -160,6 +160,52 @@ class AttendanceService:
                 message=f"Bảng lương tháng {period_str} của buổi học này đã được duyệt/thanh toán, không thể thay đổi điểm danh.",
             )
 
+    def _ensure_within_open_window(
+        self,
+        db: Session,
+        session: ClassSession,
+        *,
+        is_admin: bool = False,
+        require_started: bool = False,
+    ) -> None:
+        """Enforce attendance.early_checkin_min window for non-admin actors."""
+        if is_admin:
+            return
+        s_date = getattr(session, "session_date", None)
+        s_time = getattr(session, "start_time", None)
+        if not s_date or not s_time:
+            return
+
+        early_min = self._get_config(db)["early_checkin_min"]
+        now_local = _now_utc().astimezone(APP_TZ)
+        start_local = _session_dt(s_date, s_time)
+        earliest_open = start_local - timedelta(minutes=early_min)
+
+        if require_started:
+            if (
+                (session.status == SessionStatus.SCHEDULED and now_local < start_local)
+                or now_local < earliest_open
+            ):
+                raise APIException(
+                    status_code=400,
+                    code="SESSION_NOT_STARTED_YET",
+                    message=(
+                        "Buổi học chưa bắt đầu, chưa thể đánh dấu hoàn thành "
+                        f"(bắt đầu lúc {start_local.strftime('%H:%M')} ngày {start_local.strftime('%d/%m/%Y')})."
+                    ),
+                )
+            return
+
+        if now_local < earliest_open:
+            raise APIException(
+                status_code=400,
+                code="SESSION_NOT_OPEN_YET",
+                message=(
+                    f"Chưa đến giờ mở lớp. Bạn có thể bắt đầu và mở điểm danh trước giờ học "
+                    f"{early_min} phút (từ {earliest_open.strftime('%H:%M')} ngày {earliest_open.strftime('%d/%m/%Y')})."
+                ),
+            )
+
     # ==========================================================
     # 0. SESSION LIFECYCLE (start / complete / auto-close)
     # ==========================================================
@@ -190,6 +236,13 @@ class AttendanceService:
                 code="INVALID_SESSION_STATUS",
                 message="Chỉ có thể bắt đầu buổi học đang ở trạng thái chưa diễn ra (scheduled).",
             )
+
+        self._ensure_within_open_window(
+            db,
+            session,
+            is_admin=(actor_role in ADMIN_ROLES),
+            require_started=False,
+        )
 
         now_utc = _now_utc()
         old_status = session.status.value
@@ -245,6 +298,13 @@ class AttendanceService:
                 code="INVALID_SESSION_STATUS",
                 message="Không thể hoàn thành buổi học đã hủy hoặc tạm hoãn.",
             )
+
+        self._ensure_within_open_window(
+            db,
+            session,
+            is_admin=(actor_role in ADMIN_ROLES),
+            require_started=True,
+        )
 
         now_utc = _now_utc()
         old_status = session.status.value
@@ -378,6 +438,7 @@ class AttendanceService:
         session_id: UUID,
         data: BatchAttendanceRequest,
         marker_id: UUID,
+        is_admin: bool = False,
     ):
         """
         Lưu hoặc Cập nhật điểm danh (Batch Upsert).
@@ -393,6 +454,9 @@ class AttendanceService:
                 message="Chỉ có thể điểm danh khi tiết học đang diễn ra hoặc chưa bắt đầu. "
                         "Sau khi kết thúc, chỉ có thể cập nhật ghi chú.",
             )
+        self._ensure_within_open_window(
+            db, session, is_admin=is_admin, require_started=False
+        )
         self._ensure_payroll_unlocked(db, session)
 
         now_utc = _now_utc()
@@ -564,6 +628,10 @@ class AttendanceService:
                 code="SESSION_ENDED",
                 message="Buổi học đã quá giờ kết thúc, không thể tạo mã QR.",
             )
+
+        self._ensure_within_open_window(
+            db, session, is_admin=is_admin, require_started=False
+        )
 
         # 32 bytes -> 43 URL-safe chars (fits safely inside String(64))
         token = secrets.token_urlsafe(32)

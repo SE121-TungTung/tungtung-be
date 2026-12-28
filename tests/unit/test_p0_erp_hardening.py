@@ -507,13 +507,22 @@ class TestAttendanceLifecycleAndQR:
     def test_complete_session_transitions_and_guards(self):
         teacher_id = uuid4()
         now_local = _now_utc().astimezone(APP_TZ)
+        start_time = (now_local - timedelta(minutes=30)).time().replace(microsecond=0)
+        if start_time >= now_local.time():
+            pytest.skip("Near midnight wraparound")
+        cfg = {
+            "min_rate_percent": 80.0,
+            "grace_period_min": 5,
+            "early_checkin_min": 15,
+            "alert_absence_count": 3,
+        }
         session = SimpleNamespace(
             id=uuid4(),
             class_id=uuid4(),
             teacher_id=teacher_id,
             substitute_teacher_id=None,
             session_date=now_local.date(),
-            start_time=time(8, 0),
+            start_time=start_time,
             status=SessionStatus.IN_PROGRESS,
             actual_start_time=None,
             actual_end_time=None,
@@ -521,9 +530,10 @@ class TestAttendanceLifecycleAndQR:
         )
         db = MagicMock()
         db.query.return_value = _make_query_mock(first_val=session)
-        with patch("app.services.academic.attendance_service.audit_service.log") as mock_audit:
-            with patch.object(attendance_service, "update_enrollment_attendance_rate", return_value=1):
-                res = attendance_service.complete_session(db, session.id, teacher_id, actor_role=UserRole.TEACHER)
+        with patch.object(attendance_service, "_get_config", return_value=cfg):
+            with patch("app.services.academic.attendance_service.audit_service.log") as mock_audit:
+                with patch.object(attendance_service, "update_enrollment_attendance_rate", return_value=1):
+                    res = attendance_service.complete_session(db, session.id, teacher_id, actor_role=UserRole.TEACHER)
         assert res.status == "completed"
         assert session.actual_end_time is not None
         assert session.actual_start_time is not None
@@ -625,9 +635,16 @@ class TestAttendanceLifecycleAndQR:
             items=[AttendanceUpdateItem(student_id=student_id, status=AttendanceStatus.LATE, late_minutes=0)],
             mark_completed=True,
         )
-        with patch("app.services.academic.attendance_service.audit_service.log"):
-            with patch.object(attendance_service, "update_enrollment_attendance_rate", return_value=1):
-                attendance_service.bulk_mark_attendance(db, session.id, payload, marker_id)
+        cfg = {
+            "min_rate_percent": 80.0,
+            "grace_period_min": 5,
+            "early_checkin_min": 15,
+            "alert_absence_count": 3,
+        }
+        with patch.object(attendance_service, "_get_config", return_value=cfg):
+            with patch("app.services.academic.attendance_service.audit_service.log"):
+                with patch.object(attendance_service, "update_enrollment_attendance_rate", return_value=1):
+                    attendance_service.bulk_mark_attendance(db, session.id, payload, marker_id)
 
         assert session.attendance_taken is True
         assert session.status == SessionStatus.COMPLETED
@@ -640,6 +657,101 @@ class TestAttendanceLifecycleAndQR:
         with pytest.raises(APIException) as exc:
             attendance_service.bulk_mark_attendance(db, session.id, payload, marker_id)
         assert exc.value.status_code == 400
+
+    def test_teacher_open_window_blocks_future_session_and_allows_admin(self):
+        teacher_id = uuid4()
+        admin_id = uuid4()
+        student_id = uuid4()
+        now_local = _now_utc().astimezone(APP_TZ)
+        future_start_dt = now_local + timedelta(hours=3)
+        future_end_dt = future_start_dt + timedelta(hours=1)
+        cfg = {
+            "min_rate_percent": 80.0,
+            "grace_period_min": 5,
+            "early_checkin_min": 15,
+            "alert_absence_count": 3,
+        }
+
+        def _make_future_session():
+            return SimpleNamespace(
+                id=uuid4(),
+                class_id=uuid4(),
+                teacher_id=teacher_id,
+                substitute_teacher_id=None,
+                session_date=future_start_dt.date(),
+                start_time=future_start_dt.time().replace(microsecond=0),
+                end_time=future_end_dt.time().replace(microsecond=0),
+                status=SessionStatus.SCHEDULED,
+                actual_start_time=None,
+                actual_end_time=None,
+                attendance_taken=False,
+                qr_token=None,
+                qr_expires_at=None,
+            )
+
+        payload = BatchAttendanceRequest(
+            items=[AttendanceUpdateItem(student_id=student_id, status=AttendanceStatus.PRESENT, late_minutes=0)],
+            mark_completed=False,
+        )
+
+        with patch.object(attendance_service, "_get_config", return_value=cfg):
+            # Teacher blocked on all 4 endpoints
+            s1 = _make_future_session()
+            db = MagicMock()
+            db.query.return_value = _make_query_mock(first_val=s1)
+            with pytest.raises(APIException) as e_start:
+                attendance_service.start_session(db, s1.id, teacher_id, actor_role=UserRole.TEACHER)
+            assert e_start.value.status_code == 400
+            assert e_start.value.code == "SESSION_NOT_OPEN_YET"
+
+            s2 = _make_future_session()
+            db.query.return_value = _make_query_mock(first_val=s2)
+            with pytest.raises(APIException) as e_qr:
+                attendance_service.generate_qr_token(db, s2.id, teacher_id, is_admin=False)
+            assert e_qr.value.status_code == 400
+            assert e_qr.value.code == "SESSION_NOT_OPEN_YET"
+
+            s3 = _make_future_session()
+            db.query.return_value = _make_query_mock(first_val=s3)
+            with pytest.raises(APIException) as e_mark:
+                attendance_service.bulk_mark_attendance(db, s3.id, payload, teacher_id, is_admin=False)
+            assert e_mark.value.status_code == 400
+            assert e_mark.value.code == "SESSION_NOT_OPEN_YET"
+
+            s4 = _make_future_session()
+            db.query.return_value = _make_query_mock(first_val=s4)
+            with pytest.raises(APIException) as e_comp:
+                attendance_service.complete_session(db, s4.id, teacher_id, actor_role=UserRole.TEACHER)
+            assert e_comp.value.status_code == 400
+            assert e_comp.value.code == "SESSION_NOT_STARTED_YET"
+
+            # Admin allowed on all 4 endpoints
+            with patch("app.services.academic.attendance_service.audit_service.log"):
+                with patch.object(attendance_service, "update_enrollment_attendance_rate", return_value=1):
+                    s_adm1 = _make_future_session()
+                    db.query.return_value = _make_query_mock(first_val=s_adm1)
+                    r1 = attendance_service.start_session(db, s_adm1.id, admin_id, actor_role=UserRole.CENTER_ADMIN)
+                    assert r1.status == "in_progress"
+
+                    s_adm2 = _make_future_session()
+                    db.query.return_value = _make_query_mock(first_val=s_adm2)
+                    r2 = attendance_service.generate_qr_token(db, s_adm2.id, admin_id, is_admin=True)
+                    assert r2.session_status == "in_progress"
+
+                    s_adm3 = _make_future_session()
+                    db.query.side_effect = [
+                        _make_query_mock(first_val=s_adm3),
+                        _make_query_mock(first_val=None),
+                        _make_query_mock(first_val=None),
+                    ]
+                    attendance_service.bulk_mark_attendance(db, s_adm3.id, payload, admin_id, is_admin=True)
+                    assert s_adm3.attendance_taken is True
+
+                    s_adm4 = _make_future_session()
+                    db.query.side_effect = None
+                    db.query.return_value = _make_query_mock(first_val=s_adm4)
+                    r4 = attendance_service.complete_session(db, s_adm4.id, admin_id, actor_role=UserRole.CENTER_ADMIN)
+                    assert r4.status == "completed"
 
     def test_self_check_in_all_branches(self):
         cfg = {
