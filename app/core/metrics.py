@@ -54,6 +54,43 @@ try:
         ["algorithm"],
         buckets=(100, 500, 1000, 2500, 5000, 10000, 30000, 60000),
     )
+    PROM_SCHEDULE_RUNS = Counter(
+        "tungtung_schedule_runs_total",
+        "Total scheduling solver runs",
+        ["algorithm", "status"],
+    )
+    PROM_AI_REQUESTS = Counter(
+        "tungtung_ai_requests_total",
+        "Total downstream AI service calls",
+        ["ai_service", "operation", "status"],
+    )
+    PROM_AI_LATENCY_MS = Histogram(
+        "tungtung_ai_request_duration_ms",
+        "Downstream AI call duration in milliseconds",
+        ["ai_service", "operation"],
+        buckets=(50, 150, 300, 750, 1500, 3000, 6000, 15000, 30000, 60000),
+    )
+    PROM_CELERY_TASKS = Counter(
+        "tungtung_celery_tasks_total",
+        "Total Celery task executions",
+        ["task", "status"],
+    )
+    PROM_CELERY_DURATION_MS = Histogram(
+        "tungtung_celery_task_duration_ms",
+        "Celery task execution duration in milliseconds",
+        ["task"],
+        buckets=(50, 200, 500, 1000, 5000, 15000, 60000, 300000),
+    )
+    PROM_AUTH_EVENTS = Counter(
+        "tungtung_auth_events_total",
+        "Authentication events by action and outcome",
+        ["action", "outcome"],
+    )
+    PROM_PAYMENT_EVENTS = Counter(
+        "tungtung_payment_events_total",
+        "Payment checkout and webhook events",
+        ["gateway", "stage", "outcome"],
+    )
     _PROM_AVAILABLE = True
 except Exception:
     _PROM_AVAILABLE = False
@@ -179,19 +216,125 @@ def update_db_pool_metrics(engine: Any) -> None:
             pass
 
 
-def record_schedule_solve_ms(algorithm: str, duration_ms: float) -> None:
+def record_schedule_solve_ms(algorithm: str, duration_ms: float, status: str = "completed") -> None:
     alg_tag = _safe_tag(algorithm)
+    status_tag = _safe_tag(status)
 
     if _PROM_AVAILABLE:
         try:
             PROM_SCHEDULE_SOLVE_MS.labels(algorithm=alg_tag).observe(duration_ms)
+            PROM_SCHEDULE_RUNS.labels(algorithm=alg_tag, status=status_tag).inc()
         except Exception:
             pass
 
     sd = _get_statsd()
     if sd is not None:
         try:
-            sd.histogram("schedule.solve_ms", duration_ms, tags=[f"algorithm:{alg_tag}"])
+            tags = [f"algorithm:{alg_tag}", f"status:{status_tag}"]
+            sd.distribution("schedule.solve_ms", duration_ms, tags=tags)
+            sd.increment("schedule.runs", tags=tags)
+        except Exception:
+            pass
+
+
+def record_ai_call(
+    ai_service: str,
+    operation: str,
+    status: str,
+    latency_ms: Optional[float] = None,
+) -> None:
+    svc_tag = _safe_tag(ai_service)
+    op_tag = _safe_tag(operation)
+    st_tag = _safe_tag(status)
+
+    if _PROM_AVAILABLE:
+        try:
+            PROM_AI_REQUESTS.labels(ai_service=svc_tag, operation=op_tag, status=st_tag).inc()
+            if latency_ms is not None:
+                PROM_AI_LATENCY_MS.labels(ai_service=svc_tag, operation=op_tag).observe(latency_ms)
+        except Exception:
+            pass
+
+    sd = _get_statsd()
+    if sd is not None:
+        try:
+            tags = [f"ai_service:{svc_tag}", f"operation:{op_tag}", f"status:{st_tag}"]
+            sd.increment("ai.requests", tags=tags)
+            if latency_ms is not None:
+                sd.distribution("ai.latency_ms", latency_ms, tags=tags)
+        except Exception:
+            pass
+
+
+def record_celery_task(
+    task_name: str,
+    status: str,
+    duration_ms: Optional[float] = None,
+) -> None:
+    short_name = str(task_name or "unknown").rsplit(".", 1)[-1]
+    t_tag = _safe_tag(short_name)
+    st_tag = _safe_tag(status)
+
+    if _PROM_AVAILABLE:
+        try:
+            PROM_CELERY_TASKS.labels(task=t_tag, status=st_tag).inc()
+            if duration_ms is not None:
+                PROM_CELERY_DURATION_MS.labels(task=t_tag).observe(duration_ms)
+        except Exception:
+            pass
+
+    sd = _get_statsd()
+    if sd is not None:
+        try:
+            tags = [f"task:{t_tag}", f"status:{st_tag}"]
+            sd.increment("celery.tasks", tags=tags)
+            if duration_ms is not None:
+                sd.distribution("celery.duration_ms", duration_ms, tags=tags)
+        except Exception:
+            pass
+
+
+def record_auth_event(action: str, outcome: str) -> None:
+    a_tag = _safe_tag(action)
+    o_tag = _safe_tag(outcome)
+
+    if _PROM_AVAILABLE:
+        try:
+            PROM_AUTH_EVENTS.labels(action=a_tag, outcome=o_tag).inc()
+        except Exception:
+            pass
+
+    sd = _get_statsd()
+    if sd is not None:
+        try:
+            sd.increment("auth.events", tags=[f"action:{a_tag}", f"outcome:{o_tag}"])
+        except Exception:
+            pass
+
+
+def record_payment_event(
+    gateway: str,
+    stage: str,
+    outcome: str,
+    amount_vnd: Optional[float] = None,
+) -> None:
+    gw_tag = _safe_tag(gateway)
+    st_tag = _safe_tag(stage)
+    o_tag = _safe_tag(outcome)
+
+    if _PROM_AVAILABLE:
+        try:
+            PROM_PAYMENT_EVENTS.labels(gateway=gw_tag, stage=st_tag, outcome=o_tag).inc()
+        except Exception:
+            pass
+
+    sd = _get_statsd()
+    if sd is not None:
+        try:
+            tags = [f"gateway:{gw_tag}", f"stage:{st_tag}", f"outcome:{o_tag}"]
+            sd.increment("payment.events", tags=tags)
+            if outcome == "success" and amount_vnd is not None and amount_vnd > 0:
+                sd.distribution("payment.amount_vnd", float(amount_vnd), tags=[f"gateway:{gw_tag}", f"stage:{st_tag}"])
         except Exception:
             pass
 

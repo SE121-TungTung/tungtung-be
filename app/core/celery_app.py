@@ -1,6 +1,10 @@
+import threading
+import time
 from celery import Celery
 from celery.schedules import crontab
+from celery.signals import task_postrun, task_prerun
 from app.core.config import settings
+from app.core.metrics import record_celery_task
 
 celery_app = Celery(
     "tungtung_tasks",
@@ -35,3 +39,31 @@ celery_app.conf.update(
         },
     },
 )
+
+_TASK_START_LOCK = threading.Lock()
+_TASK_START_TIMES: dict[str, float] = {}
+_MAX_TRACKED_TASKS = 1000
+
+
+@task_prerun.connect
+def _on_task_prerun(task_id=None, **_kwargs) -> None:
+    if not task_id:
+        return
+    with _TASK_START_LOCK:
+        if len(_TASK_START_TIMES) >= _MAX_TRACKED_TASKS:
+            oldest_key = next(iter(_TASK_START_TIMES))
+            _TASK_START_TIMES.pop(oldest_key, None)
+        _TASK_START_TIMES[str(task_id)] = time.perf_counter()
+
+
+@task_postrun.connect
+def _on_task_postrun(task_id=None, task=None, state=None, **_kwargs) -> None:
+    duration_ms = None
+    if task_id:
+        with _TASK_START_LOCK:
+            started = _TASK_START_TIMES.pop(str(task_id), None)
+        if started is not None:
+            duration_ms = (time.perf_counter() - started) * 1000.0
+    task_name = getattr(task, "name", None) or "unknown"
+    status = str(state or "unknown").lower()
+    record_celery_task(task_name=task_name, status=status, duration_ms=duration_ms)

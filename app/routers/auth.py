@@ -17,6 +17,7 @@ from app.core.security import (
 from app.core.route import ResponseWrapperRoute
 from app.schemas.base_schema import ApiResponse
 from app.core.exceptions import APIException
+from app.core.metrics import record_auth_event
 
 from app.schemas.system.token import (
     Token, LoginRequest, LoginResponse, 
@@ -56,6 +57,7 @@ def login(
     user = user_service.authenticate_user_sync(db, form_data.username, form_data.password)
     
     if not user:
+        record_auth_event("login", "failed")
         raise APIException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="AUTH_FAILED",
@@ -63,6 +65,7 @@ def login(
         )
     
     if user.status != UserStatus.ACTIVE:
+        record_auth_event("login", "inactive")
         raise APIException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="ACCOUNT_INACTIVE",
@@ -74,6 +77,7 @@ def login(
         expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     )
     refresh_token = create_refresh_token(subject=user.email)
+    record_auth_event("login", "success")
 
     return ApiResponse(data={
         "access_token": access_token,
@@ -91,6 +95,7 @@ def login_json(
     user = user_service.authenticate_user_sync(db, login_data.email, login_data.password)
     
     if not user:
+        record_auth_event("login_json", "failed")
         raise APIException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="AUTH_FAILED",
@@ -102,6 +107,7 @@ def login_json(
         or getattr(user.status, "value", None) == UserStatus.ACTIVE.value
     )
     if not is_active_login:
+        record_auth_event("login_json", "inactive")
         raise APIException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="ACCOUNT_INACTIVE",
@@ -122,6 +128,7 @@ def login_json(
             db, user.id, login_data.guest_session_id, commit=False
         )
     db.commit()
+    record_auth_event("login_json", "success")
 
     return ApiResponse(data={
         "access_token": access_token,
@@ -144,14 +151,17 @@ async def refresh_token(
         )
         
         if payload.get("type") != "refresh":
+            record_auth_event("refresh", "failed")
             raise APIException(status_code=401, code="INVALID_TOKEN_TYPE", message="Invalid token type")
         
         jti = payload.get("jti")
         if jti and is_refresh_token_revoked(jti):
+            record_auth_event("refresh", "revoked")
             raise APIException(status_code=401, code="TOKEN_REVOKED", message="Token has been revoked")
         
         email: str = payload.get("sub")
         if email is None:
+            record_auth_event("refresh", "failed")
             raise APIException(status_code=401, code="INVALID_TOKEN", message="Invalid token")
         
         user = user_repository.get_by_email(db, email)
@@ -160,12 +170,14 @@ async def refresh_token(
             or getattr(user.status, "value", None) == UserStatus.ACTIVE.value
         )
         if not is_active:
+            record_auth_event("refresh", "inactive")
             raise APIException(status_code=401, code="USER_INACTIVE", message="User not found or inactive")
         
         access_token = create_access_token(
             subject=email, 
             expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
         )
+        record_auth_event("refresh", "success")
         
         return ApiResponse(data={
             "access_token": access_token,
@@ -174,6 +186,7 @@ async def refresh_token(
         })
         
     except JWTError:
+        record_auth_event("refresh", "failed")
         raise APIException(status_code=401, code="VALIDATION_FAILED", message="Could not validate credentials")
 
 @router.post("/password-reset/request", response_model=ApiResponse[PasswordResetResponse])
@@ -249,6 +262,7 @@ async def guest_login(db: Session = Depends(get_db)):
         expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
     )
     refresh_token = create_refresh_token(subject=guest_user.email)
+    record_auth_event("guest_login", "success")
 
     return ApiResponse(data={
         "access_token": access_token,
@@ -278,6 +292,7 @@ async def register(
 ):
     """Self-register a new GUEST_STUDENT account and return JWT tokens."""
     user = await user_service.register_guest_student(db=db, payload=payload)
+    record_auth_event("register", "success")
     return ApiResponse(data=_issue_login_tokens(user))
 
 
@@ -292,4 +307,5 @@ async def oauth_supabase(
         supabase_access_token=payload.supabase_access_token,
         guest_session_id=payload.guest_session_id,
     )
+    record_auth_event("oauth", "success")
     return ApiResponse(data=_issue_login_tokens(user))
