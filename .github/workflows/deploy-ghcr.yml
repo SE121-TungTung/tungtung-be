@@ -155,4 +155,5 @@ jobs:
             else
               docker compose -f docker-compose.prod.yml up -d --no-deps "${{ env.SERVICE_NAME }}"
             fi
+            docker exec tungtung-proxy nginx -s reload || true
             docker image prune -f
