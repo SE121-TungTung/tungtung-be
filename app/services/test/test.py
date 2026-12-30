@@ -2101,6 +2101,21 @@ class TestService:
                             group_instructions, order_numbers
                         )
 
+                    group_qtype = (
+                        group.question_type.value
+                        if hasattr(group.question_type, "value")
+                        else str(group.question_type or "")
+                    )
+                    if group_qtype == "summary_completion" and order_numbers:
+                        for q_item in questions:
+                            q_text = q_item.get("question_text")
+                            if isinstance(q_text, str) and "{{" in q_text:
+                                q_item["question_text"] = (
+                                    self._normalize_placeholder_numbers(
+                                        q_text, order_numbers
+                                    )
+                                )
+
                     groups.append({
                         "id": group.id,
                         "name": group.name,
