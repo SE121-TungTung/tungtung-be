@@ -4,13 +4,12 @@ from jose import jwt, JWTError
 from passlib.context import CryptContext
 from fastapi import HTTPException, status, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
-from app.models.user import User
+from app.models.user import User, PasswordResetOTP
 import secrets
-import random
-from app.models.user import PasswordResetOTP
 
 db = get_db()
 
@@ -65,45 +64,73 @@ def get_jti_from_token(token: str) -> Optional[str]:
     except JWTError:
         return None
 
-def create_password_reset_token(email: str, db: Session) -> str:
-    # """Create password reset token"""
-    # expire = datetime.now() + timedelta(minutes=settings.RESET_TOKEN_EXPIRE_MINUTES)
-    
-    # to_encode = {
-    #     "exp": expire,
-    #     "sub": email,
-    #     "type": "reset"
-    # }
-    # return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
-    otp_code = ''.join(random.choices('0123456789', k=6))
-    
-    # Lưu vào DB thay vì encode JWT
-    expires_at = datetime.utcnow() + timedelta(minutes=30)
+def create_password_reset_token(email: str, db: Session, *, commit: bool = True) -> str:
+    """Create a cryptographically random 6-digit password reset OTP and invalidate prior unused OTPs."""
+    normalized_email = (email or "").strip().lower()
+    otp_code = f"{secrets.randbelow(1_000_000):06d}"
+
+    (
+        db.query(PasswordResetOTP)
+        .filter(
+            func.lower(PasswordResetOTP.email) == normalized_email,
+            or_(PasswordResetOTP.used.is_(False), PasswordResetOTP.used.is_(None)),
+            PasswordResetOTP.deleted_at.is_(None),
+        )
+        .update({"used": True}, synchronize_session=False)
+    )
+
+    expire_minutes = settings.RESET_TOKEN_EXPIRE_MINUTES or 30
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=expire_minutes)
     otp = PasswordResetOTP(
-        email=email,
+        email=normalized_email,
         otp_code=otp_code,
-        expires_at=expires_at
+        expires_at=expires_at,
+        used=False,
     )
     db.add(otp)
-    db.commit()
-    
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+
     return otp_code
 
-def verify_password_reset_token(token: str, db: Session) -> Optional[str]:
-    # """Verify and decode password reset token"""
-    # try:
-    #     payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-    #     if payload.get("type") != "reset":
-    #         return None
-    #     email: str = payload.get("sub")
-    #     return email
-    # except JWTError:
-    #     return None
-    otp = db.query(PasswordResetOTP).filter_by(otp_code=token).first()
-    
-    if not otp or datetime.now(timezone.utc) > otp.expires_at:
+
+def verify_password_reset_token(
+    token: str,
+    db: Session,
+    *,
+    mark_used: bool = False,
+) -> Optional[str]:
+    """Verify the latest unused, non-expired password reset OTP and optionally mark it used."""
+    cleaned_token = (token or "").strip()
+    if not cleaned_token:
         return None
-    
+
+    otp = (
+        db.query(PasswordResetOTP)
+        .filter(
+            PasswordResetOTP.otp_code == cleaned_token,
+            PasswordResetOTP.used.is_(False),
+            PasswordResetOTP.deleted_at.is_(None),
+        )
+        .order_by(PasswordResetOTP.created_at.desc())
+        .first()
+    )
+
+    if not otp or not otp.expires_at:
+        return None
+
+    expires_at = otp.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if datetime.now(timezone.utc) > expires_at:
+        return None
+
+    if mark_used:
+        otp.used = True
+
     return otp.email
 
 def create_access_token(
@@ -119,7 +146,9 @@ def create_access_token(
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
+def verify_password(plain_password: str, hashed_password: Optional[str]) -> bool:
+    if not hashed_password:
+        return False
     return pwd_context.verify(plain_password, hashed_password)
 
 def get_password_hash(password: str) -> str:

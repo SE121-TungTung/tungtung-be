@@ -36,6 +36,7 @@ class PronunciationPractice(BaseModel):
             TargetType,
             values_callable=lambda obj: [e.value for e in obj],
             native_enum=False,
+            length=32,
             name="pronunciation_target_type",
         ),
         nullable=False,

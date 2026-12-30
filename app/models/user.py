@@ -33,7 +33,7 @@ class User(BaseModel):
     supabase_uid = Column(String(128), nullable=True)
     auth_provider = Column(String(32), nullable=False, server_default='local', default='local')
     role = Column(Enum(UserRole, values_callable=lambda obj: [e.value for e in obj], 
-        native_enum=False, name='user_role'), default=UserRole.STUDENT, nullable=False)
+        native_enum=False, length=32, name='user_role'), default=UserRole.STUDENT, nullable=False)
     status = Column(Enum(UserStatus, values_callable=lambda obj: [e.value for e in obj], 
         native_enum=False, name='user_status'), default=UserStatus.ACTIVE, nullable=False)
     

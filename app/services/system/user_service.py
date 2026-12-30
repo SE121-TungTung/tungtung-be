@@ -5,6 +5,7 @@ from uuid import UUID
 import uuid
 
 from fastapi import HTTPException, status, BackgroundTasks, UploadFile
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, or_, select
 
@@ -235,12 +236,19 @@ class UserService(BaseService):
 
     @staticmethod
     def _split_full_name(full_name: str) -> tuple[str, str]:
-        """Split full name into (first_name, last_name) compatible with User schema."""
-        cleaned = " ".join(full_name.strip().split())
+        """Split full name into non-empty (first_name, last_name) compatible with User schema (<= 100 chars)."""
+        cleaned = " ".join((full_name or "").strip().split())
+        if not cleaned:
+            return "User", "-"
+
         parts = cleaned.split(" ", 1)
         if len(parts) > 1:
-            return parts[1], parts[0]
-        return cleaned, ""
+            first_name = parts[1][:100].strip()
+            last_name = parts[0][:100].strip()
+            return first_name or last_name or "User", last_name or "-"
+
+        single = cleaned[:100].strip() or "User"
+        return single, "-"
 
     async def request_registration_otp(self, db: Session, email: str, full_name: str) -> dict:
         """Issue and email a 6-digit registration OTP unless EMAIL_VERIFICATION_MODE is bypass."""
@@ -262,12 +270,25 @@ class UserService(BaseService):
             }
 
         otp_code = await registration_otp_store.issue_otp(normalized_email)
-        await email_service.send_registration_otp_email(
-            email=normalized_email,
-            full_name=full_name.strip(),
-            otp_code=otp_code,
-            expires_minutes=OTP_TTL_SECONDS // 60,
-        )
+        try:
+            sent = await email_service.send_registration_otp_email(
+                email=normalized_email,
+                full_name=full_name.strip(),
+                otp_code=otp_code,
+                expires_minutes=OTP_TTL_SECONDS // 60,
+            )
+        except Exception:
+            await registration_otp_store.revoke_otp(normalized_email)
+            raise
+
+        if not sent:
+            await registration_otp_store.revoke_otp(normalized_email)
+            raise APIException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="EMAIL_DELIVERY_FAILED",
+                message="Không thể gửi email mã xác thực OTP lúc này. Vui lòng thử lại sau.",
+            )
+
         return {
             "sent": True,
             "sandbox_mode": mode == "sandbox",
@@ -286,14 +307,15 @@ class UserService(BaseService):
             )
 
         mode = (settings.EMAIL_VERIFICATION_MODE or "sandbox").strip().lower()
-        if mode != "bypass":
+        requires_otp = mode != "bypass"
+        if requires_otp:
             if not payload.otp_code:
                 raise APIException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     code="OTP_REQUIRED",
                     message="Vui lòng nhập mã OTP xác thực email.",
                 )
-            await registration_otp_store.verify_and_consume(normalized_email, payload.otp_code)
+            await registration_otp_store.verify_otp(normalized_email, payload.otp_code)
 
         first_name, last_name = self._split_full_name(payload.full_name)
         user_data = {
@@ -308,21 +330,35 @@ class UserService(BaseService):
             "is_first_login": False,
             "must_change_password": False,
         }
-        user = self.repository.create_user(db, user_data, default_class_id=None)
+        try:
+            user = self.repository.create_user(db, user_data, default_class_id=None)
 
-        db.add(
-            Lead(
-                full_name=payload.full_name.strip(),
-                email=normalized_email,
-                phone=payload.phone,
-                user_id=user.id,
-                guest_session_id=payload.guest_session_id,
-                source="self_register",
-                status=LeadStatus.NEW,
+            db.add(
+                Lead(
+                    full_name=payload.full_name.strip()[:200],
+                    email=normalized_email,
+                    phone=payload.phone,
+                    user_id=user.id,
+                    guest_session_id=payload.guest_session_id,
+                    source="self_register",
+                    status=LeadStatus.NEW,
+                )
             )
-        )
-        self.claim_guest_attempts(db, user.id, payload.guest_session_id, commit=False)
-        db.commit()
+            self.claim_guest_attempts(db, user.id, payload.guest_session_id, commit=False)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if self.repository.get_by_email(db, normalized_email):
+                raise APIException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="EMAIL_ALREADY_REGISTERED",
+                    message="Email này đã được đăng ký. Vui lòng đăng nhập.",
+                )
+            raise
+
+        if requires_otp:
+            await registration_otp_store.consume_otp(normalized_email)
+
         db.refresh(user)
         return user
 
@@ -335,14 +371,10 @@ class UserService(BaseService):
         """Verify Supabase Google OAuth token, resolve or provision User + Lead, and claim guest attempts."""
         claims = await verify_supabase_access_token(supabase_access_token)
 
-        user = self.repository.get_by_supabase_uid(db, claims.sub)
-        if not user:
-            user = self.repository.get_by_email(db, claims.email)
-
-        if user:
+        def _apply_existing_oauth_login(existing_user: User) -> User:
             is_active = (
-                user.status == UserStatus.ACTIVE
-                or getattr(user.status, "value", None) == UserStatus.ACTIVE.value
+                existing_user.status == UserStatus.ACTIVE
+                or getattr(existing_user.status, "value", None) == UserStatus.ACTIVE.value
             )
             if not is_active:
                 raise APIException(
@@ -350,31 +382,43 @@ class UserService(BaseService):
                     code="ACCOUNT_INACTIVE",
                     message="Account is not active",
                 )
-            if not user.supabase_uid:
-                user.supabase_uid = claims.sub
-            user.last_login = datetime.now(timezone.utc)
-            user.failed_login_attempts = 0
-        else:
-            display_name = claims.full_name or claims.email.split("@", 1)[0]
-            first_name, last_name = self._split_full_name(display_name)
-            user_data = {
-                "email": claims.email,
-                "password_hash": None,
-                "supabase_uid": claims.sub,
-                "auth_provider": "google",
-                "avatar_url": claims.avatar_url,
-                "first_name": first_name,
-                "last_name": last_name,
-                "role": UserRole.GUEST_STUDENT,
-                "status": UserStatus.ACTIVE,
-                "is_first_login": False,
-                "must_change_password": False,
-                "last_login": datetime.now(timezone.utc),
-            }
+            if not existing_user.supabase_uid:
+                existing_user.supabase_uid = claims.sub
+            existing_user.last_login = datetime.now(timezone.utc)
+            existing_user.failed_login_attempts = 0
+            self.claim_guest_attempts(db, existing_user.id, guest_session_id, commit=False)
+            db.commit()
+            db.refresh(existing_user)
+            return existing_user
+
+        user = self.repository.get_by_supabase_uid(db, claims.sub)
+        if not user:
+            user = self.repository.get_by_email(db, claims.email)
+
+        if user:
+            return _apply_existing_oauth_login(user)
+
+        display_name = (claims.full_name or claims.email.split("@", 1)[0]).strip()[:200]
+        first_name, last_name = self._split_full_name(display_name)
+        user_data = {
+            "email": claims.email,
+            "password_hash": None,
+            "supabase_uid": claims.sub,
+            "auth_provider": "google",
+            "avatar_url": claims.avatar_url,
+            "first_name": first_name,
+            "last_name": last_name,
+            "role": UserRole.GUEST_STUDENT,
+            "status": UserStatus.ACTIVE,
+            "is_first_login": False,
+            "must_change_password": False,
+            "last_login": datetime.now(timezone.utc),
+        }
+        try:
             user = self.repository.create_user(db, user_data, default_class_id=None)
             db.add(
                 Lead(
-                    full_name=display_name,
+                    full_name=display_name or f"{first_name} {last_name}".strip(),
                     email=claims.email,
                     user_id=user.id,
                     guest_session_id=guest_session_id,
@@ -382,11 +426,23 @@ class UserService(BaseService):
                     status=LeadStatus.NEW,
                 )
             )
-
-        self.claim_guest_attempts(db, user.id, guest_session_id, commit=False)
-        db.commit()
-        db.refresh(user)
-        return user
+            self.claim_guest_attempts(db, user.id, guest_session_id, commit=False)
+            db.commit()
+            db.refresh(user)
+            return user
+        except IntegrityError:
+            db.rollback()
+            existing_user = (
+                self.repository.get_by_supabase_uid(db, claims.sub)
+                or self.repository.get_by_email(db, claims.email)
+            )
+            if not existing_user:
+                raise
+            logger.info(
+                "Resolved concurrent Supabase OAuth provisioning race for email=%s",
+                claims.email,
+            )
+            return _apply_existing_oauth_login(existing_user)
 
     def claim_guest_attempts(
         self,
@@ -591,6 +647,12 @@ class UserService(BaseService):
         return self.repository.update(db, db_obj=user, obj_in=update_data)
     
     async def change_password(self, db: Session, user: User, password_update: UserPasswordUpdate) -> User:
+        if not user.password_hash:
+            raise APIException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="OAUTH_ONLY_ACCOUNT",
+                message="Tài khoản này đăng nhập bằng Google và chưa có mật khẩu. Vui lòng dùng Quên mật khẩu để thiết lập mật khẩu.",
+            )
         # Verify current password
         if not verify_password(password_update.current_password, user.password_hash):
             raise HTTPException(
@@ -611,16 +673,28 @@ class UserService(BaseService):
             # Still return success to prevent email enumeration
             return False
         
-        # Create reset token
-        reset_token = create_password_reset_token(user.email, db)
+        # Create reset token without committing until email delivery succeeds
+        reset_token = create_password_reset_token(user.email, db, commit=False)
         
-        # Send email
-        await email_service.send_password_reset_email(
-            email=user.email,
-            username=f"{user.first_name} {user.last_name}",
-            reset_token=reset_token
-        )
-        
+        try:
+            sent = await email_service.send_password_reset_email(
+                email=user.email,
+                username=f"{user.first_name} {user.last_name}",
+                reset_token=reset_token
+            )
+        except Exception:
+            db.rollback()
+            raise
+
+        if not sent:
+            db.rollback()
+            raise APIException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="EMAIL_DELIVERY_FAILED",
+                message="Không thể gửi email đặt lại mật khẩu lúc này. Vui lòng thử lại sau.",
+            )
+
+        db.commit()
         return True
     
     async def reset_password(
@@ -630,8 +704,8 @@ class UserService(BaseService):
         new_password: str
     ) -> User:
         """Reset password using token"""
-        # Verify token
-        email = verify_password_reset_token(token, db)
+        # Verify token and mark it used in the same transaction
+        email = verify_password_reset_token(token, db, mark_used=True)
         if not email:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -641,6 +715,7 @@ class UserService(BaseService):
         # Get user
         user = self.repository.get_by_email(db, email)
         if not user:
+            db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="User not found"
@@ -650,7 +725,7 @@ class UserService(BaseService):
         user.password_hash = get_password_hash(new_password)
         user.must_change_password = False
         user.is_first_login = False
-        user.updated_at = datetime.utcnow()
+        user.updated_at = datetime.now(timezone.utc)
 
         await notification_service.send_notification(
             db=db,
