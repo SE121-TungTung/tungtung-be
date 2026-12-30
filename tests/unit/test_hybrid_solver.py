@@ -147,7 +147,7 @@ class TestHybridSel:
         teachers, rooms, classes, op, dr = _base_entities()
         cfg = ScheduleConfig(
             population_size=4,
-            generations=50,
+            generations=5000,
             time_limit_seconds=0.05,
             solver_seed=42,
         )
