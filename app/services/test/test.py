@@ -1992,6 +1992,23 @@ class TestService:
 
         return test
 
+    @staticmethod
+    def _normalize_placeholder_numbers(text: str, order_numbers: List[int]) -> str:
+        """Remap {{N}} placeholders to actual group order_numbers when extracted into a subset test."""
+        if not text or not order_numbers:
+            return text
+        pattern = re.compile(r"\{\{\s*(\d+)\s*\}\}")
+        matches = [int(m.group(1)) for m in pattern.finditer(text)]
+        if not matches:
+            return text
+        distinct_nums = sorted(set(matches))
+        if len(distinct_nums) != len(order_numbers):
+            return text
+        if set(distinct_nums) == set(order_numbers):
+            return text
+        mapping = {old: new for old, new in zip(distinct_nums, order_numbers)}
+        return pattern.sub(lambda m: f"{{{{{mapping[int(m.group(1))]}}}}}", text)
+
     # ============================================================
     # BUILD RESPONSE
     # ============================================================
@@ -2021,7 +2038,7 @@ class TestService:
                         if extra_meta:
                             raw_group_meta = extra_meta.get("group_metadata")
                             if isinstance(raw_group_meta, dict):
-                                group_metadata.update(raw_group_meta)
+                                group_metadata.update(dict(raw_group_meta))
                             raw_template = extra_meta.get("group_template")
                             if isinstance(raw_template, str) and raw_template.strip():
                                 group_metadata["template"] = raw_template
@@ -2064,12 +2081,32 @@ class TestService:
                             "internal_metadata": qb.extra_metadata,
                         })
 
+                    order_numbers = [
+                        int(q["order_number"])
+                        for q in questions
+                        if isinstance(q.get("order_number"), int)
+                    ]
+                    if isinstance(group_metadata.get("template"), str):
+                        group_metadata["template"] = self._normalize_placeholder_numbers(
+                            group_metadata["template"], order_numbers
+                        )
+
+                    group_instructions = group.instructions
+                    if (
+                        isinstance(group_instructions, str)
+                        and "|" in group_instructions
+                        and "{{" in group_instructions
+                    ):
+                        group_instructions = self._normalize_placeholder_numbers(
+                            group_instructions, order_numbers
+                        )
+
                     groups.append({
                         "id": group.id,
                         "name": group.name,
                         "order_number": group.order_number,
                         "question_type": group.question_type.value if hasattr(group.question_type, "value") else group.question_type,
-                        "instructions": group.instructions,
+                        "instructions": group_instructions,
                         "image_url": group.image_url,
                         "metadata": group_metadata or None,
                         "questions": questions
