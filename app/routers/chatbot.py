@@ -221,6 +221,8 @@ def _ensure_chatbot_documents_schema(db: Session):
 # Step 1: Khai báo Router với ResponseWrapperRoute
 router = APIRouter(tags=["Chatbot"], prefix="/chatbot", route_class=ResponseWrapperRoute)
 
+from app.schemas.ai.chatbot import PageContext, sanitize_page_context
+
 # --- DTOs ---
 class UserChatRequest(BaseModel):
     message: str
@@ -228,6 +230,7 @@ class UserChatRequest(BaseModel):
     retrieval_mode: str = "hybrid_rerank"
     top_k: int = 4
     simulate_429: bool = False
+    page_context: Optional[PageContext] = None
 
 # --- Background task for uploading to AI server ---
 async def _process_upload_to_ai(
@@ -405,6 +408,7 @@ async def chat_with_ai(
             catalog_snapshot=catalog_snapshot,
             agent_rpm_exceeded=not rpm_ok,
             gateway_rpm_checked=True,
+            page_context=sanitize_page_context(request.page_context),
         )
         return ApiResponse(data=response)
     except APIException:
@@ -453,6 +457,7 @@ async def chat_with_ai_stream(
             catalog_snapshot=catalog_snapshot,
             agent_rpm_exceeded=not rpm_ok,
             gateway_rpm_checked=True,
+            page_context=sanitize_page_context(request.page_context),
         )
 
         async def sse_wrapper():
