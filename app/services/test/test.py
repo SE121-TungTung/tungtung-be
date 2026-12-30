@@ -50,7 +50,10 @@ from app.models.test import (
     TestAttempt,
     AttemptStatus,
     DifficultyLevel,
-    SkillArea
+    SkillArea,
+    TestVisibility,
+    ContentScope,
+    ContentStatus,
 )
 from app.models.file_upload import UploadType, AccessLevel
 
@@ -195,8 +198,13 @@ class TestService:
         sections_data: List[TestSectionCreate],
         user_id: UUID,
         uploaded_map: Dict[str, str],
+        previous_question_ids: Optional[set] = None,
+        previous_passage_ids: Optional[set] = None,
     ) -> None:
         global_order = 1
+        seen_question_ids: set = set()
+        prev_q_ids = previous_question_ids or set()
+        prev_p_ids = previous_passage_ids or set()
 
         for sec in sections_data:
             section = TestSection(
@@ -213,7 +221,24 @@ class TestService:
 
             for part in sec.parts:
                 passage_id = part.passage_id
-                if not passage_id and part.passage:
+                if passage_id:
+                    existing_passage = (
+                        db.query(ContentPassage)
+                        .filter(
+                            ContentPassage.id == passage_id,
+                            ContentPassage.deleted_at.is_(None),
+                            ContentPassage.status == ContentStatus.ACTIVE,
+                        )
+                        .first()
+                    )
+                    if not existing_passage:
+                        raise HTTPException(status_code=400, detail=f"Passage {passage_id} not found")
+                    if passage_id not in prev_p_ids:
+                        db.query(ContentPassage).filter(ContentPassage.id == passage_id).update(
+                            {ContentPassage.usage_count: func.coalesce(ContentPassage.usage_count, 0) + 1},
+                            synchronize_session=False,
+                        )
+                elif part.passage:
                     new_passage = ContentPassage(
                         id=uuid4(),
                         title=part.passage.title,
@@ -260,6 +285,12 @@ class TestService:
                     group_order = 1
                     for q in group_data.questions:
                         if q.id:
+                            if q.id in seen_question_ids:
+                                raise APIException(
+                                    status_code=400,
+                                    code="DUPLICATE_QUESTION_IN_TEST",
+                                    message="Một câu hỏi không thể xuất hiện hai lần trong cùng một đề thi.",
+                                )
                             question = (
                                 db.query(QuestionBank)
                                 .filter(
@@ -273,23 +304,49 @@ class TestService:
                                     status_code=400,
                                     detail=f"Question {q.id} not found",
                                 )
-                            question.title = q.title
-                            question.question_text = q.question_text
-                            question.question_type = q.question_type
-                            question.skill_area = q.skill_area
-                            question.difficulty_level = q.difficulty_level
-                            question.options = q.options
-                            question.correct_answer = q.correct_answer
-                            question.explanation = q.explanation
-                            question.rubric = q.rubric
-                            question.points = q.points
-                            question.tags = q.tags
-                            question.extra_metadata = q.extra_metadata
-                            if q.audio_url is not None:
-                                question.audio_url = self._resolve_file_url(q.audio_url, uploaded_map)
-                            if q.image_url is not None:
-                                question.image_url = self._resolve_file_url(q.image_url, uploaded_map)
-                            question.updated_by = user_id
+                            if question.content_scope == ContentScope.CAT_ONLY:
+                                raise APIException(
+                                    status_code=400,
+                                    code="CAT_QUESTION_NOT_ALLOWED",
+                                    message="Không thể thêm câu hỏi CAT thích ứng độc lập vào đề thi IELTS.",
+                                )
+                            if q.reuse_bank_question:
+                                if question.status != ContentStatus.ACTIVE:
+                                    raise APIException(
+                                        status_code=400,
+                                        code="QUESTION_NOT_ACTIVE",
+                                        message="Câu hỏi trong kho hiện không hoạt động.",
+                                    )
+                                if question.id not in prev_q_ids:
+                                    db.query(QuestionBank).filter(QuestionBank.id == question.id).update(
+                                        {QuestionBank.usage_count: func.coalesce(QuestionBank.usage_count, 0) + 1},
+                                        synchronize_session=False,
+                                    )
+                            elif question.id not in prev_q_ids:
+                                raise APIException(
+                                    status_code=400,
+                                    code="CANNOT_MUTATE_BANK_QUESTION",
+                                    message="Không thể ghi đè câu hỏi có sẵn từ kho. Hãy đặt reuse_bank_question=true để tái sử dụng.",
+                                )
+                            else:
+                                question.title = q.title
+                                question.question_text = q.question_text
+                                question.question_type = q.question_type
+                                question.skill_area = q.skill_area
+                                question.difficulty_level = q.difficulty_level
+                                question.options = q.options
+                                question.correct_answer = q.correct_answer
+                                question.explanation = q.explanation
+                                question.rubric = q.rubric
+                                question.points = q.points
+                                question.tags = q.tags
+                                question.extra_metadata = q.extra_metadata
+                                if q.audio_url is not None:
+                                    question.audio_url = self._resolve_file_url(q.audio_url, uploaded_map)
+                                if q.image_url is not None:
+                                    question.image_url = self._resolve_file_url(q.image_url, uploaded_map)
+                                question.updated_by = user_id
+                            seen_question_ids.add(question.id)
                         else:
                             question = QuestionBank(
                                 id=uuid4(),
@@ -368,7 +425,12 @@ class TestService:
                 structure_id=data.structure_id,
                 total_points=total_points,
                 created_by=created_by,
-                status=data.status
+                status=data.status,
+                visibility=TestVisibility.CLASS if data.class_id else TestVisibility.PUBLIC,
+                difficulty_level=data.difficulty_level,
+                difficulty_override=bool(data.difficulty_override and data.difficulty_level),
+                target_band_min=data.target_band_min,
+                target_band_max=data.target_band_max,
             )
 
             db.add(test)
@@ -381,6 +443,13 @@ class TestService:
                 user_id=created_by,
                 uploaded_map=uploaded_map,
             )
+
+            if not test.difficulty_override:
+                from app.services.test.difficulty_calibrator import calibrate_test
+                diff_lvl, bmin, bmax = calibrate_test(test, db)
+                test.difficulty_level = diff_lvl
+                test.target_band_min = bmin
+                test.target_band_max = bmax
 
             audit_service.log(
                 db=db,
@@ -484,6 +553,13 @@ class TestService:
                 for group in part.question_groups
                 for q in group.questions
             )
+            prev_q_ids = {tq.question_id for tq in (test.questions or [])}
+            prev_p_ids = {
+                p.passage_id
+                for sec in (test.sections or [])
+                for p in (sec.parts or [])
+                if p.passage_id is not None
+            }
             db.query(TestQuestion).filter(TestQuestion.test_id == test.id).delete(
                 synchronize_session=False
             )
@@ -496,7 +572,15 @@ class TestService:
                 sections_data=sections_payload,
                 user_id=user_id,
                 uploaded_map=uploaded_map,
+                previous_question_ids=prev_q_ids,
+                previous_passage_ids=prev_p_ids,
             )
+            if not test.difficulty_override:
+                from app.services.test.difficulty_calibrator import calibrate_test
+                diff_lvl, bmin, bmax = calibrate_test(test, db)
+                test.difficulty_level = diff_lvl
+                test.target_band_min = bmin
+                test.target_band_max = bmax
 
         test.updated_by = user_id
 
@@ -515,14 +599,6 @@ class TestService:
 
         db.commit()
         db.refresh(test)
-        t2 = time.perf_counter()
-        logger.info(
-            "update_test(%s): upload=%.2fs db=%.2fs files=%d",
-            test.id,
-            t1 - t0,
-            t2 - t1,
-            len(files or []),
-        )
         return test
 
     @staticmethod
@@ -1039,14 +1115,6 @@ class TestService:
 
         db.commit()
         db.refresh(test)
-        t2 = time.perf_counter()
-        logger.info(
-            "update_test(%s): upload=%.2fs db=%.2fs files=%d",
-            test.id,
-            t1 - t0,
-            t2 - t1,
-            len(files or []),
-        )
         return test
     
     def delete_test(self, db: Session, test_id: UUID, user_id: UUID):
@@ -1079,6 +1147,7 @@ class TestService:
                 Test.deleted_at.is_(None),
                 Test.status == TestStatus.PUBLISHED,
                 Test.class_id.is_(None),
+                Test.visibility == TestVisibility.PUBLIC,
                 (Test.start_time.is_(None)) | (Test.start_time <= now),
                 (Test.end_time.is_(None)) | (Test.end_time >= now),
             )
@@ -1108,6 +1177,7 @@ class TestService:
         class_id: Optional[UUID] = None,
         status: Optional[str] = None,
         skill: Optional[str] = None,
+        difficulty: Optional[DifficultyLevel] = None,
         search: Optional[str] = None,
         test_type: Optional[str] = None,
         kind: Optional[str] = None,
@@ -1121,13 +1191,18 @@ class TestService:
     ):
         try:
             # 1. BASE QUERY
-            base_query = db.query(Test).filter(Test.deleted_at.is_(None))
+            base_query = db.query(Test).filter(
+                Test.deleted_at.is_(None),
+                Test.visibility != TestVisibility.PERSONAL_PRACTICE,
+            )
             base_query = _apply_test_scope(base_query, scope_user_id, managed_class_ids)
 
             if class_id:
                 base_query = base_query.filter(Test.class_id == class_id)
             if status:
                 base_query = base_query.filter(Test.status == status)
+            if difficulty is not None:
+                base_query = base_query.filter(Test.difficulty_level == difficulty)
             if test_type:
                 base_query = base_query.filter(Test.test_type == test_type)
             if kind == "class":
@@ -1315,7 +1390,9 @@ class TestService:
                         description=test.description,
                         skill=skill_area,
                         skills=skills,
-                        difficulty=DifficultyLevel.MEDIUM,
+                        difficulty=test.difficulty_level or DifficultyLevel.MEDIUM,
+                        target_band_min=float(test.target_band_min) if test.target_band_min is not None else None,
+                        target_band_max=float(test.target_band_max) if test.target_band_max is not None else None,
                         test_type=(
                             test.test_type.value
                             if hasattr(test.test_type, "value")
@@ -1372,7 +1449,10 @@ class TestService:
         seven_days_ago = now - timedelta(days=7)
         three_days_later = now + timedelta(days=3)
 
-        scoped_tests = db.query(Test).filter(Test.deleted_at.is_(None))
+        scoped_tests = db.query(Test).filter(
+            Test.deleted_at.is_(None),
+            Test.visibility != TestVisibility.PERSONAL_PRACTICE,
+        )
         scoped_tests = _apply_test_scope(scoped_tests, scope_user_id, managed_class_ids)
 
         status_rows = (
@@ -1516,6 +1596,7 @@ class TestService:
         student_id: UUID,
         class_id: Optional[UUID] = None,
         skill: Optional[SkillArea] = None,
+        difficulty: Optional[DifficultyLevel] = None,
         tags: Optional[Dict[str, str]] = None,  # e.g. {"task_type": "writing_task_1", "chart_type": "bar_chart"}
         skip: int = 0,
         limit: int = 20,
@@ -1533,10 +1614,13 @@ class TestService:
                 .filter(
                     Test.deleted_at.is_(None),
                     Test.status == TestStatus.PUBLISHED,
+                    Test.visibility != TestVisibility.PERSONAL_PRACTICE,
                     (Test.start_time.is_(None)) | (Test.start_time <= now),
                     (Test.end_time.is_(None)) | (Test.end_time >= now),
                 )
             )
+            if difficulty is not None:
+                base_query = base_query.filter(Test.difficulty_level == difficulty)
 
             is_staff = user_role in STAFF_ROLES if user_role is not None else False
             if not is_staff:
@@ -1676,7 +1760,9 @@ class TestService:
                     title=test.title,
                     description=test.description,
                     skill=skill_area,
-                    difficulty=DifficultyLevel.MEDIUM,
+                    difficulty=test.difficulty_level or DifficultyLevel.MEDIUM,
+                    target_band_min=float(test.target_band_min) if test.target_band_min is not None else None,
+                    target_band_max=float(test.target_band_max) if test.target_band_max is not None else None,
                     test_type=test.test_type.value if hasattr(test.test_type, 'value') else test.test_type,
                     duration_minutes=test.time_limit_minutes or 0,
                     total_questions=len(test.questions),
@@ -1702,6 +1788,7 @@ class TestService:
         self,
         db: Session,
         skill: Optional[SkillArea] = None,
+        difficulty: Optional[DifficultyLevel] = None,
         skip: int = 0,
         limit: int = 20
     ):
@@ -1713,10 +1800,13 @@ class TestService:
                     Test.deleted_at.is_(None),
                     Test.status == TestStatus.PUBLISHED,
                     Test.class_id.is_(None),
+                    Test.visibility == TestVisibility.PUBLIC,
                     (Test.start_time.is_(None)) | (Test.start_time <= now),
                     (Test.end_time.is_(None)) | (Test.end_time >= now),
                 )
             )
+            if difficulty is not None:
+                base_query = base_query.filter(Test.difficulty_level == difficulty)
 
             if skill:
                 base_query = base_query.filter(
@@ -1767,7 +1857,9 @@ class TestService:
                     title=test.title,
                     description=test.description,
                     skill=skill_area,
-                    difficulty=DifficultyLevel.MEDIUM,
+                    difficulty=test.difficulty_level or DifficultyLevel.MEDIUM,
+                    target_band_min=float(test.target_band_min) if test.target_band_min is not None else None,
+                    target_band_max=float(test.target_band_max) if test.target_band_max is not None else None,
                     test_type=test.test_type.value if hasattr(test.test_type, 'value') else test.test_type,
                     duration_minutes=test.time_limit_minutes or 0,
                     total_questions=len(test.questions),
@@ -1992,8 +2084,20 @@ class TestService:
                         "text_content": part.passage.text_content,
                         "audio_url": part.passage.audio_url,
                         "image_url": part.passage.image_url,
-                        "duration_seconds": part.passage.duration_seconds
+                        "duration_seconds": part.passage.duration_seconds,
+                        "difficulty_level": part.passage.difficulty_level.value if part.passage.difficulty_level else None,
+                        "target_band_min": float(part.passage.target_band_min) if part.passage.target_band_min is not None else None,
+                        "target_band_max": float(part.passage.target_band_max) if part.passage.target_band_max is not None else None,
+                        "tags": part.passage.tags if isinstance(part.passage.tags, dict) else None,
                     }
+
+                part_qtypes = []
+                part_q_count = 0
+                for g_item in groups:
+                    gt = g_item["question_type"]
+                    if gt not in part_qtypes:
+                        part_qtypes.append(gt)
+                    part_q_count += len(g_item["questions"])
 
                 parts.append({
                     "id": part.id,
@@ -2006,6 +2110,11 @@ class TestService:
                     "audio_url": part.audio_url,
                     "instructions": part.instructions,
                     "structure_part_id": part.structure_part_id,
+                    "question_types": part_qtypes,
+                    "question_count": part_q_count,
+                    "difficulty_level": part.passage.difficulty_level.value if (part.passage and part.passage.difficulty_level) else (test.difficulty_level.value if test.difficulty_level else None),
+                    "target_band_min": float(part.passage.target_band_min) if (part.passage and part.passage.target_band_min is not None) else (float(test.target_band_min) if test.target_band_min is not None else None),
+                    "target_band_max": float(part.passage.target_band_max) if (part.passage and part.passage.target_band_max is not None) else (float(test.target_band_max) if test.target_band_max is not None else None),
                     "question_groups": groups
                 })
 
@@ -2036,6 +2145,11 @@ class TestService:
             "end_time": test.end_time,
             "status": test.status.value if hasattr(test.status, 'value') else str(test.status),
             "ai_grading_enabled": test.ai_grading_enabled or False,
+            "visibility": test.visibility.value if hasattr(test.visibility, "value") else (test.visibility or "public"),
+            "difficulty_level": test.difficulty_level.value if test.difficulty_level else None,
+            "difficulty_override": bool(test.difficulty_override),
+            "target_band_min": float(test.target_band_min) if test.target_band_min is not None else None,
+            "target_band_max": float(test.target_band_max) if test.target_band_max is not None else None,
             "created_by": test.created_by,
             "created_at": test.created_at,
             "updated_at": test.updated_at,
@@ -2068,6 +2182,35 @@ class TestService:
         if not test:
             raise HTTPException(status_code=404, detail="Test not found")
 
+        return test
+
+    def update_test_difficulty(
+        self,
+        db: Session,
+        test_id: UUID,
+        difficulty_level: DifficultyLevel,
+        target_band_min: Optional[float],
+        target_band_max: Optional[float],
+        difficulty_override: bool,
+        updated_by: UUID,
+    ) -> Test:
+        from app.services.test.difficulty_calibrator import BAND_MAP
+
+        test = self.get_test_by_id(db, test_id)
+        if target_band_min is not None and target_band_max is not None and target_band_min > target_band_max:
+            raise APIException(
+                status_code=400,
+                code="INVALID_BAND_RANGE",
+                message="target_band_min không được lớn hơn target_band_max.",
+            )
+        default_min, default_max = BAND_MAP[difficulty_level]
+        test.difficulty_level = difficulty_level
+        test.difficulty_override = difficulty_override
+        test.target_band_min = target_band_min if target_band_min is not None else default_min
+        test.target_band_max = target_band_max if target_band_max is not None else default_max
+        test.updated_by = updated_by
+        db.commit()
+        db.refresh(test)
         return test
 
 test_service = TestService()

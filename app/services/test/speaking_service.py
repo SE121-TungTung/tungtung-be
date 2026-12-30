@@ -10,6 +10,7 @@ from uuid import UUID
 from datetime import datetime, timezone
 from typing import List, Dict, Tuple
 import asyncio
+import logging
 import time
 
 from app.models.test import (
@@ -18,6 +19,7 @@ from app.models.test import (
 )
 from app.models.user import User, UserRole
 from app.models.file_upload import FileUpload
+from app.repositories.phoneme_mastery import phoneme_mastery_repository
 from app.services.test.ai_grade import ai_grade_service
 from app.services.test.test_grader_service import normalize_rubric_scores, round_ielts_band
 from app.core.rate_limit import ai_grader_user_limiter
@@ -31,6 +33,8 @@ from app.schemas.test.speaking import (
 from app.services.system.audit_log_service import audit_service
 from app.services.ai.recommendation_service import recommendation_service
 from app.models.audit_log import AuditAction
+
+logger = logging.getLogger(__name__)
 
 class SpeakingService:
     """
@@ -503,6 +507,20 @@ class SpeakingService:
                     is_practice=is_practice,
                     feedback_source=feedback_source,
                 )
+                if attempt.student_id and pronunciation_breakdown:
+                    try:
+                        with db.begin_nested():
+                            phoneme_mastery_repository.sync_from_speaking_breakdown(
+                                db=db,
+                                student_id=attempt.student_id,
+                                pronunciation_breakdown=pronunciation_breakdown,
+                            )
+                    except Exception as sync_err:
+                        logger.warning(
+                            "Failed to sync speaking pronunciation breakdown for student %s: %s",
+                            attempt.student_id,
+                            sync_err,
+                        )
                 completed_count += 1
 
             total_q = len(valid_questions)

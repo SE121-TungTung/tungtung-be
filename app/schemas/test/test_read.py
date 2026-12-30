@@ -49,6 +49,11 @@ class PartResponse(BaseModel):
     image_url: Optional[str] = None
     audio_url: Optional[str] = None
     instructions: Optional[str] = None
+    question_types: List[str] = []
+    question_count: int = 0
+    difficulty_level: Optional[str] = None
+    target_band_min: Optional[float] = None
+    target_band_max: Optional[float] = None
     question_groups: List[QuestionGroupResponse]
 
     model_config = {
@@ -91,6 +96,11 @@ class TestDetailResponse(BaseModel):
     status: str
     ai_grading_enabled: bool
     class_id: Optional[UUID4] = None
+    visibility: Optional[str] = None
+    difficulty_level: Optional[str] = None
+    difficulty_override: bool = False
+    target_band_min: Optional[float] = None
+    target_band_max: Optional[float] = None
 
     model_config = {
         "from_attributes": True
@@ -166,6 +176,8 @@ class TestListBase(BaseModel):
     description: Optional[str] = None
     skill: SkillArea
     difficulty: DifficultyLevel
+    target_band_min: Optional[float] = None
+    target_band_max: Optional[float] = None
     test_type: Optional[str] = None
     
     duration_minutes: int 
@@ -337,5 +349,9 @@ class PassageResponse(BaseModel):
     audio_url: Optional[str] = None
     image_url: Optional[str] = None
     duration_seconds: Optional[int] = None
+    difficulty_level: Optional[str] = None
+    target_band_min: Optional[float] = None
+    target_band_max: Optional[float] = None
+    tags: Optional[Dict[str, Any]] = None
     
     model_config = {"from_attributes": True}

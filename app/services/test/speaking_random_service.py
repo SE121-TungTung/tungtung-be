@@ -19,7 +19,7 @@ from typing import Dict, List
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import APIException
-from app.models.test import QuestionBank, QuestionType, SkillArea, ContentStatus
+from app.models.test import ContentScope, QuestionBank, QuestionType, SkillArea, ContentStatus
 from app.schemas.test.speaking_random import (
     SpeakingPart1Response,
     SpeakingTopicGroup,
@@ -56,6 +56,7 @@ class SpeakingRandomService:
                 QuestionBank.skill_area == SkillArea.SPEAKING.value,
                 QuestionBank.question_type == QuestionType.SPEAKING_PART_1.value,
                 QuestionBank.status == ContentStatus.ACTIVE.value,
+                QuestionBank.content_scope.in_([ContentScope.IELTS, ContentScope.SHARED]),
                 QuestionBank.deleted_at.is_(None),
             )
             .all()

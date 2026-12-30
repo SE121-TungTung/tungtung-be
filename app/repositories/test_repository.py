@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.exceptions import APIException
 from app.models.academic import Class, ClassEnrollment, EnrollmentStatus
-from app.models.test import AttemptStatus, Test, TestAttempt, TestStatus
+from app.models.test import AttemptStatus, Test, TestAttempt, TestStatus, TestVisibility
 from app.models.user import User, UserRole
 
 STAFF_ROLES = (
@@ -95,6 +95,15 @@ class TestRepository:
         current_user: Any,
     ) -> None:
         role = getattr(current_user, "role", None)
+        if test.visibility == TestVisibility.PERSONAL_PRACTICE:
+            user_id = getattr(current_user, "id", None)
+            if test.owner_student_id != user_id and role not in ADMIN_ROLES:
+                raise APIException(
+                    status_code=403,
+                    code="FORBIDDEN_PERSONAL_PRACTICE",
+                    message="Bạn không có quyền truy cập bài luyện tập cá nhân này.",
+                )
+            return
         if role in ADMIN_ROLES or role == UserRole.OFFICE_ADMIN:
             return
         # Practice / shared bank tests (class_id is None) are viewable by teaching staff
@@ -135,6 +144,15 @@ class TestRepository:
         for_start: bool = False,
     ) -> None:
         role = getattr(current_user, "role", None)
+        if test.visibility == TestVisibility.PERSONAL_PRACTICE:
+            user_id = getattr(current_user, "id", None)
+            if test.owner_student_id != user_id and role not in ADMIN_ROLES:
+                raise APIException(
+                    status_code=403,
+                    code="FORBIDDEN_PERSONAL_PRACTICE",
+                    message="Bạn không có quyền truy cập bài luyện tập cá nhân này.",
+                )
+            return
         if role in STAFF_ROLES:
             return
 

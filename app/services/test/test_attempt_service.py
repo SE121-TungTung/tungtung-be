@@ -76,7 +76,15 @@ class AttemptService:
             raise HTTPException(status_code=404, detail="Test not found")
 
         # Enforce published status & class enrollment for non-staff callers
+        from app.models.test import TestVisibility
         from app.repositories.test_repository import STAFF_ROLES, test_repository
+
+        if test.visibility == TestVisibility.PERSONAL_PRACTICE and test.owner_student_id != student_id:
+            raise APIException(
+                status_code=403,
+                code="FORBIDDEN_PERSONAL_PRACTICE",
+                message="Bạn không có quyền bắt đầu bài luyện tập cá nhân của người khác.",
+            )
 
         if user_role is not None and user_role not in STAFF_ROLES:
             if test.status != TestStatus.PUBLISHED:
@@ -168,6 +176,8 @@ class AttemptService:
         )
 
     def start_guest_attempt(self, db: Session, test_id: UUID, guest_session_id: str) -> StartAttemptResponse:
+        from app.models.test import TestVisibility
+
         test = (
             db.query(Test)
             .filter(
@@ -175,6 +185,7 @@ class AttemptService:
                 Test.deleted_at.is_(None),
                 Test.status == TestStatus.PUBLISHED,
                 Test.class_id.is_(None),
+                Test.visibility == TestVisibility.PUBLIC,
             )
             .first()
         )

@@ -259,6 +259,18 @@ class ContentStatus(enum.Enum):
     UNDER_REVIEW = "under_review"
 
 
+class ContentScope(enum.Enum):
+    IELTS = "ielts"
+    CAT_ONLY = "cat_only"
+    SHARED = "shared"
+
+
+class TestVisibility(enum.Enum):
+    PUBLIC = "public"
+    CLASS = "class"
+    PERSONAL_PRACTICE = "personal_practice"
+
+
 class TestType(enum.Enum):
     QUIZ = "quiz"
     MIDTERM = "midterm"
@@ -336,6 +348,21 @@ class Test(BaseModel):
         Enum(TestType, values_callable=lambda x: [e.value for e in x], native_enum=False, name="test_type"),
         nullable=True
     )
+
+    visibility = Column(
+        Enum(TestVisibility, values_callable=lambda x: [e.value for e in x], native_enum=False, name="test_visibility"),
+        default=TestVisibility.PUBLIC,
+        server_default="public",
+        nullable=False,
+    )
+    owner_student_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    difficulty_level = Column(
+        Enum(DifficultyLevel, values_callable=lambda x: [e.value for e in x], native_enum=False, name="difficulty_level"),
+        nullable=True,
+    )
+    difficulty_override = Column(Boolean, default=False, server_default=text("false"), nullable=False)
+    target_band_min = Column(Numeric(2, 1), nullable=True)
+    target_band_max = Column(Numeric(2, 1), nullable=True)
 
     sections = relationship("TestSection", back_populates="test", cascade="all, delete-orphan")
     questions = relationship("TestQuestion", back_populates="test", cascade="all, delete-orphan")
@@ -507,12 +534,34 @@ class QuestionBank(BaseModel):
     irt_calibrated_at = Column(DateTime(timezone=True), nullable=True)
     is_cat_eligible = Column(Boolean, default=False, nullable=False)
 
+    # Unified Content Bank links & scope isolation
+    parent_question_id = Column(UUID(as_uuid=True), ForeignKey("question_bank.id", ondelete="SET NULL"), nullable=True)
+    passage_id = Column(UUID(as_uuid=True), ForeignKey("content_passages.id", ondelete="SET NULL"), nullable=True)
+    content_scope = Column(
+        Enum(ContentScope, values_callable=lambda x: [e.value for e in x], native_enum=False, name="content_scope"),
+        default=ContentScope.IELTS,
+        server_default="ielts",
+        nullable=False,
+    )
+
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
     reviewed_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
     reviewed_at = Column(DateTime(timezone=True))
 
     test_questions = relationship("TestQuestion", back_populates="question")
     responses = relationship("TestResponse", back_populates="question")
+    parent_question = relationship(
+        "QuestionBank",
+        remote_side="QuestionBank.id",
+        back_populates="child_questions",
+        foreign_keys=[parent_question_id],
+    )
+    child_questions = relationship(
+        "QuestionBank",
+        back_populates="parent_question",
+        foreign_keys=[parent_question_id],
+    )
+    passage = relationship("ContentPassage", back_populates="bank_questions", foreign_keys=[passage_id])
 
 
 # =========================
@@ -681,6 +730,11 @@ class ContentPassage(BaseModel):
     duration_seconds = Column(Integer)  # Cho listening
     
     # Reusability
+    tags = Column(JSONB, default=dict, server_default=text("'{}'::jsonb"), nullable=False)
+    is_bank_item = Column(Boolean, default=True, server_default=text("true"), nullable=False)
+    target_band_min = Column(Numeric(2, 1), nullable=True)
+    target_band_max = Column(Numeric(2, 1), nullable=True)
+
     status = Column(
         Enum(ContentStatus, values_callable=lambda x: [e.value for e in x], native_enum=False, name="content_status"),
         default=ContentStatus.ACTIVE,
@@ -692,3 +746,4 @@ class ContentPassage(BaseModel):
     
     # Relationships
     section_parts = relationship("TestSectionPart", back_populates="passage")
+    bank_questions = relationship("QuestionBank", back_populates="passage", foreign_keys="QuestionBank.passage_id")

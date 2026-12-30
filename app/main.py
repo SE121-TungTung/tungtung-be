@@ -17,7 +17,7 @@ from app.routers import (
     analytics,
     roadmap,
 )
-from app.routers import flashcard, adaptive_quiz, streak
+from app.routers import flashcard, adaptive_quiz, streak, content_bank
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import APIRouter
 from contextlib import asynccontextmanager
@@ -313,5 +313,7 @@ api_router.include_router(system_config.router)
 api_router.include_router(system_health.router)
 api_router.include_router(analytics.router)
 api_router.include_router(roadmap.router)
+api_router.include_router(content_bank.bank_router)
+api_router.include_router(content_bank.practice_router)
 
 app.include_router(api_router, prefix="/api/v1")

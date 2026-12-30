@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from app.core.database import get_db
 from app.core.rate_limit import exam_ai_helper_limiter, exam_ai_import_limiter
 from app.dependencies import get_current_active_user, CommonQueryParams
+from app.models.test import DifficultyLevel
 from app.models.user import UserRole
 from app.models.file_upload import UploadType, AccessLevel
 from app.repositories.test_repository import test_repository
@@ -19,6 +20,7 @@ from app.core.exceptions import APIException # Đã cập nhật path core.excep
 from app.schemas.test.test_create import (
     TestCreate,
     TestUpdate,
+    TestDifficultyUpdateRequest,
     TeacherGenerateExplanationRequest,
 )
 from app.schemas.test.test_read import (
@@ -73,6 +75,7 @@ def list_tests(
     class_id: Optional[UUID] = None,
     status: Optional[str] = None,
     skill: Optional[str] = None,
+    difficulty: Optional[DifficultyLevel] = None,
     search: Optional[str] = None,
     test_type: Optional[str] = None,
     kind: Optional[str] = Query(None, description="class | practice"),
@@ -113,6 +116,7 @@ def list_tests(
         class_id=class_id,
         status=status,
         skill=skill,
+        difficulty=difficulty,
         search=search,
         test_type=test_type,
         kind=kind,
@@ -128,11 +132,13 @@ def list_tests(
 def list_tests_public(
     params: CommonQueryParams = Depends(),
     skill: Optional[str] = None,
+    difficulty: Optional[DifficultyLevel] = None,
     db: Session = Depends(get_db)
 ):
     from app.core.cache import cache_get_json, cache_set_json
 
-    cache_key = f"cache:tests:public:{skill or 'all'}:{params.skip}:{params.limit}"
+    diff_key = difficulty.value if difficulty else "all"
+    cache_key = f"cache:tests:public:{skill or 'all'}:{diff_key}:{params.skip}:{params.limit}"
     cached = cache_get_json(cache_key)
     if cached is not None:
         return PaginationResponse[StudentTestListResponse].model_validate(cached)
@@ -140,6 +146,7 @@ def list_tests_public(
     res = test_service.list_tests_for_guest(
         db=db,
         skill=skill,
+        difficulty=difficulty,
         skip=params.skip,
         limit=params.limit
     )
@@ -154,6 +161,7 @@ def list_tests_student(
     params: CommonQueryParams = Depends(),
     class_id: Optional[UUID] = None,
     skill: Optional[str] = None,
+    difficulty: Optional[DifficultyLevel] = None,
     # Tags filter (Writing Task 1/2 chart type, essay type, topic...)
     tags_task_type: Optional[str] = None,   # e.g. writing_task_1 | writing_task_2
     tags_chart_type: Optional[str] = None,  # e.g. bar_chart | line_graph | pie_chart
@@ -178,6 +186,7 @@ def list_tests_student(
         student_id=current_user.id,
         class_id=class_id,
         skill=skill,
+        difficulty=difficulty,
         tags=tags if tags else None,
         skip=params.skip,
         limit=params.limit,
@@ -662,6 +671,39 @@ async def update_test(
         background_tasks.add_task(test_service.pregenerate_missing_explanations_for_test, updated_test.id)
     return ApiResponse(data=test_service.get_test_for_teacher(db, updated_test.id))
 
+@router.patch("/{test_id}/difficulty", response_model=ApiResponse[dict])
+def update_test_difficulty(
+    test_id: UUID,
+    payload: TestDifficultyUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_active_user),
+):
+    if current_user.role not in (UserRole.TEACHER, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN):
+        raise APIException(status_code=403, code="FORBIDDEN", message="Not authorized")
+
+    test = test_service.get_test_by_id(db, test_id)
+    test_repository.assert_teacher_can_manage_test(db, test, current_user)
+    updated = test_service.update_test_difficulty(
+        db=db,
+        test_id=test_id,
+        difficulty_level=payload.difficulty_level,
+        target_band_min=payload.target_band_min,
+        target_band_max=payload.target_band_max,
+        difficulty_override=payload.difficulty_override,
+        updated_by=current_user.id,
+    )
+    return ApiResponse(
+        data={
+            "id": str(updated.id),
+            "difficulty_level": updated.difficulty_level.value if updated.difficulty_level else None,
+            "difficulty_override": bool(updated.difficulty_override),
+            "target_band_min": float(updated.target_band_min) if updated.target_band_min is not None else None,
+            "target_band_max": float(updated.target_band_max) if updated.target_band_max is not None else None,
+        },
+        message="Đã cập nhật độ khó và Target Band của bài thi.",
+    )
+
+
 @router.post("/{test_id}/publish", response_model=ApiResponse[TeacherTestDetailResponse])
 def publish_test(
     test_id: UUID,
@@ -712,6 +754,8 @@ def get_dictation_segments(
       ngược lại là `null` (frontend tự quản lý timer).
     - Học viên (Student, Guest) đều có thể truy cập.
     """
+    test = test_service.get_test_by_id(db, test_id)
+    test_repository.assert_student_can_access_test(db, test, current_user, for_start=False)
     data = dictation_service.get_dictation_segments(db=db, test_id=test_id)
     return ApiResponse(data=data)
 

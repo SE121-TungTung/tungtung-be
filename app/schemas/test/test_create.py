@@ -1,11 +1,12 @@
 from typing import List, Optional, Any
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from uuid import UUID
 from datetime import datetime
 from app.models.test import TestType, QuestionType, DifficultyLevel, SkillArea, TestStatus
 
 class QuestionCreate(BaseModel):
     id: Optional[UUID] = None  # For existing question reuse
+    reuse_bank_question: bool = False  # If True + id set, link canonical row without mutating it
 
     title: str
     question_text: str
@@ -22,7 +23,7 @@ class QuestionCreate(BaseModel):
     image_url: Optional[str] = None
 
     points: float = 1.0
-    tags: Optional[List[str]] = None
+    tags: Optional[Any] = None  # Supports JSONB dict or list[str]
     
     # Metadata: source, page, multiple answers allowed…
     extra_metadata: Optional[dict[str, Any]] = None
@@ -106,6 +107,10 @@ class TestCreate(BaseModel):
     structure_id: Optional[UUID] = None  # Link to ExamStructure for predefined
 
     status: Optional[TestStatus] = TestStatus.DRAFT
+    difficulty_level: Optional[DifficultyLevel] = None
+    difficulty_override: Optional[bool] = None
+    target_band_min: Optional[float] = None
+    target_band_max: Optional[float] = None
 
     sections: List[TestSectionCreate]
 
@@ -127,7 +132,19 @@ class TestUpdate(BaseModel):
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
 
+    difficulty_level: Optional[DifficultyLevel] = None
+    difficulty_override: Optional[bool] = None
+    target_band_min: Optional[float] = None
+    target_band_max: Optional[float] = None
+
     sections: Optional[List[TestSectionCreate]] = None
+
+
+class TestDifficultyUpdateRequest(BaseModel):
+    difficulty_level: DifficultyLevel
+    target_band_min: Optional[float] = Field(default=None, ge=0.0, le=9.0)
+    target_band_max: Optional[float] = Field(default=None, ge=0.0, le=9.0)
+    difficulty_override: bool = True
 
 
 class TeacherGenerateExplanationRequest(BaseModel):

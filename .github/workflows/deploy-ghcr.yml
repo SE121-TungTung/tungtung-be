@@ -78,7 +78,15 @@ jobs:
             tests/unit/test_cat_engine.py \
             tests/unit/test_fsrs_engine.py \
             tests/unit/test_payment_service.py \
-            tests/unit/test_hybrid_solver.py
+            tests/unit/test_hybrid_solver.py \
+            tests/unit/test_adaptive_assessment_service.py \
+            tests/unit/test_adaptive_quiz_flow.py \
+            tests/unit/test_cat_bank_and_import.py \
+            tests/unit/test_cat_engine_phase1.py \
+            tests/unit/test_fsrs_phase3.py \
+            tests/unit/test_roadmap_phase4.py \
+            tests/unit/test_recommendation_phase5.py \
+            tests/unit/test_audit_ielts_consistency.py
           python -m coverage report --fail-under=80
 
   build-and-push:

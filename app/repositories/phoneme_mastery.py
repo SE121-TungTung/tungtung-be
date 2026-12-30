@@ -14,6 +14,61 @@ from app.models.pronunciation import (
 )
 from app.repositories.base import BaseRepository
 
+# Multi-character IPA symbols MUST be matched before single-character symbols
+_IPA_MULTI_CHAR_TOKENS = (
+    "iː", "ɑː", "ɔː", "uː", "ɜː",
+    "eɪ", "aɪ", "ɔɪ", "aʊ", "oʊ", "əʊ", "ɪə", "eə", "ʊə", "ɛə",
+    "tʃ", "dʒ",
+)
+
+_IPA_SINGLE_CHAR_TOKENS = {
+    "p", "b", "t", "d", "k", "g", "ɡ", "ʔ",
+    "f", "v", "θ", "ð", "s", "z", "ʃ", "ʒ", "h",
+    "m", "n", "ŋ",
+    "l", "r", "ɹ", "j", "w",
+    "ɪ", "ɛ", "e", "æ", "ʌ", "ɒ", "ʊ", "ə",
+    "i", "u", "ɔ", "ɑ", "ɜ",
+}
+
+
+def parse_ipa_phonemes(ipa_str: Optional[str]) -> List[str]:
+    """
+    Tokenize an IPA transcription string into standard IPA phonemes,
+    matching multi-character symbols (diphthongs, long vowels, affricates) first.
+    """
+    if not ipa_str or not isinstance(ipa_str, str):
+        return []
+
+    cleaned = (
+        ipa_str.strip()
+        .replace("/", "")
+        .replace("[", "")
+        .replace("]", "")
+        .replace("ˈ", "")
+        .replace("ˌ", "")
+        .replace(":", "ː")
+        .replace(".", "")
+    )
+    if not cleaned:
+        return []
+
+    tokens: List[str] = []
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if ch.isspace() or ch in ("-", "_"):
+            i += 1
+            continue
+        if i + 2 <= n and cleaned[i:i + 2] in _IPA_MULTI_CHAR_TOKENS:
+            tokens.append(cleaned[i:i + 2])
+            i += 2
+            continue
+        if ch in _IPA_SINGLE_CHAR_TOKENS:
+            tokens.append(ch)
+        i += 1
+    return tokens
+
 
 class PhonemeMasteryRepository(BaseRepository[PronunciationPhonemeMastery]):
     def __init__(self):
@@ -157,6 +212,61 @@ class PhonemeMasteryRepository(BaseRepository[PronunciationPhonemeMastery]):
         db.commit()
         return updated
 
+    def sync_from_speaking_breakdown(
+        self,
+        db: Session,
+        student_id: UUID,
+        pronunciation_breakdown: list,
+    ) -> List[PronunciationPhonemeMastery]:
+        """
+        Sync word-level Speaking pronunciation_breakdown entries into SM-2
+        PronunciationPhonemeMastery records. Flushes changes WITHOUT committing
+        so callers control transaction boundaries.
+
+        Handles both legacy 0-10 scores and modern 0-100 scores.
+        """
+        if not student_id or not pronunciation_breakdown or not isinstance(pronunciation_breakdown, list):
+            return []
+
+        phoneme_scores: Dict[str, List[float]] = {}
+        for item in pronunciation_breakdown:
+            if not isinstance(item, dict):
+                continue
+
+            ipa_raw = (
+                item.get("phonemes_expected")
+                or item.get("expected_ipa")
+                or item.get("ipa_expected")
+                or ""
+            )
+            phonemes = parse_ipa_phonemes(ipa_raw)
+            if not phonemes:
+                continue
+
+            raw_score = item.get("score")
+            if raw_score is None:
+                score_f = 85.0 if item.get("is_correct") else 40.0
+            else:
+                try:
+                    score_f = float(raw_score)
+                except (TypeError, ValueError):
+                    score_f = 85.0 if item.get("is_correct") else 40.0
+                # Legacy 0-10 scale normalization (e.g. 6.5 -> 65.0)
+                if 0.0 < score_f <= 10.0:
+                    score_f *= 10.0
+            score_f = max(0.0, min(100.0, score_f))
+
+            for ph in phonemes:
+                phoneme_scores.setdefault(ph, []).append(score_f)
+
+        updated: List[PronunciationPhonemeMastery] = []
+        for phoneme, scores in phoneme_scores.items():
+            avg_score = round(sum(scores) / len(scores), 2)
+            mastery = self.update_after_practice(db, student_id, phoneme, avg_score)
+            updated.append(mastery)
+
+        return updated
+
     def get_student_mastery_all(
         self, db: Session, student_id: UUID
     ) -> List[PronunciationPhonemeMastery]:
@@ -203,7 +313,7 @@ class PhonemeMasteryRepository(BaseRepository[PronunciationPhonemeMastery]):
             "Approximants": {"l", "r", "ɹ", "j", "w"},
             "Short Vowels": {"ɪ", "ɛ", "e", "æ", "ʌ", "ɒ", "ʊ", "ə"},
             "Long Vowels": {"iː", "ɑː", "ɔː", "uː", "ɜː"},
-            "Diphthongs": {"eɪ", "aɪ", "ɔɪ", "aʊ", "oʊ", "ɪə", "eə", "ʊə"},
+            "Diphthongs": {"eɪ", "aɪ", "ɔɪ", "aʊ", "oʊ", "əʊ", "ɪə", "eə", "ɛə", "ʊə"},
         }
 
         category_scores: Dict[str, Dict[str, Any]] = {}
