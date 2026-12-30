@@ -29,3 +29,16 @@ class ClassEnrollmentResponse(BaseModel):
     updated_at: Optional[datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class SelfEnrollmentCreate(BaseModel):
+    class_id: UUID
+    notes: Optional[str] = None
+
+
+class SelfEnrollmentResponse(BaseModel):
+    enrollment: ClassEnrollmentResponse
+    invoice_id: UUID
+    final_amount: Decimal
+    due_date: Optional[datetime] = None
+    payment_status: str = "pending"
