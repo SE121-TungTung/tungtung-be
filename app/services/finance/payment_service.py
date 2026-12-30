@@ -21,6 +21,7 @@ from app.models.finance import (
 from app.models.user import User, UserRole
 from app.models.academic import ClassEnrollment, PaymentStatus as AcademicPaymentStatus
 from app.schemas.finance.payment import PaymentCreate, PaymentResponse, ReceiptResponse
+from app.core.metrics import record_payment_event
 from app.services.infra.supabase_storage import (
     SupabaseObjectNotFoundError,
     supabase_storage,
@@ -128,6 +129,7 @@ class PaymentService:
 
             db.commit()
             db.refresh(payment)
+            record_payment_event(payload.gateway.value, "checkout", "success", float(payload.amount))
 
             resp = self._to_response(payment)
             resp.payment_url = ""
@@ -150,6 +152,7 @@ class PaymentService:
 
         db.commit()
         db.refresh(payment)
+        record_payment_event(payload.gateway.value, "checkout", "pending")
 
         resp = self._to_response(payment)
         resp.payment_url = payment_url
@@ -178,6 +181,7 @@ class PaymentService:
             Payment.gateway_transaction_id == transaction_id,
         ).first()
         if not payment:
+            record_payment_event(gateway.value, "webhook", "not_found")
             return {"RspCode": "01", "Message": "Payment not found"}
 
         # 3. Cập nhật payment
@@ -203,6 +207,12 @@ class PaymentService:
             payment.status = PaymentStatus.FAILED
 
         db.commit()
+        record_payment_event(
+            gateway.value,
+            "webhook",
+            "success" if success else "failed",
+            float(payment.amount) if success else None,
+        )
         return {"RspCode": "00", "Message": "OK"}
 
     def _build_receipt_pdf_bytes(self, payment: Payment) -> bytes:

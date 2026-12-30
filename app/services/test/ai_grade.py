@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import httpx
 
 from app.core.config import settings
+from app.core.metrics import record_ai_call
 from app.models.test import QuestionBank, QuestionType
 from app.services.infra.gemini_client import call_gemini_json, call_gemini_multimodal_json
 from app.services.test.test_grader_service import round_ielts_band
@@ -495,6 +496,7 @@ Return ONLY strictly valid JSON matching this schema:
     ) -> dict[str, Any]:
         """Grade Writing Task 1 or Task 2 via ielts-grader-ai with retry, Gemini enrichment & Tier-2 fallback."""
         async with _WRITING_SEMAPHORE:
+            started = time.perf_counter()
             client = self._get_client()
             primary_error: Optional[Exception] = None
 
@@ -518,6 +520,7 @@ Return ONLY strictly valid JSON matching this schema:
                     if not isinstance(data, dict) or "overallScore" not in data:
                         raise ValueError("Grader response missing overallScore")
                     data = await self._enrich_writing_feedback(data, question, task_type, answer)
+                    record_ai_call("grader", "writing", "success", (time.perf_counter() - started) * 1000.0)
                     return {"raw": data}
                 except Exception as exc:
                     primary_error = exc
@@ -527,8 +530,11 @@ Return ONLY strictly valid JSON matching this schema:
                 logger.warning("Primary ielts-grader-ai skipped (unhealthy); using Gemini direct grader fallback")
 
             try:
-                return await self._gemini_fallback_grade_writing(question, task_type, answer)
+                result = await self._gemini_fallback_grade_writing(question, task_type, answer)
+                record_ai_call("grader", "writing", "fallback", (time.perf_counter() - started) * 1000.0)
+                return result
             except Exception as fallback_exc:
+                record_ai_call("grader", "writing", "error", (time.perf_counter() - started) * 1000.0)
                 logger.error("Both primary grader (%s) and Gemini fallback (%s) failed for Writing", primary_error, fallback_exc)
                 raise RuntimeError(f"AI writing grading failed: primary={primary_error}; fallback={fallback_exc}") from fallback_exc
 
@@ -539,6 +545,7 @@ Return ONLY strictly valid JSON matching this schema:
     ) -> dict[str, Any]:
         """Grade Speaking question from audio URL with dynamic MIME inference, concurrency limit & Gemini fallback."""
         async with _SPEAKING_SEMAPHORE:
+            started = time.perf_counter()
             client = self._get_client()
 
             # 1. Download audio once
@@ -547,6 +554,7 @@ Return ONLY strictly valid JSON matching this schema:
                 audio_resp.raise_for_status()
                 audio_bytes = audio_resp.content
             except Exception as dl_exc:
+                record_ai_call("grader", "speaking", "error", (time.perf_counter() - started) * 1000.0)
                 raise RuntimeError(f"Failed to download speaking audio: {dl_exc}") from dl_exc
 
             filename, mime_type = _infer_audio_filename_and_mime(
@@ -570,6 +578,7 @@ Return ONLY strictly valid JSON matching this schema:
                     result = resp.json()
                     if not isinstance(result, dict) or "overallScore" not in result:
                         raise ValueError("AI response missing overallScore")
+                    record_ai_call("grader", "speaking", "success", (time.perf_counter() - started) * 1000.0)
                     return {"raw": result}
                 except Exception as exc:
                     primary_error = exc
@@ -580,8 +589,11 @@ Return ONLY strictly valid JSON matching this schema:
 
             # 3. Tier-2 Gemini multimodal audio fallback
             try:
-                return await self._gemini_fallback_grade_speaking(question, audio_bytes, mime_type)
+                result = await self._gemini_fallback_grade_speaking(question, audio_bytes, mime_type)
+                record_ai_call("grader", "speaking", "fallback", (time.perf_counter() - started) * 1000.0)
+                return result
             except Exception as fallback_exc:
+                record_ai_call("grader", "speaking", "error", (time.perf_counter() - started) * 1000.0)
                 logger.error("Both primary grader (%s) and Gemini fallback (%s) failed for Speaking", primary_error, fallback_exc)
                 raise RuntimeError(f"AI speaking grading failed: primary={primary_error}; fallback={fallback_exc}") from fallback_exc
 

@@ -82,6 +82,7 @@ from app.schemas.system.notification import NotificationCreate
 from app.models.notification import NotificationType, NotificationPriority
 
 from app.core.database import SessionLocal
+from app.core.metrics import record_schedule_solve_ms
 
 logger = logging.getLogger(__name__)
 
@@ -657,6 +658,8 @@ class GAScheduleService:
             ga_run.started_at = datetime.now(timezone.utc)
             bg_db.commit()
 
+            alg = getattr(request, "algorithm_type", "CP_SAT")
+            solve_started = _time.perf_counter()
             try:
                 # Load unified 5D CSOP inputs
                 csop_classes, csop_rooms, csop_teachers, op_hours, sched_config = self._load_csop_inputs(
@@ -667,6 +670,7 @@ class GAScheduleService:
 
                 date_range = (request.start_date, request.end_date)
                 alg = getattr(request, "algorithm_type", "CP_SAT")
+                solve_started = _time.perf_counter()
 
                 if alg == "CP_SAT":
                     from app.services.schedule.cp_sat_solver import CPSATScheduleSolver
@@ -724,6 +728,7 @@ class GAScheduleService:
                     )
                     ga_run.completed_at = datetime.now(timezone.utc)
                     bg_db.commit()
+                    record_schedule_solve_ms(alg, (_time.perf_counter() - solve_started) * 1000.0, status="no_feasible")
                     logger.warning(f"GA run {run_id} ended with NO_FEASIBLE")
                     return
 
@@ -745,6 +750,7 @@ class GAScheduleService:
                     )
                     ga_run.completed_at = datetime.now(timezone.utc)
                     bg_db.commit()
+                    record_schedule_solve_ms(alg, (_time.perf_counter() - solve_started) * 1000.0, status="failed")
                     logger.warning(f"Run {run_id} ended with {csop_res.solver_status}")
                     return
 
@@ -825,6 +831,7 @@ class GAScheduleService:
                 cfg["algorithm_type"] = alg
                 ga_run.config = cfg
                 bg_db.commit()
+                record_schedule_solve_ms(alg, (_time.perf_counter() - solve_started) * 1000.0, status="completed")
 
                 logger.info(
                     f"Run {run_id} ({alg}) completed: status={csop_res.solver_status}, "
@@ -832,6 +839,7 @@ class GAScheduleService:
                 )
 
             except Exception as e:
+                record_schedule_solve_ms(alg, (_time.perf_counter() - solve_started) * 1000.0, status="error")
                 logger.exception(f"GA run {run_id} failed: {e}")
                 bg_db.rollback()
                 refreshed = bg_db.query(GARun).filter(GARun.id == run_id).first()

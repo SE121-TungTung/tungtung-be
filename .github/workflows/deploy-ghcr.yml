@@ -149,12 +149,16 @@ jobs:
           script: |
             set -euo pipefail
             cd "${{ secrets.VPS_DEPLOY_DIR || '/opt/tungtung' }}"
-            docker compose -f docker-compose.prod.yml pull "${{ env.SERVICE_NAME }}"
+            COMPOSE_ARGS="-f docker-compose.prod.yml"
+            if [ -f docker-compose.datadog.yml ] && [ -f .env ] && grep -qE '^DD_API_KEY=.+' .env; then
+              COMPOSE_ARGS="-f docker-compose.prod.yml -f docker-compose.datadog.yml --env-file .env"
+            fi
+            docker compose $COMPOSE_ARGS pull "${{ env.SERVICE_NAME }}"
             if [ "${{ env.RUN_MIGRATIONS }}" = "true" ]; then
-              docker compose -f docker-compose.prod.yml run --rm "${{ env.SERVICE_NAME }}" alembic upgrade head
-              docker compose -f docker-compose.prod.yml up -d --no-deps backend celery-worker celery-beat
+              docker compose $COMPOSE_ARGS run --rm "${{ env.SERVICE_NAME }}" alembic upgrade head
+              docker compose $COMPOSE_ARGS up -d --no-deps backend celery-worker celery-beat
             else
-              docker compose -f docker-compose.prod.yml up -d --no-deps "${{ env.SERVICE_NAME }}"
+              docker compose $COMPOSE_ARGS up -d --no-deps "${{ env.SERVICE_NAME }}"
             fi
             docker exec tungtung-proxy nginx -s reload || true
             docker image prune -f
