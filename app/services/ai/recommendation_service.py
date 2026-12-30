@@ -2,6 +2,7 @@ import json
 import httpx
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from uuid import UUID
 from typing import Dict, List, Any, Optional
@@ -17,6 +18,7 @@ from app.models.recommendation import RecommendationLog
 from app.core.config import settings
 from app.core.redis import redis_manager
 from app.core.exceptions import APIException
+from app.core.metrics import record_ai_call
 from app.services.ai.recommendation_circuit_breaker import (
     build_httpx_timeout,
     recommendation_cb,
@@ -742,6 +744,7 @@ class RecommendationService:
         (connect=3s, read=12s) and Redis-backed 60s circuit breaker.
         """
         if await recommendation_cb.is_open():
+            record_ai_call("recommendation", "recommend", "circuit_open", 0.0)
             raise APIException(
                 status_code=503,
                 code="AI_CIRCUIT_OPEN",
@@ -756,6 +759,7 @@ class RecommendationService:
                 message="RECOMMENDATION_SERVICE_URL chưa được cấu hình. Vui lòng liên hệ admin."
             )
 
+        started = time.perf_counter()
         try:
             async with httpx.AsyncClient(timeout=build_httpx_timeout()) as client:
                 resp = await client.post(
@@ -764,9 +768,11 @@ class RecommendationService:
                 )
                 resp.raise_for_status()
                 await recommendation_cb.record_success()
+                record_ai_call("recommendation", "recommend", "success", (time.perf_counter() - started) * 1000.0)
                 return resp.json()
         except httpx.TimeoutException:
             await recommendation_cb.record_failure(trip_immediately=True)
+            record_ai_call("recommendation", "recommend", "timeout", (time.perf_counter() - started) * 1000.0)
             raise APIException(
                 status_code=504,
                 code="AI_SERVICE_TIMEOUT",
@@ -776,6 +782,7 @@ class RecommendationService:
             logger.error(f"AI service error: {e.response.status_code} — {e.response.text}")
             if e.response.status_code >= 500:
                 await recommendation_cb.record_failure(trip_immediately=False)
+            record_ai_call("recommendation", "recommend", "error", (time.perf_counter() - started) * 1000.0)
             raise APIException(
                 status_code=502,
                 code="AI_SERVICE_ERROR",
@@ -783,6 +790,7 @@ class RecommendationService:
             )
         except httpx.ConnectError:
             await recommendation_cb.record_failure(trip_immediately=True)
+            record_ai_call("recommendation", "recommend", "error", (time.perf_counter() - started) * 1000.0)
             raise APIException(
                 status_code=503,
                 code="AI_SERVICE_UNREACHABLE",
@@ -790,6 +798,7 @@ class RecommendationService:
             )
         except httpx.RequestError as e:
             await recommendation_cb.record_failure(trip_immediately=False)
+            record_ai_call("recommendation", "recommend", "error", (time.perf_counter() - started) * 1000.0)
             raise APIException(
                 status_code=503,
                 code="AI_SERVICE_REQUEST_ERROR",
