@@ -57,6 +57,7 @@ class ClassPost(BaseModel):
             ClassPostType,
             values_callable=lambda obj: [e.value for e in obj],
             native_enum=False,
+            length=32,
             name="class_post_type",
         ),
         default=ClassPostType.ANNOUNCEMENT,

@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     SUPABASE_URL: Optional[str] = None
     SUPABASE_JWT_SECRET: Optional[str] = None
     SUPABASE_SERVICE_ROLE_KEY: Optional[str] = None
+    SUPABASE_PUBLISHABLE_KEY: Optional[str] = None
+    SUPABASE_ANON_KEY: Optional[str] = None
     SUPABASE_FINANCE_BUCKET: str = "finance-private"
     SUPABASE_SIGNED_URL_EXPIRE_SECONDS: int = 600
     EMAIL_VERIFICATION_MODE: str = "sandbox"  # sandbox | enforce | bypass

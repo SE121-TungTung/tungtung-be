@@ -40,6 +40,11 @@ class EmailService:
 
     async def _send_via_api(self, to_email: str, subject: str, html_content: str) -> bool:
         """Hàm gửi core sử dụng httpx gọi Resend API"""
+        api_key = (settings.MAIL_PASSWORD or "").strip()
+        if not api_key:
+            logger.error("Cannot send email via Resend API: MAIL_PASSWORD is not configured")
+            return False
+
         resolved_recipient = self._resolve_recipient(to_email)
         payload = {
             "from": f"{settings.MAIL_FROM_NAME} <{settings.MAIL_FROM}>",
@@ -47,12 +52,16 @@ class EmailService:
             "subject": subject,
             "html": html_content
         }
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
                 response = await client.post(
                     self.api_url,
-                    headers=self.headers,
+                    headers=headers,
                     json=payload
                 )
                 
@@ -84,11 +93,17 @@ class EmailService:
         subject = f"{settings.PROJECT_NAME} - Mã xác thực đăng ký tài khoản"
         return await self._send_via_api(email, subject, html_content)
 
-    async def send_password_reset_email(self, email: str, username: str, reset_token: str):
+    async def send_password_reset_email(
+        self,
+        email: str,
+        username: str,
+        reset_token: str,
+        expires_minutes: int | None = None,
+    ) -> bool:
         template_body = {
             "username": username,
             "otp_code": reset_token,
-            "expires_minutes": 30,
+            "expires_minutes": expires_minutes or settings.RESET_TOKEN_EXPIRE_MINUTES or 30,
             "app_name": settings.PROJECT_NAME
         }
         

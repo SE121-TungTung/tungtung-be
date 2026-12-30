@@ -115,12 +115,35 @@ class RegistrationOTPStore:
         self._memory_cooldowns[normalized] = now + self.cooldown_seconds
         return code
 
-    async def verify_and_consume(self, email: str, otp_code: str) -> bool:
-        """Verify OTP in constant time; delete OTP and cooldown on success."""
+    async def _delete_keys(self, email: str) -> None:
+        normalized = self._normalize_email(email)
+        otp_key = self._otp_key(normalized)
+        cooldown_key = self._cooldown_key(normalized)
+
+        client = redis_manager.redis_client
+        if client is not None:
+            try:
+                await _maybe_await(client.delete(otp_key))
+                await _maybe_await(client.delete(cooldown_key))
+            except Exception as exc:
+                logger.warning("Redis OTP delete error, clearing memory fallback: %s", exc)
+
+        self._memory_otps.pop(normalized, None)
+        self._memory_cooldowns.pop(normalized, None)
+
+    async def consume_otp(self, email: str) -> None:
+        """Delete an OTP and its resend cooldown after registration succeeds."""
+        await self._delete_keys(email)
+
+    async def revoke_otp(self, email: str) -> None:
+        """Roll back an issued OTP and resend cooldown when delivery fails."""
+        await self._delete_keys(email)
+
+    async def verify_otp(self, email: str, otp_code: str) -> bool:
+        """Verify OTP in constant time without consuming it."""
         normalized = self._normalize_email(email)
         candidate = (otp_code or "").strip()
         otp_key = self._otp_key(normalized)
-        cooldown_key = self._cooldown_key(normalized)
 
         client = redis_manager.redis_client
         if client is not None:
@@ -146,16 +169,19 @@ class RegistrationOTPStore:
                 if not candidate or not secrets.compare_digest(candidate, expected_code):
                     data["attempts"] = attempts + 1
                     ttl_remaining = await _maybe_await(client.ttl(otp_key))
-                    ttl = int(ttl_remaining) if isinstance(ttl_remaining, int) and ttl_remaining > 0 else self.ttl_seconds
-                    await _maybe_await(client.set(otp_key, json.dumps(data), ex=ttl))
+                    if ttl_remaining != -2:
+                        ttl = (
+                            int(ttl_remaining)
+                            if isinstance(ttl_remaining, int) and ttl_remaining > 0
+                            else self.ttl_seconds
+                        )
+                        await _maybe_await(client.set(otp_key, json.dumps(data), ex=ttl))
                     raise APIException(
                         status_code=400,
                         code="OTP_INVALID_OR_EXPIRED",
                         message="Mã OTP không hợp lệ hoặc đã hết hạn.",
                     )
 
-                await _maybe_await(client.delete(otp_key))
-                await _maybe_await(client.delete(cooldown_key))
                 return True
             except APIException:
                 raise
@@ -196,8 +222,12 @@ class RegistrationOTPStore:
                 message="Mã OTP không hợp lệ hoặc đã hết hạn.",
             )
 
-        self._memory_otps.pop(normalized, None)
-        self._memory_cooldowns.pop(normalized, None)
+        return True
+
+    async def verify_and_consume(self, email: str, otp_code: str) -> bool:
+        """Verify OTP in constant time; delete OTP and cooldown on success."""
+        await self.verify_otp(email, otp_code)
+        await self.consume_otp(email)
         return True
 
     def clear_memory(self) -> None:

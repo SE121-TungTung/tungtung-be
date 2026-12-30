@@ -86,7 +86,8 @@ jobs:
             tests/unit/test_fsrs_phase3.py \
             tests/unit/test_roadmap_phase4.py \
             tests/unit/test_recommendation_phase5.py \
-            tests/unit/test_audit_ielts_consistency.py
+            tests/unit/test_audit_ielts_consistency.py \
+            tests/unit/test_auth_registration_oauth.py
           python -m coverage report --fail-under=80
 
   build-and-push:

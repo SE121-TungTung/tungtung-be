@@ -126,7 +126,7 @@ class Payment(BaseModel):
 
     gateway = Column(
         Enum(PaymentGateway, values_callable=lambda obj: [e.value for e in obj],
-             native_enum=False, name="payment_gateway"),
+             native_enum=False, length=32, name="payment_gateway"),
         nullable=False
     )
     status = Column(
