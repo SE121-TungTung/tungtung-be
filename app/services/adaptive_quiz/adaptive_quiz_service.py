@@ -1,12 +1,14 @@
 """Service layer for Adaptive Quiz (CAT) sessions and test administration."""
 
 import random
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import settings
 from app.core.exceptions import APIException
@@ -614,20 +616,34 @@ class AdaptiveQuizService:
         reason: str = "user_quit",
     ) -> Dict[str, Any]:
         session = self.get_session(db, current_user, session_id)
-        if session.status != AdaptiveSessionStatus.COMPLETED.value:
+        if session.status == AdaptiveSessionStatus.IN_PROGRESS.value:
             self._complete_session(db, session, reason)
+
+        has_responses = (session.items_administered or 0) > 0
+        if has_responses:
+            theta_final: Optional[float] = float(
+                session.theta_final if session.theta_final is not None else session.theta_current
+            )
+            se_final: Optional[float] = float(
+                session.se_final if session.se_final is not None else session.se_current
+            )
+            estimated_band: Optional[float] = float(
+                session.estimated_band
+                if session.estimated_band is not None
+                else theta_to_band(float(session.theta_current))
+            )
+        else:
+            theta_final = None
+            se_final = None
+            estimated_band = None
 
         return {
             "id": session.id,
             "status": session.status,
             "purpose": session.purpose,
-            "theta_final": float(session.theta_final if session.theta_final is not None else session.theta_current),
-            "se_final": float(session.se_final if session.se_final is not None else session.se_current),
-            "estimated_band": float(
-                session.estimated_band
-                if session.estimated_band is not None
-                else theta_to_band(float(session.theta_current))
-            ),
+            "theta_final": theta_final,
+            "se_final": se_final,
+            "estimated_band": estimated_band,
             "items_administered": session.items_administered,
             "stop_reason": session.stop_reason or reason,
             "started_at": session.started_at,
@@ -693,6 +709,28 @@ class AdaptiveQuizService:
         reason: str,
         responses_override: Optional[List[Any]] = None,
     ) -> None:
+        responses = (
+            responses_override
+            if responses_override is not None
+            else self.response_repo.list_by_session(db, session.id)
+        )
+        has_responses = (session.items_administered or 0) > 0 or len(responses) > 0
+        if not has_responses:
+            session.status = AdaptiveSessionStatus.EXPIRED.value
+            session.stop_reason = "no_responses"
+            session.theta_final = None
+            session.se_final = None
+            session.estimated_band = None
+            session.completed_at = datetime.now(timezone.utc)
+            session.skill_breakdown = {}
+            session.report = {
+                "insufficient_data": True,
+                "reason": "Chưa có câu trả lời nào được ghi nhận để ước lượng Band IELTS.",
+            }
+            db.commit()
+            db.refresh(session)
+            return
+
         final_theta = float(session.theta_current)
         final_se = float(session.se_current)
         final_band = theta_to_band(final_theta)
@@ -705,11 +743,6 @@ class AdaptiveQuizService:
         session.completed_at = datetime.now(timezone.utc)
 
         # Compute per-skill ability breakdown from responses + theta_history fallback
-        responses = (
-            responses_override
-            if responses_override is not None
-            else self.response_repo.list_by_session(db, session.id)
-        )
         history_skill_by_pos: Dict[int, str] = {}
         for h in (session.theta_history or []):
             if isinstance(h, dict) and h.get("item_position") and h.get("skill_area"):
@@ -747,6 +780,22 @@ class AdaptiveQuizService:
                 suggested_course = None
             report["suggested_course"] = suggested_course
             report["skill_breakdown"] = breakdown
+
+            # Auto-reset admin placement assignment flag after a valid placement completion
+            try:
+                student = db.query(User).filter(User.id == session.user_id).first()
+                if student is not None and isinstance(student.preferences, dict):
+                    if student.preferences.get("placement_test_assigned") or student.preferences.get(
+                        "require_placement_test"
+                    ):
+                        prefs = dict(student.preferences)
+                        prefs["placement_test_assigned"] = False
+                        prefs.pop("require_placement_test", None)
+                        prefs["last_placement_completed_at"] = datetime.now(timezone.utc).isoformat()
+                        student.preferences = prefs
+                        flag_modified(student, "preferences")
+            except Exception:
+                pass
         elif purpose == AdaptiveSessionPurpose.PROGRESS_CHECK.value:
             cutoff = session.started_at or datetime.now(timezone.utc)
             if session.assignment_id:
@@ -832,6 +881,92 @@ class AdaptiveQuizService:
                 )
         except Exception:
             pass
+
+    def assign_placement_test(
+        self,
+        db: Session,
+        admin_user: User,
+        student_id: UUID,
+        assigned: bool = True,
+        note: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Assign or revoke placement test eligibility for a student."""
+        student = (
+            db.query(User)
+            .filter(User.id == student_id, User.deleted_at.is_(None))
+            .first()
+        )
+        if not student:
+            raise APIException(
+                status_code=404,
+                code="USER_NOT_FOUND",
+                message="Không tìm thấy học viên.",
+            )
+
+        role_val = getattr(student.role, "value", student.role)
+        if role_val not in (UserRole.STUDENT.value, UserRole.GUEST_STUDENT.value):
+            raise APIException(
+                status_code=400,
+                code="INVALID_STUDENT_ROLE",
+                message="Chỉ có thể chỉ định bài kiểm tra xếp lớp cho tài khoản học viên.",
+            )
+
+        old_prefs = dict(student.preferences or {}) if isinstance(student.preferences, dict) else {}
+        new_prefs = dict(old_prefs)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_note = note.strip() if note and note.strip() else None
+
+        if assigned:
+            new_prefs["placement_test_assigned"] = True
+            new_prefs["placement_test_assigned_at"] = now_iso
+            new_prefs["placement_test_assigned_by"] = str(admin_user.id)
+            if clean_note:
+                new_prefs["placement_test_note"] = clean_note
+            else:
+                new_prefs.pop("placement_test_note", None)
+        else:
+            new_prefs["placement_test_assigned"] = False
+            new_prefs.pop("require_placement_test", None)
+            new_prefs.pop("placement_test_note", None)
+
+        student.preferences = new_prefs
+        flag_modified(student, "preferences")
+        db.commit()
+        db.refresh(student)
+
+        try:
+            from app.models.audit_log import AuditAction, AuditLog
+
+            log = AuditLog(
+                user_id=admin_user.id,
+                action=AuditAction.UPDATE,
+                table_name="users",
+                record_id=student.id,
+                old_values={
+                    "placement_test_assigned": bool(
+                        old_prefs.get("placement_test_assigned") or old_prefs.get("require_placement_test")
+                    ),
+                },
+                new_values={
+                    "placement_test_assigned": bool(assigned),
+                    "placement_test_note": clean_note,
+                },
+            )
+            db.add(log)
+            db.commit()
+        except Exception:
+            db.rollback()
+
+        full_name = f"{student.first_name or ''} {student.last_name or ''}".strip() or student.email
+        return {
+            "student_id": student.id,
+            "student_email": student.email,
+            "student_name": full_name,
+            "placement_test_assigned": bool(assigned),
+            "assigned_at": new_prefs.get("placement_test_assigned_at") if assigned else None,
+            "assigned_by": new_prefs.get("placement_test_assigned_by") if assigned else None,
+            "note": clean_note if assigned else None,
+        }
 
     def _extract_question_context(self, question: QuestionBank) -> Dict[str, Optional[str]]:
         meta = question.extra_metadata if isinstance(question.extra_metadata, dict) else {}
@@ -941,17 +1076,33 @@ class AdaptiveQuizService:
         if response_data is None:
             return False
 
-        if isinstance(response_data, dict):
-            student_answer = str(response_data.get("answer") or response_data.get("value") or "").strip()
-        else:
-            student_answer = str(response_data).strip()
+        def _norm(value: Any) -> str:
+            return " ".join(str(value or "").strip().split()).lower()
 
-        if not student_answer:
+        if isinstance(response_data, dict):
+            raw_student = response_data.get("answer") or response_data.get("value") or ""
+        else:
+            raw_student = response_data
+
+        student_norm = _norm(raw_student)
+        if not student_norm:
             return False
 
-        correct = str(question.correct_answer or "").strip()
-        if student_answer.lower() == correct.lower():
-            return True
+        raw_correct = question.correct_answer
+        if isinstance(raw_correct, list):
+            if any(student_norm == _norm(item) for item in raw_correct if _norm(item)):
+                return True
+            correct_norm = _norm(raw_correct[0]) if raw_correct else ""
+        else:
+            correct_str = str(raw_correct or "").strip()
+            correct_norm = _norm(correct_str)
+            if student_norm == correct_norm:
+                return True
+            has_options = isinstance(question.options, list) and len(question.options) > 0
+            if not has_options and ("/" in correct_str or "|" in correct_str):
+                parts = re.split(r"\s*[/|]\s*", correct_str)
+                if any(student_norm == _norm(part) for part in parts if _norm(part)):
+                    return True
 
         if isinstance(question.options, list):
             letters = ["A", "B", "C", "D", "E", "F", "G", "H"]
@@ -960,10 +1111,10 @@ class AdaptiveQuizService:
                 if isinstance(opt, dict):
                     opt_id = str(opt.get("id") or opt.get("key") or opt.get("value") or fallback_id).strip()
                     opt_text = str(opt.get("text") or opt.get("label") or "").strip()
-                    if student_answer.lower() in (opt_id.lower(), opt_text.lower()):
+                    if student_norm in (_norm(opt_id), _norm(opt_text)):
                         if opt.get("is_correct") is True:
                             return True
-                        if correct.lower() in (opt_id.lower(), opt_text.lower()):
+                        if correct_norm in (_norm(opt_id), _norm(opt_text)):
                             return True
 
         return False
