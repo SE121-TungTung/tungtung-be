@@ -26,6 +26,7 @@ from app.core.rate_limit import (
     public_chatbot_ip_limiter,
     public_lead_ip_limiter,
 )
+from app.schemas.ai.chatbot import PageContext, sanitize_page_context
 from app.services.ai.agent_tools_service import agent_tools_service
 from app.services.ai.chatbot_service import chatbot_service
 from app.services.test.test_attempt_service import attempt_service
@@ -38,6 +39,7 @@ class PublicChatRequest(BaseModel):
     message: str
     history: list = []
     retrieval_mode: str = "hybrid_rerank"
+    page_context: Optional[PageContext] = None
 
 
 router = APIRouter(prefix="/public", tags=["Public"])
@@ -262,6 +264,7 @@ async def public_chat_with_ai(
             catalog_snapshot=catalog_snapshot,
             agent_rpm_exceeded=not rpm_ok,
             gateway_rpm_checked=True,
+            page_context=sanitize_page_context(payload.page_context),
         )
         return ApiResponse(data=response)
     except Exception as e:
@@ -300,6 +303,7 @@ async def public_chat_with_ai_stream(
             catalog_snapshot=catalog_snapshot,
             agent_rpm_exceeded=not rpm_ok,
             gateway_rpm_checked=True,
+            page_context=sanitize_page_context(payload.page_context),
         )
 
         async def sse_wrapper():

@@ -129,6 +129,7 @@ class ChatbotService:
         catalog_snapshot: dict | None = None,
         agent_rpm_exceeded: bool = False,
         gateway_rpm_checked: bool = False,
+        page_context: dict | None = None,
     ):
         """
         Gửi tin nhắn sang Chatbot Service (trả về reply, danh sách sources trích dẫn, ui_actions và tool_calls).
@@ -165,6 +166,8 @@ class ChatbotService:
             payload["client_key"] = client_key
         if catalog_snapshot is not None:
             payload["catalog_snapshot"] = catalog_snapshot
+        if page_context is not None:
+            payload["page_context"] = page_context
 
         from app.core.circuit_breaker import chatbot_cb
         from app.core.exceptions import APIException
@@ -219,6 +222,7 @@ class ChatbotService:
         catalog_snapshot: dict | None = None,
         agent_rpm_exceeded: bool = False,
         gateway_rpm_checked: bool = False,
+        page_context: dict | None = None,
     ):
         """
         Gửi tin nhắn dạng stream (SSE) sang Chatbot Service, bảo toàn cả token text,
@@ -250,6 +254,8 @@ class ChatbotService:
             payload["client_key"] = client_key
         if catalog_snapshot is not None:
             payload["catalog_snapshot"] = catalog_snapshot
+        if page_context is not None:
+            payload["page_context"] = page_context
 
         async def stream_generator():
             from app.core.circuit_breaker import chatbot_cb
