@@ -128,6 +128,60 @@ class TestAdaptiveQuizServicePhase1:
         assert session.purpose == "progress_check"
         svc.session_repo.count_today_sessions.assert_not_called()
 
+    def test_guest_student_daily_limit_shows_free_account_upgrade_message(self):
+        svc = AdaptiveQuizService()
+        user = _make_user(UserRole.GUEST_STUDENT)
+        db = MagicMock()
+        svc.session_repo.get_active_session = MagicMock(return_value=None)
+        svc.session_repo.count_today_sessions = MagicMock(return_value=3)
+
+        with pytest.raises(APIException) as exc:
+            svc.start_session(db, user, "reading", 20, purpose="practice")
+        assert exc.value.status_code == 429
+        assert exc.value.code == "GUEST_SESSION_LIMIT_EXCEEDED"
+        assert (
+            exc.value.message
+            == "Tài khoản miễn phí chỉ được làm tối đa 3 bài đánh giá thích ứng mỗi ngày. "
+            "Nâng cấp khóa học chính thức để mở khóa thêm lượt hoặc quay lại vào ngày mai."
+        )
+        assert "đăng ký tài khoản" not in exc.value.message.lower()
+
+    def test_guest_daily_limit_shows_register_message(self):
+        svc = AdaptiveQuizService()
+        user = _make_user(UserRole.GUEST)
+        db = MagicMock()
+        svc.session_repo.get_active_session = MagicMock(return_value=None)
+        svc.session_repo.count_today_sessions = MagicMock(return_value=3)
+
+        with pytest.raises(APIException) as exc:
+            svc.start_session(db, user, "reading", 20, purpose="practice")
+        assert exc.value.status_code == 429
+        assert exc.value.code == "GUEST_SESSION_LIMIT_EXCEEDED"
+        assert "đăng ký tài khoản" in exc.value.message.lower()
+
+    def test_resume_active_practice_session_bypasses_daily_limit(self):
+        svc = AdaptiveQuizService()
+        user = _make_user(UserRole.GUEST_STUDENT)
+        db = MagicMock()
+        existing = AdaptiveQuizSession(
+            id=uuid4(),
+            user_id=user.id,
+            skill_area="reading",
+            purpose="practice",
+            theta_current=0.0,
+            se_current=1.0,
+            items_administered=2,
+            max_items=20,
+            status="in_progress",
+            theta_history=[],
+        )
+        svc.session_repo.get_active_session = MagicMock(return_value=existing)
+        svc.session_repo.count_today_sessions = MagicMock(return_value=99)
+
+        resumed = svc.start_session(db, user, "reading", 20, purpose="practice")
+        assert resumed is existing
+        svc.session_repo.count_today_sessions.assert_not_called()
+
     def test_mixed_next_question_uses_blueprint_and_returns_inspector_for_staff(self):
         svc = AdaptiveQuizService(rng=random.Random(10))
         staff = _make_user(UserRole.TEACHER)
