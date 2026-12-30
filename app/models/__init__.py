@@ -32,6 +32,21 @@ from .pronunciation import PronunciationPractice, PronunciationPhonemeMastery, P
 from .flashcard import FlashcardDeck, Flashcard, FlashcardReview
 from .self_study import UserCustomDeck, UserCustomCard, StudentMistake, StudentDailyGoal
 from .pronunciation_word_list import PronunciationWordListItem, WordListSource
-from .adaptive_quiz import AdaptiveQuizSession, AdaptiveQuizResponse, AdaptiveSessionStatus, AdaptiveStopReason
+from .adaptive_quiz import (
+    AdaptiveAssessmentAssignment,
+    AdaptiveAssignmentStatus,
+    AdaptiveQuizResponse,
+    AdaptiveQuizSession,
+    AdaptiveSessionPurpose,
+    AdaptiveSessionStatus,
+    AdaptiveStopReason,
+)
 from .pronunciation_practice_item import PronunciationPracticeItem
 from .streak import StreakActivityType, StreakTier, UserDailyActivity, UserStreak
+from .roadmap import (
+    RoadmapEvent,
+    RoadmapTemplate,
+    RoadmapTemplateUnit,
+    StudentRoadmap,
+    StudentRoadmapUnit,
+)

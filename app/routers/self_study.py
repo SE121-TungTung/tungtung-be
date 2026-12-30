@@ -160,6 +160,17 @@ def resolve_mistake(mistake_id: UUID, db: Session = Depends(get_db), user=Depend
         )
     except Exception:
         pass
+    try:
+        from app.services.roadmap.roadmap_service import roadmap_service
+
+        roadmap_service.record_learning_event(
+            db=db,
+            student_id=user.id,
+            event_type="mistake_resolved",
+            payload={"mistake_id": str(mistake_id), "skill": mistake.skill},
+        )
+    except Exception:
+        pass
     return MistakeResponse.model_validate(resolved)
 
 

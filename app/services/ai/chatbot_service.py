@@ -78,7 +78,15 @@ class ChatbotService:
         self._http_client = None
 
     def _internal_headers(self) -> dict[str, str]:
-        return {"x-api-key": CHATBOT_API_KEY} if CHATBOT_API_KEY else {}
+        from app.core.logging_config import get_request_id
+
+        headers: dict[str, str] = {}
+        if CHATBOT_API_KEY:
+            headers["x-api-key"] = CHATBOT_API_KEY
+        req_id = get_request_id()
+        if req_id and req_id != "-":
+            headers["X-Request-ID"] = req_id
+        return headers
     def _match_quick_chitchat(self, message: str) -> str | None:
         q = unicodedata.normalize('NFC', message.strip()).lower()
         for char in [".", ",", "?", "!", "\"", "'"]:
@@ -158,23 +166,44 @@ class ChatbotService:
         if catalog_snapshot is not None:
             payload["catalog_snapshot"] = catalog_snapshot
 
+        from app.core.circuit_breaker import chatbot_cb
+        from app.core.exceptions import APIException
+
+        if await chatbot_cb.is_open():
+            logger.warning("Chatbot Circuit Breaker OPEN - failing fast")
+            raise APIException(
+                status_code=503,
+                code="CHATBOT_CIRCUIT_OPEN",
+                message="Chatbot Service đang tạm gián đoạn (Circuit Breaker OPEN). Vui lòng thử lại sau giây lát.",
+            )
+
         client = self._get_http_client()
         try:
             response = await client.post(
                 url,
                 json=payload,
                 headers=self._internal_headers(),
-                timeout=45.0,
+                timeout=httpx.Timeout(connect=3.0, read=45.0, write=10.0, pool=5.0),
             )
 
+            if response.status_code >= 500:
+                await chatbot_cb.record_failure()
+                logger.error("Chatbot Server Error: HTTP %s %s", response.status_code, response.text[:200])
+                return {"reply": "Xin lỗi, Chatbot đang gặp sự cố kỹ thuật.", "sources": []}
             if response.status_code != 200:
-                logger.error(f"Chatbot Error: {response.text}")
+                logger.error("Chatbot Error: HTTP %s %s", response.status_code, response.text[:200])
                 return {"reply": "Xin lỗi, Chatbot đang gặp sự cố kỹ thuật.", "sources": []}
 
+            await chatbot_cb.record_success()
             return response.json()
         except httpx.RequestError as e:
-            logger.error(f"Connection Error: {e}")
-            raise HTTPException(status_code=503, detail="Không thể kết nối tới Chatbot Service")
+            await chatbot_cb.record_failure()
+            logger.error("Chatbot Connection Error: %s", e)
+            raise APIException(
+                status_code=503,
+                code="CHATBOT_UNAVAILABLE",
+                message="Không thể kết nối tới Chatbot Service",
+            )
 
     async def ask_bot_stream(
         self,
@@ -223,14 +252,33 @@ class ChatbotService:
             payload["catalog_snapshot"] = catalog_snapshot
 
         async def stream_generator():
+            from app.core.circuit_breaker import chatbot_cb
+
+            if await chatbot_cb.is_open():
+                logger.warning("Chatbot Stream Circuit Breaker OPEN - failing fast")
+                yield {"text": "Hệ thống Chatbot AI đang tạm gián đoạn để tự phục hồi. Vui lòng thử lại sau giây lát."}
+                return
+
             headers = self._internal_headers()
             client = self._get_http_client()
             try:
-                async with client.stream("POST", url, json=payload, headers=headers, timeout=60.0) as response:
-                    if response.status_code != 200:
-                        logger.error(f"Chatbot Stream Error: Status {response.status_code}")
+                async with client.stream(
+                    "POST",
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=httpx.Timeout(connect=3.0, read=60.0, write=10.0, pool=5.0),
+                ) as response:
+                    if response.status_code >= 500:
+                        await chatbot_cb.record_failure()
+                        logger.error("Chatbot Stream Error: Status %s", response.status_code)
                         yield {"text": "Xin lỗi, Chatbot đang gặp sự cố kỹ thuật stream."}
                         return
+                    if response.status_code != 200:
+                        logger.error("Chatbot Stream Error: Status %s", response.status_code)
+                        yield {"text": "Xin lỗi, Chatbot đang gặp sự cố kỹ thuật stream."}
+                        return
+                    await chatbot_cb.record_success()
                     async for line in response.aiter_lines():
                         if line.startswith("data: "):
                             try:
@@ -243,7 +291,8 @@ class ChatbotService:
                             except json.JSONDecodeError:
                                 continue
             except httpx.RequestError as e:
-                logger.error(f"Connection Error: {e}")
+                await chatbot_cb.record_failure()
+                logger.error("Chatbot Stream Connection Error: %s", e)
                 yield {"text": "Không thể kết nối tới Chatbot Service"}
 
         return stream_generator()

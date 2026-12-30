@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     CHATBOT_API_KEY: str
     
     RECOMMENDATION_SERVICE_URL: Optional[str] = None
+    CAT_DEMO_INSPECTOR: bool = False
 
     # Supabase OAuth & Email Verification
     SUPABASE_URL: Optional[str] = None

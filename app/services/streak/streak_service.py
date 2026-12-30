@@ -14,12 +14,14 @@ except Exception:
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.core.cache import cache_delete, cache_get_json, cache_set_json
 from app.core.exceptions import APIException
 from app.models.academic import Class, ClassEnrollment, ClassStatus, EnrollmentStatus
 from app.models.audit_log import AuditAction
 from app.models.notification import NotificationPriority, NotificationType
 from app.models.session_attendance import ClassSession
 from app.models.streak import StreakActivityType, StreakTier, UserDailyActivity, UserStreak
+from app.models.system_setting import SystemSetting
 from app.models.user import User, UserRole, UserStatus
 from app.repositories.streak import (
     streak_tier_repo,
@@ -142,28 +144,48 @@ class StreakService:
     def _min_key(self, activity_type: str) -> str:
         return f"streak.act.{activity_type}.min"
 
-    def _get_activity_rule(self, db: Session, activity_type: str) -> Tuple[bool, int]:
+    def _load_streak_settings_map(self, db: Session, use_cache: bool = True) -> Dict[str, str]:
+        cache_key = "cache:streak:settings_map"
+        if use_cache:
+            cached = cache_get_json(cache_key)
+            if isinstance(cached, dict):
+                return cached
+        rows = (
+            db.query(SystemSetting.setting_key, SystemSetting.setting_value)
+            .filter(SystemSetting.setting_key.like("streak.%"))
+            .all()
+        )
+        settings_map = {str(k): str(v) for k, v in rows if v is not None}
+        if use_cache:
+            cache_set_json(cache_key, settings_map, ttl_seconds=60)
+        return settings_map
+
+    def _rule_from_map(self, settings_map: Dict[str, str], activity_type: str) -> Tuple[bool, int]:
         meta = ACTIVITY_METADATA.get(activity_type)
         if not meta:
             return False, 1
-        raw_enabled = system_setting_service.get_setting(
-            db,
+        raw_enabled = settings_map.get(
             self._enabled_key(activity_type),
             "true" if meta["default_enabled"] else "false",
         )
         enabled = str(raw_enabled).strip().lower() in ("true", "1", "yes")
-        min_count = system_setting_service.get_setting_int(
-            db,
-            self._min_key(activity_type),
-            meta["default_min"],
-        )
+        raw_min = settings_map.get(self._min_key(activity_type))
+        try:
+            min_count = int(raw_min) if raw_min is not None else int(meta["default_min"])
+        except (TypeError, ValueError):
+            min_count = int(meta["default_min"])
         return enabled, max(1, min_count)
 
-    def get_config(self, db: Session) -> Dict[str, Any]:
+    def _get_activity_rule(self, db: Session, activity_type: str) -> Tuple[bool, int]:
+        settings_map = self._load_streak_settings_map(db)
+        return self._rule_from_map(settings_map, activity_type)
+
+    def get_config(self, db: Session, use_cache: bool = True) -> Dict[str, Any]:
+        settings_map = self._load_streak_settings_map(db, use_cache=use_cache)
         activities = []
         for act_type in ACTIVITY_ORDER:
             meta = ACTIVITY_METADATA[act_type]
-            enabled, min_count = self._get_activity_rule(db, act_type)
+            enabled, min_count = self._rule_from_map(settings_map, act_type)
             activities.append(
                 {
                     "activity_type": act_type,
@@ -174,13 +196,12 @@ class StreakService:
                     "min_count": min_count,
                 }
             )
-        raw_rem_enabled = system_setting_service.get_setting(
-            db, "streak.rem.enabled", "true"
-        )
+        raw_rem_enabled = settings_map.get("streak.rem.enabled", "true")
         rem_enabled = str(raw_rem_enabled).strip().lower() in ("true", "1", "yes")
-        rem_hour = system_setting_service.get_setting_int(
-            db, "streak.rem.hour_vn", 20
-        )
+        try:
+            rem_hour = int(settings_map.get("streak.rem.hour_vn", 20))
+        except (TypeError, ValueError):
+            rem_hour = 20
         rem_hour = max(0, min(23, rem_hour))
         return {
             "activities": activities,
@@ -228,6 +249,9 @@ class StreakService:
             description="Hour in Asia/Ho_Chi_Minh to send daily streak reminders",
         )
 
+        # Invalidate cached streak settings after admin update
+        cache_delete("cache:streak:settings_map")
+
         # Re-evaluate today's activities against updated rules
         today = get_vn_today()
         today_rows = (
@@ -239,8 +263,9 @@ class StreakService:
             .all()
         )
         affected_users: Set[UUID] = set()
+        fresh_map = self._load_streak_settings_map(db, use_cache=False)
         rules_map = {
-            act_type: self._get_activity_rule(db, act_type)
+            act_type: self._rule_from_map(fresh_map, act_type)
             for act_type in ACTIVITY_ORDER
         }
         for row in today_rows:
@@ -698,12 +723,13 @@ class StreakService:
         for row in range_rows:
             by_date.setdefault(row.activity_date, []).append(row)
 
+        settings_map = self._load_streak_settings_map(db)
         today_rows_map = {r.activity_type: r for r in by_date.get(today, [])}
         today_activities = []
         today_completed = False
         for act_type in ACTIVITY_ORDER:
             meta = ACTIVITY_METADATA[act_type]
-            enabled, min_count = self._get_activity_rule(db, act_type)
+            enabled, min_count = self._rule_from_map(settings_map, act_type)
             rec = today_rows_map.get(act_type)
             curr_count = rec.activity_count if rec else 0
             qualifies = bool(

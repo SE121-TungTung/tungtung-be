@@ -7,6 +7,8 @@ source =
     app/services/schedule
     app/services/adaptive_quiz
     app/services/flashcard
+    app/services/roadmap
+    app/services/ai
     app/services/finance
 omit =
     */__init__.py
@@ -17,7 +19,17 @@ fail_under = 80
 show_missing = True
 include =
     app/services/adaptive_quiz/cat_engine.py
+    app/services/adaptive_quiz/adaptive_quiz_service.py
+    app/services/adaptive_quiz/assessment_assignment_service.py
+    app/services/adaptive_quiz/cat_bank_service.py
+    app/services/adaptive_quiz/cat_import_service.py
     app/services/flashcard/fsrs_engine.py
+    app/services/flashcard/fsrs_inference.py
+    app/services/flashcard/fsrs_reminder_service.py
+    app/services/flashcard/flashcard_service.py
+    app/services/roadmap/roadmap_service.py
+    app/services/roadmap/roadmap_seeder.py
+    app/services/ai/recommendation_circuit_breaker.py
     app/services/finance/payment_service.py
     app/services/schedule/hybrid_solver.py
     app/services/kpi/auto_metrics.py

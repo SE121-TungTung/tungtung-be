@@ -1,12 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from typing import List, Optional
 from pydantic import BaseModel
 import hashlib
 import json
 import logging
 
+from app.core.cache import cache_get_json, cache_set_json
 from app.core.database import get_db
 from app.models.academic import Course, Class, CourseStatus, ClassStatus
 from app.models.lead import Lead, LeadStatus
@@ -23,6 +24,7 @@ from app.core.rate_limit import (
     guest_ai_grader_ip_limiter,
     public_agent_ip_rpm_limiter,
     public_chatbot_ip_limiter,
+    public_lead_ip_limiter,
 )
 from app.services.ai.agent_tools_service import agent_tools_service
 from app.services.ai.chatbot_service import chatbot_service
@@ -43,6 +45,10 @@ router = APIRouter(prefix="/public", tags=["Public"])
 
 @router.get("/courses", response_model=ApiResponse[List[PublicCourseResponse]])
 def get_public_courses(db: Session = Depends(get_db)):
+    cached = cache_get_json("cache:public:courses")
+    if cached is not None:
+        return ApiResponse(data=[PublicCourseResponse.model_validate(item) for item in cached])
+
     courses = (
         db.query(Course)
         .filter(
@@ -65,13 +71,19 @@ def get_public_courses(db: Session = Depends(get_db)):
             currency=c.currency
         ))
 
+    cache_set_json("cache:public:courses", [item.model_dump(mode="json") for item in data], ttl_seconds=60)
     return ApiResponse(data=data)
 
 
 @router.get("/classes/open", response_model=ApiResponse[List[PublicClassResponse]])
 def get_public_open_classes(db: Session = Depends(get_db)):
+    cached = cache_get_json("cache:public:open_classes")
+    if cached is not None:
+        return ApiResponse(data=[PublicClassResponse.model_validate(item) for item in cached])
+
     classes = (
         db.query(Class)
+        .options(joinedload(Class.course))
         .join(Course, Class.course_id == Course.id)
         .filter(Class.status == ClassStatus.OPEN)
         .filter(Class.deleted_at.is_(None))
@@ -99,10 +111,11 @@ def get_public_open_classes(db: Session = Depends(get_db)):
             available_spots=available
         ))
 
+    cache_set_json("cache:public:open_classes", [item.model_dump(mode="json") for item in data], ttl_seconds=30)
     return ApiResponse(data=data)
 
 
-@router.post("/leads", response_model=ApiResponse[dict])
+@router.post("/leads", response_model=ApiResponse[dict], dependencies=[Depends(public_lead_ip_limiter)])
 def create_public_lead(payload: PublicLeadCreate, db: Session = Depends(get_db)):
     new_lead = Lead(
         full_name=payload.full_name,

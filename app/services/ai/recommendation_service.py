@@ -17,6 +17,10 @@ from app.models.recommendation import RecommendationLog
 from app.core.config import settings
 from app.core.redis import redis_manager
 from app.core.exceptions import APIException
+from app.services.ai.recommendation_circuit_breaker import (
+    build_httpx_timeout,
+    recommendation_cb,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -734,9 +738,16 @@ class RecommendationService:
 
     async def call_ai_service(self, student_data: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Proxy call to tungtung-recommendation AI service.
-        No mock fallback — RECOMMENDATION_SERVICE_URL must be configured.
+        Proxy call to tungtung-recommendation AI service with fast bounded timeout
+        (connect=3s, read=12s) and Redis-backed 60s circuit breaker.
         """
+        if await recommendation_cb.is_open():
+            raise APIException(
+                status_code=503,
+                code="AI_CIRCUIT_OPEN",
+                message="AI service đang tạm ngắt mạch bảo vệ (60s), dùng bộ tổng hợp cục bộ.",
+            )
+
         service_url = getattr(settings, 'RECOMMENDATION_SERVICE_URL', None)
         if not service_url:
             raise APIException(
@@ -745,41 +756,45 @@ class RecommendationService:
                 message="RECOMMENDATION_SERVICE_URL chưa được cấu hình. Vui lòng liên hệ admin."
             )
 
-        # Retry logic: 2 retries with exponential backoff for HF Spaces cold start
-        max_retries = 2
-        for attempt in range(max_retries + 1):
-            try:
-                async with httpx.AsyncClient(timeout=90) as client:
-                    resp = await client.post(
-                        f"{service_url}/recommend",
-                        json=student_data
-                    )
-                    resp.raise_for_status()
-                    return resp.json()
-            except httpx.TimeoutException:
-                if attempt < max_retries:
-                    wait_time = 2 ** attempt * 5  # 5s, 10s
-                    logger.warning(f"AI service timeout (attempt {attempt + 1}), retrying in {wait_time}s...")
-                    await asyncio.sleep(wait_time)
-                else:
-                    raise APIException(
-                        status_code=504,
-                        code="AI_SERVICE_TIMEOUT",
-                        message="AI service không phản hồi sau nhiều lần thử. Có thể đang cold start."
-                    )
-            except httpx.HTTPStatusError as e:
-                logger.error(f"AI service error: {e.response.status_code} — {e.response.text}")
-                raise APIException(
-                    status_code=502,
-                    code="AI_SERVICE_ERROR",
-                    message=f"AI service trả về lỗi: {e.response.status_code}"
+        try:
+            async with httpx.AsyncClient(timeout=build_httpx_timeout()) as client:
+                resp = await client.post(
+                    f"{service_url.rstrip('/')}/recommend",
+                    json=student_data,
                 )
-            except httpx.ConnectError:
-                raise APIException(
-                    status_code=503,
-                    code="AI_SERVICE_UNREACHABLE",
-                    message="Không thể kết nối tới AI service. Kiểm tra URL và trạng thái HF Space."
-                )
+                resp.raise_for_status()
+                await recommendation_cb.record_success()
+                return resp.json()
+        except httpx.TimeoutException:
+            await recommendation_cb.record_failure(trip_immediately=True)
+            raise APIException(
+                status_code=504,
+                code="AI_SERVICE_TIMEOUT",
+                message="AI service phản hồi chậm (quá ngưỡng 12s). Đã chuyển sang bộ tổng hợp cục bộ.",
+            )
+        except httpx.HTTPStatusError as e:
+            logger.error(f"AI service error: {e.response.status_code} — {e.response.text}")
+            if e.response.status_code >= 500:
+                await recommendation_cb.record_failure(trip_immediately=False)
+            raise APIException(
+                status_code=502,
+                code="AI_SERVICE_ERROR",
+                message=f"AI service trả về lỗi: {e.response.status_code}",
+            )
+        except httpx.ConnectError:
+            await recommendation_cb.record_failure(trip_immediately=True)
+            raise APIException(
+                status_code=503,
+                code="AI_SERVICE_UNREACHABLE",
+                message="Không thể kết nối tới AI service. Đã chuyển sang bộ tổng hợp cục bộ.",
+            )
+        except httpx.RequestError as e:
+            await recommendation_cb.record_failure(trip_immediately=False)
+            raise APIException(
+                status_code=503,
+                code="AI_SERVICE_REQUEST_ERROR",
+                message=f"Lỗi mạng khi gọi AI service: {type(e).__name__}",
+            )
 
     # ─── Core Logic ───────────────────────────────────────────────────
 
@@ -830,6 +845,10 @@ class RecommendationService:
             "days_since_last_activity": self.get_days_since_last_activity(db, student_id),
             "recent_ai_feedback": recent_ai_feedback,
             "suggested_test_ids": suggested_test_ids,
+            "learning_signals": {
+                **signals,
+                "attendance": {"attendance_rate": attendance_rate},
+            },
         }
 
         # 2. Call AI service (with graceful real-data fallback if unreachable/unconfigured)
@@ -1036,14 +1055,17 @@ class RecommendationService:
 
         try:
             start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-            db.query(RecommendationLog).filter(
+            stale_logs = db.query(RecommendationLog).filter(
                 RecommendationLog.student_id == student_id,
                 RecommendationLog.generated_at >= start_of_day,
-            ).delete()
+                RecommendationLog.deleted_at.is_(None),
+            ).all()
+            for row in stale_logs:
+                row.deleted_at = now
             db.commit()
         except Exception as e:
             db.rollback()
-            logger.warning(f"Failed to delete today's recommendation log for {student_id}: {e}")
+            logger.warning(f"Failed to soft-delete today's recommendation log for {student_id}: {e}")
 
     @staticmethod
     def _serialize_log(log: RecommendationLog) -> Dict[str, Any]:
@@ -1094,7 +1116,8 @@ class RecommendationService:
         start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
         log = db.query(RecommendationLog).filter(
             RecommendationLog.student_id == student_id,
-            RecommendationLog.generated_at >= start_of_day
+            RecommendationLog.generated_at >= start_of_day,
+            RecommendationLog.deleted_at.is_(None),
         ).order_by(desc(RecommendationLog.generated_at)).first()
 
         # Self-heal stale onboarding log if student now has scored test data
@@ -1110,7 +1133,8 @@ class RecommendationService:
             except Exception as e:
                 logger.warning(f"Could not generate AI recommendation for student {student_id}: {e}. Falling back to latest log.")
                 log = db.query(RecommendationLog).filter(
-                    RecommendationLog.student_id == student_id
+                    RecommendationLog.student_id == student_id,
+                    RecommendationLog.deleted_at.is_(None),
                 ).order_by(desc(RecommendationLog.generated_at)).first()
 
         if not log:

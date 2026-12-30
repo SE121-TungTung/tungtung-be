@@ -40,6 +40,19 @@ def collect_test_mistakes(attempt_id, user_id):
                 correct_answer=question.correct_answer or "", explanation=question.explanation,
             ))
         db.commit()
+        try:
+            from app.services.roadmap.roadmap_service import roadmap_service
+
+            attempt_row = db.query(TestAttempt.band_score).filter(TestAttempt.id == attempt_id).first()
+            est_band = float(attempt_row[0]) if attempt_row and attempt_row[0] is not None else None
+            roadmap_service.record_learning_event(
+                db=db,
+                student_id=user_id,
+                event_type="exam_graded",
+                payload={"attempt_id": str(attempt_id), "estimated_band": est_band},
+            )
+        except Exception:
+            pass
     except Exception:
         db.rollback()
         raise

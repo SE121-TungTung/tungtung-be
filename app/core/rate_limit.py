@@ -1,17 +1,39 @@
 import time
+import threading
 import logging
 from typing import Optional, Dict, Union
 from uuid import UUID
 from fastapi import Request, Depends, HTTPException
 from app.core.redis import redis_manager
 from app.core.exceptions import APIException
+from app.core.metrics import record_rate_limit_rejected
 from app.models.user import User, UserRole
 from app.dependencies import get_current_user_optional
 
 logger = logging.getLogger(__name__)
 
 # Fallback in-memory cache if Redis is temporarily unreachable
+_memory_lock = threading.Lock()
 _memory_store: Dict[str, tuple[int, float]] = {}
+
+# Atomic Redis fixed-window Lua script (eliminates GET -> INCR TOCTOU race condition)
+_LUA_ATOMIC_FIXED_WINDOW = """
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+local limit = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+if current >= limit then
+    local rem = redis.call('TTL', KEYS[1])
+    if rem < 0 then rem = ttl end
+    return {0, current, rem}
+end
+local updated = redis.call('INCR', KEYS[1])
+if updated == 1 then
+    redis.call('EXPIRE', KEYS[1], ttl)
+end
+local rem = redis.call('TTL', KEYS[1])
+if rem < 0 then rem = ttl end
+return {1, updated, rem}
+"""
 
 
 class RateLimiter:
@@ -87,17 +109,56 @@ class RateLimiter:
         key = self.get_cache_key(identifier)
 
         client = redis_manager.redis_client
+        role_str = role.value if isinstance(role, UserRole) else (str(role) if role else "ip")
         if client:
             try:
+                eval_fn = getattr(client, "eval", None)
+                if callable(eval_fn):
+                    res = await eval_fn(
+                        _LUA_ATOMIC_FIXED_WINDOW,
+                        1,
+                        key,
+                        str(limit),
+                        str(self.period_seconds),
+                    )
+                    allowed, used_val, retry_after = int(res[0]), int(res[1]), max(1, int(res[2]))
+                    if not allowed:
+                        record_rate_limit_rejected(self.resource, role_str)
+                        raise APIException(
+                            status_code=429,
+                            code="RATE_LIMIT_EXCEEDED",
+                            message=f"Đã đạt giới hạn {limit} lượt cho tính năng này. Vui lòng thử lại sau.",
+                            details={
+                                "limit": limit,
+                                "used": used_val,
+                                "remaining": 0,
+                                "retry_after": retry_after,
+                            },
+                        )
+                    return {
+                        "key": key,
+                        "used": used_val,
+                        "limit": limit,
+                        "remaining": max(0, limit - used_val),
+                        "retry_after": retry_after,
+                    }
+
+                # Compatibility path for simple mock Redis clients without .eval()
                 current_count = await client.get(key)
                 count = int(current_count) if current_count else 0
 
                 if count >= limit:
+                    record_rate_limit_rejected(self.resource, role_str)
                     raise APIException(
                         status_code=429,
                         code="RATE_LIMIT_EXCEEDED",
                         message=f"Đã đạt giới hạn {limit} lượt/ngày cho tính năng này. Vui lòng thử lại sau.",
-                        details={"limit": limit, "used": count, "remaining": 0},
+                        details={
+                            "limit": limit,
+                            "used": count,
+                            "remaining": 0,
+                            "retry_after": self.period_seconds,
+                        },
                     )
 
                 pipe = client.pipeline()
@@ -115,32 +176,40 @@ class RateLimiter:
             except APIException:
                 raise
             except Exception as e:
-                logger.warning(f"Redis rate-limit error, falling back to memory: {e}")
+                logger.warning("Redis rate-limit error, falling back to memory: %s", e)
 
-        # In-memory fallback
+        # Thread-safe in-memory fallback
         now = time.time()
-        # Clean expired keys
-        expired_keys = [k for k, (_, exp) in _memory_store.items() if exp <= now]
-        for k in expired_keys:
-            _memory_store.pop(k, None)
+        with _memory_lock:
+            expired_keys = [k for k, (_, exp) in _memory_store.items() if exp <= now]
+            for k in expired_keys:
+                _memory_store.pop(k, None)
 
-        count, expire_at = _memory_store.get(key, (0, now + self.period_seconds))
-        if count >= limit and expire_at > now:
-            raise APIException(
-                status_code=429,
-                code="RATE_LIMIT_EXCEEDED",
-                message=f"Đã đạt giới hạn {limit} lượt/ngày cho tính năng này. Vui lòng thử lại sau.",
-                details={"limit": limit, "used": count, "remaining": 0},
-            )
+            count, expire_at = _memory_store.get(key, (0, now + self.period_seconds))
+            if count >= limit and expire_at > now:
+                retry_after = max(1, int(expire_at - now))
+                record_rate_limit_rejected(self.resource, role_str)
+                raise APIException(
+                    status_code=429,
+                    code="RATE_LIMIT_EXCEEDED",
+                    message=f"Đã đạt giới hạn {limit} lượt cho tính năng này. Vui lòng thử lại sau.",
+                    details={
+                        "limit": limit,
+                        "used": count,
+                        "remaining": 0,
+                        "retry_after": retry_after,
+                    },
+                )
 
-        new_count = count + 1
-        _memory_store[key] = (new_count, expire_at)
-        return {
-            "key": key,
-            "used": new_count,
-            "limit": limit,
-            "remaining": max(0, limit - new_count),
-        }
+            new_count = count + 1
+            _memory_store[key] = (new_count, expire_at)
+            return {
+                "key": key,
+                "used": new_count,
+                "limit": limit,
+                "remaining": max(0, limit - new_count),
+                "retry_after": max(1, int(expire_at - now)),
+            }
 
     async def try_consume(
         self, identifier: Union[str, UUID], role: Optional[Union[UserRole, str]] = None
@@ -168,23 +237,25 @@ class RateLimiter:
             except Exception as e:
                 logger.warning(f"Redis rate-limit rollback error: {e}")
 
-        if key in _memory_store:
-            count, exp = _memory_store[key]
-            if count > 0:
-                _memory_store[key] = (count - 1, exp)
+        with _memory_lock:
+            if key in _memory_store:
+                count, exp = _memory_store[key]
+                if count > 0:
+                    _memory_store[key] = (count - 1, exp)
 
     def _read_memory_usage(self, key: str) -> tuple[int, Optional[int]]:
         """Clean expired in-memory keys and return (count, reset_in_seconds)."""
         now = time.time()
-        expired_keys = [k for k, (_, exp) in _memory_store.items() if exp <= now]
-        for k in expired_keys:
-            _memory_store.pop(k, None)
+        with _memory_lock:
+            expired_keys = [k for k, (_, exp) in _memory_store.items() if exp <= now]
+            for k in expired_keys:
+                _memory_store.pop(k, None)
 
-        if key in _memory_store:
-            count, expire_at = _memory_store[key]
-            if count > 0 and expire_at > now:
-                return count, max(1, int(expire_at - now))
-        return 0, None
+            if key in _memory_store:
+                count, expire_at = _memory_store[key]
+                if count > 0 and expire_at > now:
+                    return count, max(1, int(expire_at - now))
+            return 0, None
 
     async def get_usage(
         self, identifier: Union[str, UUID], role: Optional[Union[UserRole, str]] = None
@@ -245,6 +316,20 @@ class RateLimiter:
 api_burst_ip_limiter = RateLimiter(
     resource="api_burst",
     default_limit=60,
+    period_seconds=60,
+    by_ip=True,
+)
+
+public_lead_ip_limiter = RateLimiter(
+    resource="public_lead",
+    default_limit=10,
+    period_seconds=60,
+    by_ip=True,
+)
+
+auth_otp_ip_limiter = RateLimiter(
+    resource="auth_otp",
+    default_limit=5,
     period_seconds=60,
     by_ip=True,
 )

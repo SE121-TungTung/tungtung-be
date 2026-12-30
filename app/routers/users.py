@@ -87,17 +87,21 @@ async def update_me(
         except Exception as e:
             pass
 
-    # Delete today's recommendation log in the DB so it gets regenerated
+    # Soft-delete today's recommendation log in the DB so it gets regenerated
     try:
         from app.models.recommendation import RecommendationLog
-        today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        db.query(RecommendationLog).filter(
+        now_utc = datetime.now(timezone.utc)
+        today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        stale_logs = db.query(RecommendationLog).filter(
             RecommendationLog.student_id == current_user.id,
-            RecommendationLog.generated_at >= today_start
-        ).delete()
+            RecommendationLog.generated_at >= today_start,
+            RecommendationLog.deleted_at.is_(None),
+        ).all()
+        for row in stale_logs:
+            row.deleted_at = now_utc
         db.commit()
-    except Exception as e:
-        pass
+    except Exception:
+        db.rollback()
 
     return ApiResponse(data=UserResponse.model_validate(data, from_attributes=True))
 
@@ -174,17 +178,21 @@ async def update_target_band(
         except Exception as e:
             pass
 
-    # Delete today's recommendation log in the DB so it gets regenerated
+    # Soft-delete today's recommendation log in the DB so it gets regenerated
     try:
         from app.models.recommendation import RecommendationLog
-        today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        db.query(RecommendationLog).filter(
+        now_utc = datetime.now(timezone.utc)
+        today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        stale_logs = db.query(RecommendationLog).filter(
             RecommendationLog.student_id == current_user.id,
-            RecommendationLog.generated_at >= today_start
-        ).delete()
+            RecommendationLog.generated_at >= today_start,
+            RecommendationLog.deleted_at.is_(None),
+        ).all()
+        for row in stale_logs:
+            row.deleted_at = now_utc
         db.commit()
-    except Exception as e:
-        pass
+    except Exception:
+        db.rollback()
 
     return ApiResponse(data=UserResponse.model_validate(current_user, from_attributes=True))
 

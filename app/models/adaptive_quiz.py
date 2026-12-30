@@ -1,6 +1,6 @@
 import enum
 from sqlalchemy import (
-    Column, String, Integer, Numeric, Boolean, DateTime,
+    Column, String, Integer, Numeric, Boolean, DateTime, Text,
     ForeignKey, UniqueConstraint, Index, func
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID, JSONB
@@ -15,11 +15,40 @@ class AdaptiveSessionStatus(str, enum.Enum):
     EXPIRED = "expired"
 
 
+class AdaptiveSessionPurpose(str, enum.Enum):
+    PRACTICE = "practice"
+    PLACEMENT = "placement"
+    PROGRESS_CHECK = "progress_check"
+    ROADMAP_CHECKPOINT = "roadmap_checkpoint"
+
+
+class AdaptiveAssignmentStatus(str, enum.Enum):
+    ACTIVE = "active"
+    CLOSED = "closed"
+
+
 class AdaptiveStopReason(str, enum.Enum):
     SE_THRESHOLD = "se_threshold"
     MAX_ITEMS = "max_items"
     TIMEOUT = "timeout"
     USER_QUIT = "user_quit"
+    POOL_EXHAUSTED = "pool_exhausted"
+
+
+class AdaptiveAssessmentAssignment(BaseModel):
+    __tablename__ = "adaptive_assessment_assignments"
+
+    class_id = Column(PG_UUID(as_uuid=True), ForeignKey("classes.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(200), nullable=False)
+    skill_area = Column(String(20), nullable=False, default="mixed")
+    max_items = Column(Integer, default=20, nullable=False)
+    due_at = Column(DateTime(timezone=True), nullable=True)
+    status = Column(String(20), default=AdaptiveAssignmentStatus.ACTIVE.value, nullable=False)
+    note = Column(Text, nullable=True)
+
+    # Relationships
+    class_obj = relationship("Class", foreign_keys=[class_id])
+    sessions = relationship("AdaptiveQuizSession", back_populates="assignment")
 
 
 class AdaptiveQuizSession(BaseModel):
@@ -27,6 +56,16 @@ class AdaptiveQuizSession(BaseModel):
 
     user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     skill_area = Column(String(20), nullable=False)
+    purpose = Column(String(30), default=AdaptiveSessionPurpose.PRACTICE.value, nullable=False, server_default="practice")
+    assignment_id = Column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("adaptive_assessment_assignments.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    blueprint = Column(JSONB, nullable=True)
+    skill_breakdown = Column(JSONB, nullable=True)
+    report = Column(JSONB, nullable=True)
 
     theta_initial = Column(Numeric(7, 4), default=0.0, nullable=False)
     theta_current = Column(Numeric(7, 4), nullable=False)
@@ -49,6 +88,7 @@ class AdaptiveQuizSession(BaseModel):
 
     # Relationships
     user = relationship("User", foreign_keys=[user_id])
+    assignment = relationship("AdaptiveAssessmentAssignment", back_populates="sessions")
     responses = relationship(
         "AdaptiveQuizResponse",
         back_populates="session",

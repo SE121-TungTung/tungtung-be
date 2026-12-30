@@ -1,0 +1,188 @@
+[
+  {
+    "title": "Sample CAT Reading 1 - Urban Parks",
+    "skill_area": "reading",
+    "question_type": "multiple_choice",
+    "difficulty_level": "easy",
+    "passage_title": "Urban Green Spaces",
+    "passage_text": "City parks provide measurable benefits beyond recreation. Shade trees lower local summer air temperatures by up to three degrees Celsius, while permeable soil reduces stormwater runoff during heavy rainfall events.",
+    "question_text": "According to the passage, how do shade trees benefit cities in summer?",
+    "options": [
+      {"id": "A", "text": "They reduce local air temperatures"},
+      {"id": "B", "text": "They double street parking space"},
+      {"id": "C", "text": "They replace public transit routes"},
+      {"id": "D", "text": "They increase indoor heating bills"}
+    ],
+    "correct_answer": "A",
+    "explanation": "The passage states shade trees lower local summer air temperatures by up to three degrees Celsius.",
+    "irt_discrimination": 1.15,
+    "irt_difficulty": -1.2,
+    "irt_guessing": 0.25
+  },
+  {
+    "title": "Sample CAT Reading 2 - Remote Collaboration",
+    "skill_area": "reading",
+    "question_type": "true_false_not_given",
+    "difficulty_level": "medium",
+    "passage_title": "Distributed Engineering Teams",
+    "passage_text": "Longitudinal workplace surveys show that asynchronous documentation helps distributed teams reduce unnecessary status meetings, though informal mentoring between junior and senior staff requires deliberate scheduling.",
+    "question_text": "Asynchronous documentation completely eliminates the need for mentoring schedules.",
+    "options": [
+      {"id": "TRUE", "text": "True"},
+      {"id": "FALSE", "text": "False"},
+      {"id": "NOT GIVEN", "text": "Not Given"}
+    ],
+    "correct_answer": "FALSE",
+    "explanation": "The text explicitly says informal mentoring still requires deliberate scheduling.",
+    "irt_discrimination": 1.25,
+    "irt_difficulty": 0.1,
+    "irt_guessing": 0.3333
+  },
+  {
+    "title": "Sample CAT Reading 3 - Ocean Acidification",
+    "skill_area": "reading",
+    "question_type": "yes_no_not_given",
+    "difficulty_level": "hard",
+    "passage_title": "Marine Carbonate Chemistry",
+    "passage_text": "Although phytoplankton blooms temporarily sequester dissolved carbon, the author contends that persistent absorption of anthropogenic CO2 drives long-term reductions in surface ocean pH that threaten calcifying shellfish.",
+    "question_text": "The author believes phytoplankton blooms permanently prevent ocean pH decline.",
+    "options": [
+      {"id": "YES", "text": "Yes"},
+      {"id": "NO", "text": "No"},
+      {"id": "NOT GIVEN", "text": "Not Given"}
+    ],
+    "correct_answer": "NO",
+    "explanation": "Phytoplankton blooms only temporarily sequester carbon; persistent CO2 absorption drives long-term pH decline.",
+    "irt_discrimination": 1.45,
+    "irt_difficulty": 1.3,
+    "irt_guessing": 0.3333
+  },
+  {
+    "title": "Sample CAT Listening 1 - Library Hours",
+    "skill_area": "listening",
+    "question_type": "multiple_choice",
+    "difficulty_level": "easy",
+    "transcript": "Welcome to the central library. On weekdays we open from eight in the morning until nine at night. On weekends we close earlier at five p.m.",
+    "question_text": "When does the library close on Saturdays?",
+    "options": [
+      {"id": "A", "text": "5:00 p.m."},
+      {"id": "B", "text": "6:00 p.m."},
+      {"id": "C", "text": "8:00 p.m."},
+      {"id": "D", "text": "9:00 p.m."}
+    ],
+    "correct_answer": "A",
+    "explanation": "The announcement says weekend closing time is five p.m.",
+    "irt_discrimination": 1.1,
+    "irt_difficulty": -1.4,
+    "irt_guessing": 0.25
+  },
+  {
+    "title": "Sample CAT Listening 2 - Seminar Room",
+    "skill_area": "listening",
+    "question_type": "sentence_completion",
+    "difficulty_level": "medium",
+    "transcript": "Please note that Professor Lee's environmental policy seminar has moved from Room 104 to the North Auditorium on the second floor.",
+    "question_text": "The seminar has moved to the North _______ on the second floor.",
+    "options": [],
+    "correct_answer": "Auditorium",
+    "explanation": "The speaker mentions the North Auditorium.",
+    "irt_discrimination": 1.25,
+    "irt_difficulty": 0.0,
+    "irt_guessing": 0.0
+  },
+  {
+    "title": "Sample CAT Listening 3 - Budget Trade-off",
+    "skill_area": "listening",
+    "question_type": "multiple_choice",
+    "difficulty_level": "hard",
+    "transcript": "While upgrading the laboratory sensors would improve measurement precision immediately, the committee decided to allocate the grant to staff training first, arguing that equipment yields limited value without skilled operators.",
+    "question_text": "Why did the committee prioritize staff training over new sensors?",
+    "options": [
+      {"id": "A", "text": "Sensors need skilled operators to deliver value"},
+      {"id": "B", "text": "The laboratory has no electricity for sensors"},
+      {"id": "C", "text": "Training costs were completely free"},
+      {"id": "D", "text": "Precision measurements were banned"}
+    ],
+    "correct_answer": "A",
+    "explanation": "The committee argued that equipment yields limited value without skilled operators.",
+    "irt_discrimination": 1.45,
+    "irt_difficulty": 1.2,
+    "irt_guessing": 0.25
+  },
+  {
+    "title": "Sample CAT Grammar 1 - Present Perfect",
+    "skill_area": "grammar",
+    "question_type": "multiple_choice",
+    "difficulty_level": "easy",
+    "question_text": "She _______ in Ho Chi Minh City since 2021.",
+    "options": [
+      {"id": "A", "text": "has lived"},
+      {"id": "B", "text": "lived"},
+      {"id": "C", "text": "lives"},
+      {"id": "D", "text": "is living"}
+    ],
+    "correct_answer": "A",
+    "explanation": "'Since 2021' requires the present perfect tense.",
+    "grammar_tip": "Use has/have + V3 with 'since' + starting point.",
+    "irt_discrimination": 1.15,
+    "irt_difficulty": -1.1,
+    "irt_guessing": 0.25
+  },
+  {
+    "title": "Sample CAT Grammar 2 - Negative Inversion",
+    "skill_area": "grammar",
+    "question_type": "multiple_choice",
+    "difficulty_level": "very_hard",
+    "question_text": "Hardly _______ the presentation when the projector unexpectedly switched off.",
+    "options": [
+      {"id": "A", "text": "had she begun"},
+      {"id": "B", "text": "she had begun"},
+      {"id": "C", "text": "she began"},
+      {"id": "D", "text": "did she began"}
+    ],
+    "correct_answer": "A",
+    "explanation": "Negative adverbial 'Hardly' at sentence start triggers inversion: Hardly + had + S + V3.",
+    "grammar_tip": "Hardly/Scarcely + had + S + V3 ... when + S + V2.",
+    "irt_discrimination": 1.6,
+    "irt_difficulty": 1.9,
+    "irt_guessing": 0.25
+  },
+  {
+    "title": "Sample CAT Vocab 1 - Academic Collocation",
+    "skill_area": "vocabulary",
+    "question_type": "multiple_choice",
+    "difficulty_level": "medium",
+    "question_text": "The research team plans to _______ a comprehensive survey on commuting habits.",
+    "options": [
+      {"id": "A", "text": "conduct"},
+      {"id": "B", "text": "commit"},
+      {"id": "C", "text": "invent"},
+      {"id": "D", "text": "borrow"}
+    ],
+    "correct_answer": "A",
+    "explanation": "The natural academic collocation is 'conduct a survey'.",
+    "target_word": "conduct a survey",
+    "irt_discrimination": 1.25,
+    "irt_difficulty": -0.2,
+    "irt_guessing": 0.25
+  },
+  {
+    "title": "Sample CAT Vocab 2 - Context Synonym",
+    "skill_area": "vocabulary",
+    "question_type": "multiple_choice",
+    "difficulty_level": "very_hard",
+    "question_text": "The minister's vague remarks served only to _______ public anxiety rather than calm it.",
+    "options": [
+      {"id": "A", "text": "exacerbate"},
+      {"id": "B", "text": "alleviate"},
+      {"id": "C", "text": "substantiate"},
+      {"id": "D", "text": "consolidate"}
+    ],
+    "correct_answer": "A",
+    "explanation": "'Exacerbate' means to make a problem or negative feeling worse, contrasting with 'calm it'.",
+    "target_word": "exacerbate",
+    "irt_discrimination": 1.6,
+    "irt_difficulty": 2.0,
+    "irt_guessing": 0.25
+  }
+]

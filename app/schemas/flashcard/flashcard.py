@@ -105,6 +105,12 @@ class FlashcardWithReviewResponse(FlashcardResponse):
     stability: Optional[float] = None
     difficulty: Optional[float] = None
     is_starred: bool = False
+    grading_source: Optional[str] = None
+    short_term_requeue: bool = False
+    retention_pct: Optional[int] = None
+    status_label_vi: Optional[str] = None
+    next_review_label_vi: Optional[str] = None
+    is_difficult: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +148,14 @@ class ReviewResponse(BaseModel):
     lapses: int
     interval_days: int = Field(..., description="Số ngày đến lần ôn tiếp theo")
     due_date: datetime = Field(..., description="Thời điểm ôn lại kế tiếp")
-    last_rating: str = Field(..., description="Rating vừa submit: again | hard | good | easy")
+    last_rating: Optional[str] = Field(None, description="Rating vừa submit: again | hard | good | easy")
+    grading_source: str = Field("quiz", description="quiz | inferred | manual_legacy")
+    short_term_requeue: bool = False
+    last_inferred_prob: Optional[float] = None
+    retention_pct: Optional[int] = None
+    status_label_vi: Optional[str] = None
+    next_review_label_vi: Optional[str] = None
+    is_difficult: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -162,6 +175,10 @@ class FlashcardStatsResponse(BaseModel):
     total_mastered: int = Field(..., description="Tổng thẻ đã thuộc (state=review, reps >= 3)")
     streak_days: int = Field(..., description="Số ngày liên tiếp ôn bài")
     due_today: int = Field(..., description="Số thẻ cần ôn hôm nay")
+    avg_stability: float = Field(0.0, description="Độ bền vững trí nhớ trung bình (ngày)")
+    quiz_graded_count: int = Field(0, description="Số thẻ được chấm từ câu hỏi thực tế")
+    inferred_count: int = Field(0, description="Số thẻ được suy luận từ hành vi phiên học")
+    requeue_count: int = Field(0, description="Số thẻ cần ôn lại sớm")
     heatmap: List[DailyActivity] = Field(
         default_factory=list,
         description="Hoạt động 30 ngày gần nhất"
@@ -281,4 +298,113 @@ class StudyActivityCompleteRequest(BaseModel):
     mode: Literal["quiz", "write", "match", "blitz"]
     cards_practiced: int = Field(..., ge=1, le=100)
     score_pct: Optional[int] = Field(None, ge=0, le=100)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Exposure-only, Quick Check, Implicit Grading & Mistake->Flashcard
+# ---------------------------------------------------------------------------
+
+class ExposureSignalIn(BaseModel):
+    card_id: UUID
+    dwell_ms: int = Field(0, ge=0, le=300000)
+    audio_replays: int = Field(0, ge=0, le=50)
+    hint_opened: bool = False
+    went_back: bool = False
+
+
+class QuickCheckPrepareRequest(BaseModel):
+    deck_id: UUID
+    exposures: List[ExposureSignalIn] = Field(..., min_length=1, max_length=100)
+
+
+class QuickCheckQuestionOut(BaseModel):
+    card_id: UUID
+    word: str
+    ipa: Optional[str] = None
+    audio_url: Optional[str] = None
+    question_type: Literal["meaning_mcq", "audio_mcq"]
+    prompt: str
+    options: List[str] = Field(..., min_length=2, max_length=4)
+    correct_index: int = Field(..., ge=0, le=3)
+
+
+class QuickCheckPrepareResponse(BaseModel):
+    deck_id: UUID
+    total_exposed: int
+    selected_count: int
+    questions: List[QuickCheckQuestionOut]
+
+
+class QuickCheckAnswerIn(BaseModel):
+    card_id: UUID
+    is_correct: bool
+    response_ms: int = Field(0, ge=0, le=120000)
+    hint_opened: bool = False
+
+
+class QuickCheckCompleteRequest(BaseModel):
+    deck_id: UUID
+    exposures: List[ExposureSignalIn] = Field(..., min_length=1, max_length=100)
+    answers: List[QuickCheckAnswerIn] = Field(default_factory=list)
+
+
+class QuickCheckCardOutcomeOut(BaseModel):
+    card_id: UUID
+    word: str
+    grading_source: Literal["quiz", "inferred"]
+    rating: Optional[str] = None
+    predicted_prob: Optional[float] = None
+    short_term_requeue: bool = False
+    state: str
+    stability: float
+    difficulty: float
+    retrievability: Optional[float] = None
+    interval_days: int
+    due_date: Optional[datetime] = None
+    retention_pct: Optional[int] = None
+    status_label_vi: str
+    next_review_label_vi: str
+    is_difficult: bool = False
+
+
+class QuickCheckCompleteResponse(BaseModel):
+    deck_id: UUID
+    session_offset: float
+    asked_count: int
+    inferred_count: int
+    requeued_count: int
+    avg_stability: float
+    next_due_days: Optional[int] = None
+    asked_results: List[QuickCheckCardOutcomeOut]
+    inferred_results: List[QuickCheckCardOutcomeOut]
+
+
+class ImplicitReviewRequest(BaseModel):
+    card_id: UUID
+    is_correct: bool
+    response_ms: int = Field(2500, ge=0, le=120000)
+    hint_opened: bool = False
+    mode: Literal["review", "quiz", "write", "match", "blitz", "mistake_retry"] = "review"
+
+
+class FromMistakeRequest(BaseModel):
+    mistake_id: Optional[UUID] = None
+    deck_id: Optional[UUID] = None
+    question_id: Optional[UUID] = None
+    skill: Optional[str] = Field(None, max_length=50)
+    word: Optional[str] = Field(None, max_length=200)
+    definition_vi: Optional[str] = None
+    definition_en: Optional[str] = None
+    example_sentence: Optional[str] = None
+
+
+class FromMistakeResponse(BaseModel):
+    card_id: UUID
+    deck_id: UUID
+    deck_title: str
+    word: str
+    already_existed: bool = False
+    next_review_label_vi: str
+    mistake_id: Optional[UUID] = None
+
 

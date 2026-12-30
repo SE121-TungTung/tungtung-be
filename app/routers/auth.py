@@ -48,12 +48,12 @@ def _issue_login_tokens(user) -> dict:
     }
 
 @router.post("/login", response_model=ApiResponse[LoginResponse])
-async def login(
+def login(
     db: Session = Depends(get_db),
     form_data: OAuth2PasswordRequestForm = Depends()
 ):
-    """Form-based login (OAuth2 password form)"""
-    user = await user_service.authenticate_user(db, form_data.username, form_data.password)
+    """Form-based login (OAuth2 password form) - sync def to run bcrypt/DB off event loop."""
+    user = user_service.authenticate_user_sync(db, form_data.username, form_data.password)
     
     if not user:
         raise APIException(
@@ -83,12 +83,12 @@ async def login(
     })
 
 @router.post("/login-json", response_model=ApiResponse[LoginResponse])
-async def login_json(
+def login_json(
     login_data: LoginRequest,
     db: Session = Depends(get_db)
 ):
-    """Alternative login endpoint that accepts JSON"""
-    user = await user_service.authenticate_user(db, login_data.email, login_data.password)
+    """Alternative login endpoint that accepts JSON - sync def to run bcrypt/DB off event loop."""
+    user = user_service.authenticate_user_sync(db, login_data.email, login_data.password)
     
     if not user:
         raise APIException(

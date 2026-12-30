@@ -537,8 +537,17 @@ def get_center_analytics_overview(
     db: Session = Depends(get_db),
     _: User = Depends(require_any_role(UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN)),
 ):
-    """Tổng quan sức khỏe học tập & vận hành toàn trung tâm."""
-    return ApiResponse(data=_compute_center_overview(db, days))
+    """Tổng quan sức khỏe học tập & vận hành toàn trung tâm (có cache 30s)."""
+    from app.core.cache import cache_get_json, cache_set_json
+
+    cache_key = f"cache:analytics:center_overview:{days}"
+    cached = cache_get_json(cache_key)
+    if cached is not None:
+        return ApiResponse(data=cached)
+
+    result = _compute_center_overview(db, days)
+    cache_set_json(cache_key, result, ttl_seconds=30)
+    return ApiResponse(data=result)
 
 
 @router.get("/center/classes-comparison", response_model=ApiResponse[List[Dict[str, Any]]])

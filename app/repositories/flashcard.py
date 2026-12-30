@@ -217,8 +217,9 @@ class FlashcardReviewRepository(BaseRepository[FlashcardReview]):
         """
         Lấy tối đa `limit` bản ghi FlashcardReview cần ôn:
         - state = 'new' (chưa từng học)
+        - short_term_requeue = true (suy luận p < 0.60, cần ôn lại sớm)
         - HOẶC due_date <= now() (đến hạn)
-        Kết quả ORDER BY due_date ASC (NULL first cho thẻ mới).
+        Ưu tiên thẻ short_term_requeue trước, sau đó ORDER BY due_date ASC (NULL first).
         """
         now = datetime.now(timezone.utc)
 
@@ -231,6 +232,7 @@ class FlashcardReviewRepository(BaseRepository[FlashcardReview]):
                 Flashcard.deleted_at.is_(None),
                 or_(
                     FlashcardReview.state == ReviewState.NEW.value,
+                    FlashcardReview.short_term_requeue.is_(True),
                     FlashcardReview.due_date <= now,
                 ),
             )
@@ -241,10 +243,90 @@ class FlashcardReviewRepository(BaseRepository[FlashcardReview]):
 
         return (
             query
-            .order_by(FlashcardReview.due_date.asc().nullsfirst())
+            .order_by(
+                FlashcardReview.short_term_requeue.desc(),
+                FlashcardReview.due_date.asc().nullsfirst(),
+            )
             .limit(limit)
             .all()
         )
+
+    def get_reviews_for_cards(
+        self, db: Session, user_id: UUID, card_ids: List[UUID]
+    ) -> List[FlashcardReview]:
+        if not card_ids:
+            return []
+        return (
+            db.query(FlashcardReview)
+            .filter(
+                FlashcardReview.user_id == user_id,
+                FlashcardReview.card_id.in_(card_ids),
+                FlashcardReview.deleted_at.is_(None),
+            )
+            .all()
+        )
+
+    def get_average_stability(self, db: Session, user_id: UUID) -> float:
+        val = (
+            db.query(func.avg(FlashcardReview.stability))
+            .filter(
+                FlashcardReview.user_id == user_id,
+                FlashcardReview.stability > 0,
+                FlashcardReview.deleted_at.is_(None),
+            )
+            .scalar()
+        )
+        return round(float(val), 2) if val is not None else 0.0
+
+    def get_grading_source_counts(self, db: Session, user_id: UUID) -> dict:
+        rows = (
+            db.query(FlashcardReview.grading_source, func.count(FlashcardReview.id))
+            .filter(
+                FlashcardReview.user_id == user_id,
+                FlashcardReview.deleted_at.is_(None),
+            )
+            .group_by(FlashcardReview.grading_source)
+            .all()
+        )
+        counts = {str(src or "quiz"): int(cnt) for src, cnt in rows}
+        requeue_count = (
+            db.query(func.count(FlashcardReview.id))
+            .filter(
+                FlashcardReview.user_id == user_id,
+                FlashcardReview.short_term_requeue.is_(True),
+                FlashcardReview.deleted_at.is_(None),
+            )
+            .scalar()
+            or 0
+        )
+        return {
+            "quiz_graded_count": counts.get("quiz", 0),
+            "inferred_count": counts.get("inferred", 0),
+            "requeue_count": int(requeue_count),
+        }
+
+    def get_users_with_due_cards(
+        self, db: Session, now: Optional[datetime] = None
+    ) -> List[Tuple[UUID, int]]:
+        ref_now = now or datetime.now(timezone.utc)
+        rows = (
+            db.query(FlashcardReview.user_id, func.count(FlashcardReview.id))
+            .join(Flashcard, Flashcard.id == FlashcardReview.card_id)
+            .filter(
+                FlashcardReview.deleted_at.is_(None),
+                Flashcard.deleted_at.is_(None),
+                or_(
+                    FlashcardReview.short_term_requeue.is_(True),
+                    and_(
+                        FlashcardReview.due_date.isnot(None),
+                        FlashcardReview.due_date <= ref_now,
+                    ),
+                ),
+            )
+            .group_by(FlashcardReview.user_id)
+            .all()
+        )
+        return [(uid, int(cnt)) for uid, cnt in rows]
 
     def get_new_cards_for_deck(
         self, db: Session, user_id: UUID, deck_id: UUID, limit: int = 20
@@ -334,6 +416,7 @@ class FlashcardReviewRepository(BaseRepository[FlashcardReview]):
                 Flashcard.deleted_at.is_(None),
                 or_(
                     FlashcardReview.state == ReviewState.NEW.value,
+                    FlashcardReview.short_term_requeue.is_(True),
                     FlashcardReview.due_date <= now,
                 ),
             )

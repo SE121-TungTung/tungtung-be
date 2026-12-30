@@ -353,11 +353,25 @@ async def get_system_health(
     services = [db_status, redis_status, chatbot_status, rec_status, grader_status]
     has_degraded = any(item["status"] == "degraded" for item in services)
 
+    from app.core.circuit_breaker import chatbot_cb, grader_cb
+    from app.services.ai.recommendation_circuit_breaker import recommendation_cb
+
+    cb_chatbot, cb_grader, cb_rec = await asyncio.gather(
+        chatbot_cb.get_status(),
+        grader_cb.get_status(),
+        recommendation_cb.get_status(),
+    )
+
     return ApiResponse(
         data={
             "overall_status": "degraded" if has_degraded else "healthy",
             "checked_at": datetime.now(timezone.utc).isoformat(),
             "services": services,
+            "circuit_breakers": {
+                "chatbot": cb_chatbot,
+                "ielts_grader": cb_grader,
+                "recommendation": cb_rec,
+            },
             "runtime": {
                 "project_name": settings.PROJECT_NAME,
                 "version": settings.VERSION,
@@ -413,7 +427,14 @@ def get_pending_approvals(
         )
     ),
 ):
-    """Tổng hợp số lượng đầu việc vận hành đang chờ xử lý / phê duyệt."""
+    """Tổng hợp số lượng đầu việc vận hành đang chờ xử lý / phê duyệt (có cache 15s)."""
+    from app.core.cache import cache_get_json, cache_set_json
+
+    cache_key = "cache:system:pending_approvals"
+    cached = cache_get_json(cache_key)
+    if cached is not None:
+        return ApiResponse(data=cached)
+
     pending_leads = (
         db.query(func.count(Lead.id))
         .filter(Lead.status == LeadStatus.NEW, Lead.deleted_at.is_(None))
@@ -461,13 +482,13 @@ def get_pending_approvals(
         + int(pending_wallet_transactions)
     )
 
-    return ApiResponse(
-        data={
-            "pending_leads": int(pending_leads),
-            "pending_substitutions": int(pending_substitutions),
-            "pending_kpi_disputes": int(pending_kpi_disputes),
-            "pending_refunds": int(pending_refunds),
-            "pending_wallet_transactions": int(pending_wallet_transactions),
-            "total": total,
-        }
-    )
+    payload = {
+        "pending_leads": int(pending_leads),
+        "pending_substitutions": int(pending_substitutions),
+        "pending_kpi_disputes": int(pending_kpi_disputes),
+        "pending_refunds": int(pending_refunds),
+        "pending_wallet_transactions": int(pending_wallet_transactions),
+        "total": total,
+    }
+    cache_set_json(cache_key, payload, ttl_seconds=15)
+    return ApiResponse(data=payload)

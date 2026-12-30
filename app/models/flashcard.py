@@ -84,6 +84,7 @@ class FlashcardReview(BaseModel):
     __table_args__ = (
         Index("idx_review_user_due", "user_id", "due_date"),
         Index("uq_review_user_card", "user_id", "card_id", unique=True, postgresql_where=Column("deleted_at").is_(None)),
+        Index("idx_review_user_requeue", "user_id", "short_term_requeue", postgresql_where=Column("deleted_at").is_(None)),
     )
 
     user_id = Column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
@@ -100,6 +101,15 @@ class FlashcardReview(BaseModel):
     last_review_date = Column(DateTime(timezone=True), nullable=True)
     due_date = Column(DateTime(timezone=True), nullable=True)
     last_rating = Column(Enum(Rating, name="review_rating_enum", native_enum=False, values_callable=lambda x: [e.value for e in x]), nullable=True)
+
+    # Phase 3: Exposure-only & Quick Check inference metadata
+    grading_source = Column(String(20), nullable=False, default="quiz")
+    short_term_requeue = Column(Boolean, nullable=False, default=False)
+    last_inferred_prob = Column(Float, nullable=True)
+    last_exposure_dwell_ms = Column(Integer, nullable=True)
+    last_exposure_replays = Column(Integer, nullable=False, default=0)
+    last_exposure_hint_opened = Column(Boolean, nullable=False, default=False)
+    last_exposure_went_back = Column(Boolean, nullable=False, default=False)
 
     is_starred = Column(Boolean, default=False, nullable=False)
 

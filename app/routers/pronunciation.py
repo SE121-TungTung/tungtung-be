@@ -228,6 +228,17 @@ async def create_practice(
         target_type=target_type,
         accent=accent or "US",
     )
+    try:
+        from app.services.roadmap.roadmap_service import roadmap_service
+
+        roadmap_service.record_learning_event(
+            db=db,
+            student_id=current_user.id,
+            event_type="pronunciation_completed",
+            payload={"practice_id": str(practice.id), "score": getattr(practice, "overall_score", None)},
+        )
+    except Exception:
+        pass
     return ApiResponse(
         data=PronunciationPracticeCreateResponse.model_validate(practice),
         message="Chấm điểm phát âm thành công.",

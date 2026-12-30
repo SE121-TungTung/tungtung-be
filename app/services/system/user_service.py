@@ -440,7 +440,7 @@ class UserService(BaseService):
             db.commit()
         return len(guest_attempts)
 
-    async def authenticate_user(self, db: Session, email: str, password: str) -> Optional[User]:
+    def authenticate_user_sync(self, db: Session, email: str, password: str) -> Optional[User]:
         existing = self.repository.get_by_email(db, email)
         if (
             existing
@@ -459,7 +459,7 @@ class UserService(BaseService):
         user = self.repository.authenticate(db, email, password)
         if not user:
             return None
-        
+
         # Update last login
         user.last_login = datetime.now()
         user.failed_login_attempts = 0
@@ -477,6 +477,9 @@ class UserService(BaseService):
         )
         db.commit()
         return user
+
+    async def authenticate_user(self, db: Session, email: str, password: str) -> Optional[User]:
+        return self.authenticate_user_sync(db, email, password)
     
     async def get_user_by_email(self, db: Session, email: str) -> Optional[User]:
         return self.repository.get_by_email(db, email)

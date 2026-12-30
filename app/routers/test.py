@@ -130,12 +130,24 @@ def list_tests_public(
     skill: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
-    return test_service.list_tests_for_guest(
+    from app.core.cache import cache_get_json, cache_set_json
+
+    cache_key = f"cache:tests:public:{skill or 'all'}:{params.skip}:{params.limit}"
+    cached = cache_get_json(cache_key)
+    if cached is not None:
+        return PaginationResponse[StudentTestListResponse].model_validate(cached)
+
+    res = test_service.list_tests_for_guest(
         db=db,
         skill=skill,
         skip=params.skip,
         limit=params.limit
     )
+    if hasattr(res, "model_dump"):
+        cache_set_json(cache_key, res.model_dump(mode="json"), ttl_seconds=60)
+    elif isinstance(res, dict):
+        cache_set_json(cache_key, res, ttl_seconds=60)
+    return res
 
 @router.get("/student", response_model=PaginationResponse[StudentTestListResponse])
 def list_tests_student(

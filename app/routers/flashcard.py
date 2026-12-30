@@ -45,6 +45,14 @@ from app.schemas.flashcard.flashcard import (
     BulkCardCreateRequest, BulkCardCreateResponse, DeckHideRequest,
     AIStudyQuizRequest, AIStudyQuizResponse, AIStudyQuizItem,
     AICardInsightResponse, StudyActivityCompleteRequest,
+    QuickCheckPrepareRequest, QuickCheckPrepareResponse,
+    QuickCheckCompleteRequest, QuickCheckCompleteResponse,
+    ImplicitReviewRequest, FromMistakeRequest, FromMistakeResponse,
+)
+from app.services.flashcard.fsrs_inference import (
+    ExposureSignal,
+    QuickCheckOutcome,
+    format_student_memory_summary,
 )
 from app.services.flashcard.flashcard_service import (
     flashcard_deck_service,
@@ -594,8 +602,25 @@ async def get_due_cards(
             card_resp.stability = review.stability
             card_resp.difficulty = review.difficulty
             card_resp.is_starred = review.is_starred
+            card_resp.grading_source = getattr(review, "grading_source", None)
+            card_resp.short_term_requeue = bool(getattr(review, "short_term_requeue", False))
+            summary = format_student_memory_summary(
+                state=review.state,
+                stability=float(review.stability or 0.0),
+                difficulty=float(review.difficulty or 0.0),
+                due_date=review.due_date,
+                last_review_date=review.last_review_date,
+                lapses=int(review.lapses or 0),
+                short_term_requeue=bool(getattr(review, "short_term_requeue", False)),
+            )
+            card_resp.retention_pct = summary["retention_pct"]
+            card_resp.status_label_vi = summary["status_label_vi"]
+            card_resp.next_review_label_vi = summary["next_review_label_vi"]
+            card_resp.is_difficult = summary["is_difficult"]
         else:
             card_resp.review_state = "new"
+            card_resp.status_label_vi = "Từ mới"
+            card_resp.next_review_label_vi = "Chưa có lịch ôn — bắt đầu ôn để xếp lịch"
         result.append(card_resp.model_dump())
 
     return ApiResponse(data=result, message=f"{len(result)} card(s) ready for review.")
@@ -629,7 +654,12 @@ async def submit_review(
     if is_guest:
         await flashcard_review_guest_limiter.check_and_consume(current_user.id, current_user.role)
     try:
-        review = await flashcard_review_service.submit_review(db, user_id=current_user.id, payload=payload)
+        review = await flashcard_review_service.submit_review(
+            db,
+            user_id=current_user.id,
+            payload=payload,
+            user_role=current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role),
+        )
     except Exception:
         if is_guest:
             await flashcard_review_guest_limiter.rollback(current_user.id)
@@ -649,6 +679,15 @@ async def submit_review(
 
     from datetime import datetime as _dt
     interval_days = (review.due_date - _dt.now(review.due_date.tzinfo)).days if review.due_date else 0
+    summary = format_student_memory_summary(
+        state=review.state,
+        stability=float(review.stability or 0.0),
+        difficulty=float(review.difficulty or 0.0),
+        due_date=review.due_date,
+        last_review_date=review.last_review_date,
+        lapses=int(review.lapses or 0),
+        short_term_requeue=bool(getattr(review, "short_term_requeue", False)),
+    )
 
     return ApiResponse(
         data=ReviewResponse(
@@ -662,9 +701,206 @@ async def submit_review(
             interval_days=max(0, interval_days),
             due_date=review.due_date,
             last_rating=review.last_rating.value if hasattr(review.last_rating, "value") else review.last_rating,
+            grading_source=getattr(review, "grading_source", "manual_legacy") or "manual_legacy",
+            short_term_requeue=bool(getattr(review, "short_term_requeue", False)),
+            last_inferred_prob=getattr(review, "last_inferred_prob", None),
+            retention_pct=summary["retention_pct"],
+            status_label_vi=summary["status_label_vi"],
+            next_review_label_vi=summary["next_review_label_vi"],
+            is_difficult=summary["is_difficult"],
         ),
         message="Review submitted successfully.",
     )
+
+
+@router.post(
+    "/flashcards/quick-check/prepare",
+    response_model=ApiResponse[QuickCheckPrepareResponse],
+    summary="Lưu tín hiệu xem thẻ (exposure-only) và lấy mẫu Quick Check cuối phiên",
+)
+async def prepare_quick_check(
+    payload: QuickCheckPrepareRequest,
+    current_user=Depends(_require_student),
+    db: Session = Depends(get_db),
+):
+    exposures = [
+        ExposureSignal(
+            card_id=e.card_id,
+            dwell_ms=e.dwell_ms,
+            audio_replays=e.audio_replays,
+            hint_opened=e.hint_opened,
+            went_back=e.went_back,
+        )
+        for e in payload.exposures
+    ]
+    data = await flashcard_review_service.prepare_quick_check(
+        db=db,
+        user_id=current_user.id,
+        deck_id=payload.deck_id,
+        exposures=exposures,
+        user_role=current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role),
+    )
+    return ApiResponse(data=QuickCheckPrepareResponse(**data), message="Đã chọn câu kiểm tra nhanh.")
+
+
+@router.post(
+    "/flashcards/quick-check/complete",
+    response_model=ApiResponse[QuickCheckCompleteResponse],
+    summary="Chấm Quick Check trực tiếp và suy luận lịch ôn FSRS cho thẻ còn lại",
+)
+async def complete_quick_check(
+    payload: QuickCheckCompleteRequest,
+    current_user=Depends(_require_student),
+    db: Session = Depends(get_db),
+):
+    exposures = [
+        ExposureSignal(
+            card_id=e.card_id,
+            dwell_ms=e.dwell_ms,
+            audio_replays=e.audio_replays,
+            hint_opened=e.hint_opened,
+            went_back=e.went_back,
+        )
+        for e in payload.exposures
+    ]
+    answers = [
+        QuickCheckOutcome(
+            card_id=a.card_id,
+            is_correct=a.is_correct,
+            response_ms=a.response_ms,
+            hint_opened=a.hint_opened,
+        )
+        for a in payload.answers
+    ]
+    data = await flashcard_review_service.complete_quick_check(
+        db=db,
+        user_id=current_user.id,
+        deck_id=payload.deck_id,
+        exposures=exposures,
+        answers=answers,
+        user_role=current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role),
+    )
+    daily_goal_repo.increment_flashcards(db, current_user.id)
+    try:
+        from app.models.streak import StreakActivityType
+        from app.services.streak import streak_service
+        streak_service.record_activity(
+            db=db,
+            user_id=current_user.id,
+            activity_type=StreakActivityType.FLASHCARD,
+            xp=5,
+        )
+    except Exception:
+        pass
+    try:
+        from app.services.roadmap.roadmap_service import roadmap_service
+
+        roadmap_service.record_learning_event(
+            db=db,
+            student_id=current_user.id,
+            event_type="flashcard_completed",
+            payload={"asked_count": data["asked_count"], "inferred_count": data["inferred_count"]},
+        )
+    except Exception:
+        pass
+    return ApiResponse(data=QuickCheckCompleteResponse(**data), message="Đã cập nhật lịch ôn tập tự động.")
+
+
+@router.post(
+    "/flashcards/implicit-review",
+    response_model=ApiResponse[ReviewResponse],
+    summary="Chấm FSRS ngầm từ câu hỏi trắc nghiệm / nghe / gõ từ / sửa lỗi sai",
+)
+async def submit_implicit_review(
+    payload: ImplicitReviewRequest,
+    current_user=Depends(_require_student),
+    db: Session = Depends(get_db),
+):
+    review = await flashcard_review_service.submit_implicit_review(
+        db=db,
+        user_id=current_user.id,
+        card_id=payload.card_id,
+        is_correct=payload.is_correct,
+        response_ms=payload.response_ms,
+        hint_opened=payload.hint_opened,
+        user_role=current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role),
+    )
+    daily_goal_repo.increment_flashcards(db, current_user.id)
+    try:
+        from app.models.streak import StreakActivityType
+        from app.services.streak import streak_service
+        streak_service.record_activity(
+            db=db,
+            user_id=current_user.id,
+            activity_type=StreakActivityType.FLASHCARD,
+            xp=2,
+        )
+    except Exception:
+        pass
+    from datetime import datetime as _dt
+    interval_days = (review.due_date - _dt.now(review.due_date.tzinfo)).days if review.due_date else 0
+    summary = format_student_memory_summary(
+        state=review.state,
+        stability=float(review.stability or 0.0),
+        difficulty=float(review.difficulty or 0.0),
+        due_date=review.due_date,
+        last_review_date=review.last_review_date,
+        lapses=int(review.lapses or 0),
+        short_term_requeue=bool(getattr(review, "short_term_requeue", False)),
+    )
+    return ApiResponse(
+        data=ReviewResponse(
+            card_id=review.card_id,
+            state=review.state.value if hasattr(review.state, "value") else review.state,
+            stability=review.stability,
+            difficulty=review.difficulty,
+            retrievability=review.retrievability,
+            repetition_count=review.repetition_count,
+            lapses=review.lapses,
+            interval_days=max(0, interval_days),
+            due_date=review.due_date,
+            last_rating=review.last_rating.value if hasattr(review.last_rating, "value") else review.last_rating,
+            grading_source=getattr(review, "grading_source", "quiz") or "quiz",
+            short_term_requeue=bool(getattr(review, "short_term_requeue", False)),
+            last_inferred_prob=getattr(review, "last_inferred_prob", None),
+            retention_pct=summary["retention_pct"],
+            status_label_vi=summary["status_label_vi"],
+            next_review_label_vi=summary["next_review_label_vi"],
+            is_difficult=summary["is_difficult"],
+        ),
+        message="Đã cập nhật lịch ôn tập.",
+    )
+
+
+@router.post(
+    "/flashcards/from-mistake",
+    response_model=ApiResponse[FromMistakeResponse],
+    status_code=201,
+    summary="1-click chuyển câu sai (IELTS Test / CAT / Sổ tay lỗi sai) thành Flashcard ôn tập",
+)
+async def create_from_mistake(
+    payload: FromMistakeRequest,
+    current_user=Depends(_require_student),
+    db: Session = Depends(get_db),
+):
+    data = await flashcard_review_service.create_flashcard_from_mistake(
+        db=db,
+        user_id=current_user.id,
+        mistake_id=payload.mistake_id,
+        deck_id=payload.deck_id,
+        question_id=payload.question_id,
+        skill=payload.skill,
+        word=payload.word,
+        definition_vi=payload.definition_vi,
+        definition_en=payload.definition_en,
+        example_sentence=payload.example_sentence,
+    )
+    msg = (
+        "Thẻ này đã có sẵn trong bộ thẻ ôn tập."
+        if data["already_existed"]
+        else "Đã lưu câu sai thành Flashcard ôn tập."
+    )
+    return ApiResponse(data=FromMistakeResponse(**data), message=msg)
 
 
 @router.get(
@@ -692,6 +928,10 @@ async def get_stats(
             total_mastered=stats_data["total_mastered"],
             streak_days=stats_data["streak_days"],
             due_today=stats_data["due_today"],
+            avg_stability=stats_data.get("avg_stability", 0.0),
+            quiz_graded_count=stats_data.get("quiz_graded_count", 0),
+            inferred_count=stats_data.get("inferred_count", 0),
+            requeue_count=stats_data.get("requeue_count", 0),
             heatmap=[DailyActivity(**d) for d in stats_data["heatmap"]],
         )
     )

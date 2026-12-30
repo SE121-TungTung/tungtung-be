@@ -37,9 +37,17 @@ async def api_exception_handler(request: Request, exc: APIException):
             details=exc.details
         )
     )
+    headers = {}
+    if exc.status_code == 429 and isinstance(exc.details, dict):
+        if "limit" in exc.details:
+            headers["X-RateLimit-Limit"] = str(exc.details["limit"])
+        headers["X-RateLimit-Remaining"] = str(exc.details.get("remaining", 0))
+        if exc.details.get("retry_after") is not None:
+            headers["Retry-After"] = str(exc.details["retry_after"])
     return JSONResponse(
         status_code=exc.status_code,
-        content=error_content.model_dump() 
+        content=error_content.model_dump(),
+        headers=headers,
     )
 
 async def http_exception_handler(request: Request, exc: HTTPException):

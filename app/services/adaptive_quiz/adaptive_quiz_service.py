@@ -1,20 +1,24 @@
 """Service layer for Adaptive Quiz (CAT) sessions and test administration."""
 
+import random
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.exceptions import APIException
 from app.core.rate_limit import ADAPTIVE_QUIZ_DAILY_LIMIT_BY_ROLE
+from app.models.academic import ClassEnrollment, EnrollmentStatus
 from app.models.adaptive_quiz import (
     AdaptiveQuizResponse,
     AdaptiveQuizSession,
+    AdaptiveSessionPurpose,
     AdaptiveSessionStatus,
-    AdaptiveStopReason,
 )
-from app.models.test import QuestionBank, QuestionType
+from app.models.test import QuestionBank
 from app.models.user import User, UserRole
 from app.repositories.adaptive_quiz_repository import (
     AdaptiveQuestionPoolRepository,
@@ -22,6 +26,12 @@ from app.repositories.adaptive_quiz_repository import (
     AdaptiveQuizSessionRepository,
 )
 from app.services.adaptive_quiz.cat_engine import (
+    PLACEMENT_BLUEPRINT,
+    VALID_SESSION_SKILLS,
+    VALID_SINGLE_SKILLS,
+    choose_skill_by_blueprint,
+    estimate_skill_breakdown,
+    extract_passage_key,
     fisher_information,
     is_stopping_condition_met,
     select_next_question,
@@ -29,12 +39,46 @@ from app.services.adaptive_quiz.cat_engine import (
     update_theta,
 )
 
+STAFF_ROLES = {
+    UserRole.SYSTEM_ADMIN,
+    UserRole.CENTER_ADMIN,
+    UserRole.OFFICE_ADMIN,
+    UserRole.TEACHER,
+    UserRole.TA,
+}
+
+VALID_PURPOSES = {p.value for p in AdaptiveSessionPurpose}
+
+
+def _skill_str(val: Any) -> str:
+    return str(val.value if hasattr(val, "value") else (val or "")).strip().lower()
+
+
+def _is_placement_assigned(user: User) -> bool:
+    prefs = getattr(user, "preferences", None)
+    if not isinstance(prefs, dict):
+        return False
+    return bool(prefs.get("placement_test_assigned") or prefs.get("require_placement_test"))
+
 
 class AdaptiveQuizService:
-    def __init__(self):
+    def __init__(self, rng: Optional[random.Random] = None):
         self.session_repo = AdaptiveQuizSessionRepository()
         self.response_repo = AdaptiveQuizResponseRepository()
         self.pool_repo = AdaptiveQuestionPoolRepository()
+        self._rng = rng
+
+    def _has_active_enrollment(self, db: Session, user_id: UUID) -> bool:
+        row = (
+            db.query(ClassEnrollment.id)
+            .filter(
+                ClassEnrollment.student_id == user_id,
+                ClassEnrollment.status == EnrollmentStatus.ACTIVE,
+                ClassEnrollment.deleted_at.is_(None),
+            )
+            .first()
+        )
+        return row is not None
 
     def start_session(
         self,
@@ -42,55 +86,130 @@ class AdaptiveQuizService:
         current_user: User,
         skill_area: str,
         max_items: int = 20,
+        purpose: str = AdaptiveSessionPurpose.PRACTICE.value,
+        assignment_id: Optional[UUID] = None,
+        bypass_daily_limit: bool = False,
     ) -> AdaptiveQuizSession:
-        normalized_skill = skill_area.lower().strip()
-        if normalized_skill not in ["reading", "listening"]:
+        normalized_purpose = (purpose or AdaptiveSessionPurpose.PRACTICE.value).strip().lower()
+        if normalized_purpose not in VALID_PURPOSES:
             raise APIException(
                 status_code=400,
-                code="INVALID_SKILL_AREA",
-                message="Kỹ năng chỉ hỗ trợ 'reading' hoặc 'listening'",
+                code="INVALID_SESSION_PURPOSE",
+                message="Mục đích phiên kiểm tra không hợp lệ",
             )
 
-        # Daily adaptive quiz session limit across all roles
-        role_key = current_user.role
-        if not isinstance(role_key, UserRole):
-            try:
-                role_key = UserRole(str(role_key))
-            except ValueError:
-                role_key = None
-        daily_limit = ADAPTIVE_QUIZ_DAILY_LIMIT_BY_ROLE.get(role_key, 10)
-        today_count = self.session_repo.count_today_sessions(db, current_user.id)
-        if isinstance(today_count, int) and today_count >= daily_limit:
-            if role_key in (UserRole.GUEST, UserRole.GUEST_STUDENT):
+        if normalized_purpose == AdaptiveSessionPurpose.PLACEMENT.value:
+            normalized_skill = "mixed"
+            blueprint: Optional[Dict[str, float]] = dict(PLACEMENT_BLUEPRINT)
+        else:
+            normalized_skill = skill_area.lower().strip()
+            if normalized_skill not in VALID_SESSION_SKILLS:
+                raise APIException(
+                    status_code=400,
+                    code="INVALID_SKILL_AREA",
+                    message="Kỹ năng hỗ trợ: reading, listening, grammar, vocabulary hoặc mixed",
+                )
+            blueprint = dict(PLACEMENT_BLUEPRINT) if normalized_skill == "mixed" else None
+
+        # Server-side placement eligibility & 30-day cooldown
+        if normalized_purpose == AdaptiveSessionPurpose.PLACEMENT.value:
+            assigned = _is_placement_assigned(current_user)
+            if not assigned and self._has_active_enrollment(db, current_user.id):
+                raise APIException(
+                    status_code=403,
+                    code="PLACEMENT_NOT_ELIGIBLE",
+                    message=(
+                        "Bài kiểm tra xếp lớp chỉ dành cho học viên mới chưa có lớp "
+                        "hoặc được Quản trị viên chỉ định kiểm tra lại."
+                    ),
+                )
+            # Idempotency: resume in-progress placement session if exists
+            active_placement = self.session_repo.get_active_session(
+                db,
+                current_user.id,
+                normalized_skill,
+                purpose=AdaptiveSessionPurpose.PLACEMENT.value,
+            )
+            if active_placement:
+                return active_placement
+
+            recent_count = self.session_repo.count_recent_placement_tests(
+                db, current_user.id, days=30
+            )
+            if not assigned and isinstance(recent_count, int) and recent_count > 0:
                 raise APIException(
                     status_code=429,
-                    code="GUEST_SESSION_LIMIT_EXCEEDED",
-                    message=f"Khách truy cập chỉ được làm tối đa {daily_limit} bài test mỗi ngày. Vui lòng đăng ký tài khoản để tiếp tục!",
+                    code="PLACEMENT_COOLDOWN",
+                    message=(
+                        "Bạn đã hoàn thành bài kiểm tra xếp lớp trong vòng 30 ngày qua. "
+                        "Vui lòng đợi hết thời gian chờ hoặc liên hệ Học vụ nếu cần làm lại."
+                    ),
                 )
-            raise APIException(
-                status_code=429,
-                code="ADAPTIVE_QUIZ_LIMIT_EXCEEDED",
-                message=f"Bạn đã đạt giới hạn {daily_limit} bài kiểm tra thích ứng hôm nay. Vui lòng thử lại vào ngày mai.",
-            )
 
-        # Return existing in-progress session if any (idempotency)
-        active_session = self.session_repo.get_active_session(db, current_user.id, normalized_skill)
-        if active_session:
-            return active_session
+        # Idempotency for assigned sessions
+        if assignment_id is not None:
+            existing_assigned = self.session_repo.get_active_session_by_assignment(
+                db, current_user.id, assignment_id
+            )
+            if existing_assigned:
+                return existing_assigned
+
+        # Daily adaptive quiz session limit (bypassed for teacher-assigned progress checks)
+        is_assigned_check = (
+            bypass_daily_limit
+            or normalized_purpose == AdaptiveSessionPurpose.PROGRESS_CHECK.value
+        )
+        if not is_assigned_check:
+            role_key = current_user.role
+            if not isinstance(role_key, UserRole):
+                try:
+                    role_key = UserRole(str(role_key))
+                except ValueError:
+                    role_key = None
+            daily_limit = ADAPTIVE_QUIZ_DAILY_LIMIT_BY_ROLE.get(role_key, 10)
+            today_count = self.session_repo.count_today_sessions(db, current_user.id)
+            if isinstance(today_count, int) and today_count >= daily_limit:
+                if role_key in (UserRole.GUEST, UserRole.GUEST_STUDENT):
+                    raise APIException(
+                        status_code=429,
+                        code="GUEST_SESSION_LIMIT_EXCEEDED",
+                        message=(
+                            f"Khách truy cập chỉ được làm tối đa {daily_limit} bài test mỗi ngày. "
+                            "Vui lòng đăng ký tài khoản để tiếp tục!"
+                        ),
+                    )
+                raise APIException(
+                    status_code=429,
+                    code="ADAPTIVE_QUIZ_LIMIT_EXCEEDED",
+                    message=(
+                        f"Bạn đã đạt giới hạn {daily_limit} bài kiểm tra thích ứng hôm nay. "
+                        "Vui lòng thử lại vào ngày mai."
+                    ),
+                )
+
+        # Idempotency for practice / checkpoint sessions
+        if normalized_purpose != AdaptiveSessionPurpose.PLACEMENT.value and assignment_id is None:
+            active_session = self.session_repo.get_active_session(
+                db, current_user.id, normalized_skill, purpose=normalized_purpose
+            )
+            if active_session:
+                return active_session
 
         # Estimate theta_0 from previous completed sessions in this skill area
         previous_sessions, _ = self.session_repo.list_by_user(
             db, current_user.id, skill_area=normalized_skill, page=1, page_size=1
         )
         theta_0 = 0.0
-        if previous_sessions and previous_sessions[0].theta_final is not None:
+        if previous_sessions and getattr(previous_sessions[0], "theta_final", None) is not None:
             theta_0 = float(previous_sessions[0].theta_final)
 
-        import uuid
         new_session = AdaptiveQuizSession(
             id=uuid.uuid4(),
             user_id=current_user.id,
             skill_area=normalized_skill,
+            purpose=normalized_purpose,
+            assignment_id=assignment_id,
+            blueprint=blueprint,
             theta_initial=theta_0,
             theta_current=theta_0,
             se_current=1.0,
@@ -118,12 +237,12 @@ class AdaptiveQuizService:
                 message="Không tìm thấy phiên làm bài thích ứng",
             )
 
-        # Ensure ownership unless user is staff / admin
         is_staff = current_user.role in [
             UserRole.SYSTEM_ADMIN,
             UserRole.CENTER_ADMIN,
             UserRole.OFFICE_ADMIN,
             UserRole.TEACHER,
+            UserRole.TA,
         ]
         if session.user_id != current_user.id and not is_staff:
             raise APIException(
@@ -146,6 +265,30 @@ class AdaptiveQuizService:
             db, current_user.id, skill_area=skill_area, page=page, page_size=page_size
         )
 
+    def _build_recent_items(self, past_responses: List[AdaptiveQuizResponse]) -> List[Dict[str, Any]]:
+        recent: List[Dict[str, Any]] = []
+        for r in past_responses[-3:]:
+            q = getattr(r, "question", None)
+            recent.append(
+                {
+                    "question_type": _skill_str(getattr(q, "question_type", None)) if q else None,
+                    "passage_key": extract_passage_key(q) if q else None,
+                    "skill_area": _skill_str(getattr(q, "skill_area", None)) if q else None,
+                }
+            )
+        return recent
+
+    def _should_include_inspector(self, current_user: User) -> bool:
+        if getattr(settings, "CAT_DEMO_INSPECTOR", False):
+            return True
+        role = current_user.role
+        if not isinstance(role, UserRole):
+            try:
+                role = UserRole(str(role))
+            except ValueError:
+                return False
+        return role in STAFF_ROLES
+
     def get_next_question(
         self, db: Session, current_user: User, session_id: UUID
     ) -> Dict[str, Any]:
@@ -158,21 +301,19 @@ class AdaptiveQuizService:
                 message="Phiên làm bài này đã hoàn thành hoặc hết hạn",
             )
 
-        # Check stopping rule
         should_stop, stop_reason = is_stopping_condition_met(
             se_current=float(session.se_current),
             items_administered=session.items_administered,
             max_items=session.max_items,
         )
         if should_stop:
-            self._finalize_session(db, session, stop_reason or "completed")
+            self._complete_session(db, session, stop_reason or "se_threshold")
             raise APIException(
                 status_code=400,
                 code="SESSION_ALREADY_COMPLETED",
                 message="Bài thi đã đạt điều kiện dừng và hoàn tất",
             )
 
-        # Exclude questions already answered in this session
         used_responses = self.response_repo.list_by_session(db, session.id)
         used_ids = [
             getattr(r, "question_id", None) or getattr(r, "id", None)
@@ -180,26 +321,52 @@ class AdaptiveQuizService:
         ]
         used_ids = [uid for uid in used_ids if uid is not None]
 
-        # Fetch CAT eligible pool
-        pool = self.pool_repo.get_cat_pool(db, session.skill_area, exclude_ids=used_ids)
+        recent_items = self._build_recent_items(used_responses)
+        chosen_skill_reason = "single_skill"
+
+        if session.skill_area == "mixed":
+            bp = session.blueprint if isinstance(session.blueprint, dict) and session.blueprint else dict(PLACEMENT_BLUEPRINT)
+            target_skills = list(bp.keys()) or list(VALID_SINGLE_SKILLS)
+            pool_map = self.pool_repo.get_cat_pool_multi(db, target_skills, exclude_ids=used_ids)
+            available = {s for s, items in pool_map.items() if items}
+            if not available:
+                self._complete_session(db, session, "pool_exhausted")
+                raise APIException(
+                    status_code=400,
+                    code="POOL_EXHAUSTED",
+                    message="Đã hết câu hỏi thích hợp trong ngân hàng đề, phiên làm bài kết thúc",
+                )
+            counts: Dict[str, int] = {s: 0 for s in target_skills}
+            for r in used_responses:
+                q = getattr(r, "question", None)
+                sk = _skill_str(getattr(q, "skill_area", None)) if q else ""
+                if sk:
+                    counts[sk] = counts.get(sk, 0) + 1
+            chosen_skill = choose_skill_by_blueprint(counts, bp, available)
+            pool = pool_map[chosen_skill]
+            chosen_skill_reason = f"blueprint:{chosen_skill}"
+        else:
+            pool = self.pool_repo.get_cat_pool(db, session.skill_area, exclude_ids=used_ids)
+
         if not pool:
-            # Pool exhausted, finalize session
-            self._finalize_session(db, session, "pool_exhausted")
+            self._complete_session(db, session, "pool_exhausted")
             raise APIException(
                 status_code=400,
                 code="POOL_EXHAUSTED",
                 message="Đã hết câu hỏi thích hợp trong ngân hàng đề, phiên làm bài kết thúc",
             )
 
-        # Select question maximizing Fisher Information
         selection = select_next_question(
             current_theta=float(session.theta_current),
             candidates=pool,
             used_question_ids=[str(qid) for qid in used_ids],
+            recent_items=recent_items,
+            top_k=3,
+            rng=self._rng,
         )
 
         if not selection:
-            self._finalize_session(db, session, "pool_exhausted")
+            self._complete_session(db, session, "pool_exhausted")
             raise APIException(
                 status_code=400,
                 code="NO_QUESTION_AVAILABLE",
@@ -208,18 +375,16 @@ class AdaptiveQuizService:
 
         selected_item, fisher_info = selection
         context = self._extract_question_context(selected_item)
+        item_skill = _skill_str(selected_item.skill_area)
+        item_qtype = _skill_str(selected_item.question_type)
 
-        return {
+        payload: Dict[str, Any] = {
             "question_id": selected_item.id,
             "item_position": session.items_administered + 1,
             "title": selected_item.title,
             "question_text": selected_item.question_text,
-            "question_type": selected_item.question_type.value
-            if hasattr(selected_item.question_type, "value")
-            else selected_item.question_type,
-            "skill_area": selected_item.skill_area.value
-            if hasattr(selected_item.skill_area, "value")
-            else selected_item.skill_area,
+            "question_type": item_qtype,
+            "skill_area": item_skill,
             "passage_title": context["passage_title"],
             "passage_text": context["passage_text"],
             "instructions": context["instructions"],
@@ -231,6 +396,19 @@ class AdaptiveQuizService:
             "items_administered": session.items_administered,
             "max_items": session.max_items,
         }
+
+        if self._should_include_inspector(current_user):
+            payload["inspector"] = {
+                "irt_a": round(float(selected_item.irt_discrimination), 4),
+                "irt_b": round(float(selected_item.irt_difficulty), 4),
+                "irt_c": round(float(selected_item.irt_guessing), 4),
+                "fisher_info": fisher_info,
+                "selection_reason": f"top3_fisher_content_balanced ({chosen_skill_reason})",
+                "skill_area": item_skill,
+                "question_type": item_qtype,
+            }
+
+        return payload
 
     def submit_response(
         self,
@@ -250,7 +428,6 @@ class AdaptiveQuizService:
                 message="Phiên làm bài này đã hoàn thành hoặc hết hạn",
             )
 
-        # Verify question exists
         question = (
             db.query(QuestionBank)
             .filter(QuestionBank.id == question_id, QuestionBank.deleted_at.is_(None))
@@ -263,7 +440,6 @@ class AdaptiveQuizService:
                 message="Câu hỏi không tồn tại",
             )
 
-        # Check if already answered
         existing_response = (
             db.query(AdaptiveQuizResponse)
             .filter(
@@ -280,20 +456,16 @@ class AdaptiveQuizService:
                 message="Câu hỏi này đã được trả lời trong phiên hiện tại",
             )
 
-        # Grade response
         is_correct = self._check_correctness(question, response_data)
 
-        # Snapshot IRT parameters
         a_used = float(question.irt_discrimination)
         b_used = float(question.irt_difficulty)
         c_used = float(question.irt_guessing)
 
         theta_before = float(session.theta_current)
         se_before = float(session.se_current)
+        fisher_info = round(fisher_information(theta_before, a_used, b_used, c_used), 6)
 
-        fisher_info = fisher_information(theta_before, a_used, b_used, c_used)
-
-        # Gather previous responses in session
         past_responses = self.response_repo.list_by_session(db, session.id)
         response_vector = [
             {
@@ -304,7 +476,6 @@ class AdaptiveQuizService:
             }
             for r in past_responses
         ]
-        # Append current response
         response_vector.append(
             {
                 "a": a_used,
@@ -314,12 +485,11 @@ class AdaptiveQuizService:
             }
         )
 
-        # Compute updated ability and SE
         theta_after, se_after = update_theta(theta_before, response_vector)
-
         item_position = session.items_administered + 1
+        item_skill = _skill_str(question.skill_area)
+        item_qtype = _skill_str(question.question_type)
 
-        # Record response
         response_record = AdaptiveQuizResponse(
             session_id=session.id,
             question_id=question.id,
@@ -328,7 +498,7 @@ class AdaptiveQuizService:
             theta_after=theta_after,
             se_before=se_before,
             se_after=se_after,
-            fisher_info_at_selection=round(fisher_info, 6),
+            fisher_info_at_selection=fisher_info,
             irt_a_used=a_used,
             irt_b_used=b_used,
             irt_c_used=c_used,
@@ -339,12 +509,10 @@ class AdaptiveQuizService:
         )
         db.add(response_record)
 
-        # Update session
         session.items_administered = item_position
         session.theta_current = theta_after
         session.se_current = se_after
 
-        # Update theta_history
         history = list(session.theta_history or [])
         history.append(
             {
@@ -353,42 +521,76 @@ class AdaptiveQuizService:
                 "se": se_after,
                 "is_correct": is_correct,
                 "question_id": str(question.id),
+                "a": a_used,
+                "b": b_used,
+                "c": c_used,
+                "fisher_info": fisher_info,
+                "skill_area": item_skill,
+                "question_type": item_qtype,
             }
         )
         session.theta_history = history
 
-        # Check stopping rule
         should_stop, stop_reason = is_stopping_condition_met(
             se_current=se_after,
             items_administered=item_position,
             max_items=session.max_items,
         )
 
+        # Phase 3: Save CAT wrong answer idempotently into StudentMistake using a savepoint
+        if not is_correct:
+            try:
+                from app.models.self_study import StudentMistake
+
+                selected_val = (
+                    response_data.get("answer") or response_data.get("value")
+                    if isinstance(response_data, dict)
+                    else response_data
+                )
+                context_meta = self._extract_question_context(question)
+                with db.begin_nested():
+                    existing_mistake = (
+                        db.query(StudentMistake.id)
+                        .filter(
+                            StudentMistake.user_id == current_user.id,
+                            StudentMistake.question_id == question.id,
+                            StudentMistake.attempt_id == session.id,
+                            StudentMistake.deleted_at.is_(None),
+                        )
+                        .first()
+                    )
+                    if not existing_mistake:
+                        db.add(
+                            StudentMistake(
+                                user_id=current_user.id,
+                                question_id=question.id,
+                                attempt_id=session.id,
+                                skill=item_skill or "reading",
+                                question_text=question.question_text,
+                                question_options=self._normalize_options(question),
+                                passage_text=context_meta.get("passage_text"),
+                                selected_answer=str(selected_val) if selected_val is not None else None,
+                                correct_answer=str(question.correct_answer or ""),
+                                explanation=question.explanation,
+                                created_by=current_user.id,
+                            )
+                        )
+                        db.flush()
+            except Exception:
+                pass
+
         estimated_band = theta_to_band(theta_after)
 
         if should_stop:
-            session.status = AdaptiveSessionStatus.COMPLETED.value
-            session.stop_reason = stop_reason
-            session.theta_final = theta_after
-            session.se_final = se_after
-            session.estimated_band = estimated_band
-            session.completed_at = datetime.now(timezone.utc)
-
-        db.commit()
-
-        if should_stop:
-            try:
-                from app.models.streak import StreakActivityType
-                from app.services.streak import streak_service
-                streak_service.record_activity(
-                    db=db,
-                    user_id=session.user_id,
-                    activity_type=StreakActivityType.ADAPTIVE_QUIZ,
-                    ref_id=str(session.id),
-                    xp=20,
-                )
-            except Exception:
-                pass
+            db.flush()
+            self._complete_session(
+                db,
+                session,
+                stop_reason or "max_items",
+                responses_override=list(past_responses) + [response_record],
+            )
+        else:
+            db.commit()
 
         return {
             "item_position": item_position,
@@ -413,19 +615,26 @@ class AdaptiveQuizService:
     ) -> Dict[str, Any]:
         session = self.get_session(db, current_user, session_id)
         if session.status != AdaptiveSessionStatus.COMPLETED.value:
-            self._finalize_session(db, session, reason)
+            self._complete_session(db, session, reason)
 
         return {
             "id": session.id,
             "status": session.status,
-            "theta_final": float(session.theta_final or session.theta_current),
-            "se_final": float(session.se_final or session.se_current),
-            "estimated_band": float(session.estimated_band or theta_to_band(float(session.theta_current))),
+            "purpose": session.purpose,
+            "theta_final": float(session.theta_final if session.theta_final is not None else session.theta_current),
+            "se_final": float(session.se_final if session.se_final is not None else session.se_current),
+            "estimated_band": float(
+                session.estimated_band
+                if session.estimated_band is not None
+                else theta_to_band(float(session.theta_current))
+            ),
             "items_administered": session.items_administered,
             "stop_reason": session.stop_reason or reason,
             "started_at": session.started_at,
             "completed_at": session.completed_at or datetime.now(timezone.utc),
             "theta_history": session.theta_history or [],
+            "skill_breakdown": session.skill_breakdown,
+            "report": session.report,
         }
 
     def get_session_responses(
@@ -433,14 +642,42 @@ class AdaptiveQuizService:
     ) -> List[Dict[str, Any]]:
         session = self.get_session(db, current_user, session_id)
         responses = self.response_repo.list_by_session(db, session.id)
+        mistake_by_q: Dict[UUID, Any] = {}
+        try:
+            from app.models.self_study import StudentMistake
+
+            mistakes = (
+                db.query(StudentMistake)
+                .filter(
+                    StudentMistake.user_id == session.user_id,
+                    StudentMistake.attempt_id == session.id,
+                    StudentMistake.deleted_at.is_(None),
+                )
+                .all()
+            )
+            mistake_by_q = {m.question_id: m for m in mistakes if m.question_id}
+        except Exception:
+            mistake_by_q = {}
+
         result = []
         for r in responses:
-            question_title = r.question.title if r.question else f"Câu hỏi #{r.item_position}"
+            q = r.question
+            question_title = q.title if q else f"Câu hỏi #{r.item_position}"
+            resp_data = r.response_data if isinstance(r.response_data, dict) else {}
+            student_answer = resp_data.get("answer") or resp_data.get("value")
+            m = mistake_by_q.get(r.question_id)
             result.append({
                 "id": r.id,
                 "item_position": r.item_position,
                 "question_id": r.question_id,
                 "question_title": question_title,
+                "question_text": q.question_text if q else None,
+                "skill_area": _skill_str(q.skill_area) if q else None,
+                "correct_answer": q.correct_answer if q else None,
+                "student_answer": str(student_answer) if student_answer is not None else None,
+                "explanation": q.explanation if q else None,
+                "mistake_id": m.id if m else None,
+                "flashcard_id": m.flashcard_id if m else None,
                 "irt_a_used": float(r.irt_a_used),
                 "irt_b_used": float(r.irt_b_used),
                 "irt_c_used": float(r.irt_c_used),
@@ -449,15 +686,103 @@ class AdaptiveQuizService:
             })
         return result
 
-    def _finalize_session(self, db: Session, session: AdaptiveQuizSession, reason: str):
+    def _complete_session(
+        self,
+        db: Session,
+        session: AdaptiveQuizSession,
+        reason: str,
+        responses_override: Optional[List[Any]] = None,
+    ) -> None:
         final_theta = float(session.theta_current)
         final_se = float(session.se_current)
+        final_band = theta_to_band(final_theta)
+
         session.status = AdaptiveSessionStatus.COMPLETED.value
         session.stop_reason = reason
         session.theta_final = final_theta
         session.se_final = final_se
-        session.estimated_band = theta_to_band(final_theta)
+        session.estimated_band = final_band
         session.completed_at = datetime.now(timezone.utc)
+
+        # Compute per-skill ability breakdown from responses + theta_history fallback
+        responses = (
+            responses_override
+            if responses_override is not None
+            else self.response_repo.list_by_session(db, session.id)
+        )
+        history_skill_by_pos: Dict[int, str] = {}
+        for h in (session.theta_history or []):
+            if isinstance(h, dict) and h.get("item_position") and h.get("skill_area"):
+                history_skill_by_pos[int(h["item_position"])] = str(h["skill_area"])
+
+        breakdown_input: List[Dict[str, Any]] = []
+        for r in responses:
+            q = getattr(r, "question", None)
+            sk = _skill_str(getattr(q, "skill_area", None)) if q else ""
+            if not sk:
+                sk = history_skill_by_pos.get(int(getattr(r, "item_position", 0)), "")
+            if not sk and session.skill_area != "mixed":
+                sk = session.skill_area
+            breakdown_input.append(
+                {
+                    "skill_area": sk or "unknown",
+                    "a": float(r.irt_a_used),
+                    "b": float(r.irt_b_used),
+                    "c": float(r.irt_c_used),
+                    "is_correct": bool(r.is_correct),
+                }
+            )
+        breakdown = estimate_skill_breakdown(breakdown_input) if breakdown_input else {}
+        session.skill_breakdown = breakdown
+
+        report: Dict[str, Any] = dict(session.report or {})
+        purpose = getattr(session, "purpose", AdaptiveSessionPurpose.PRACTICE.value)
+
+        if purpose == AdaptiveSessionPurpose.PLACEMENT.value:
+            suggested_course = None
+            try:
+                from app.services.ai.recommendation_service import recommendation_service
+                suggested_course = recommendation_service.get_suggested_course(db, float(final_band))
+            except Exception:
+                suggested_course = None
+            report["suggested_course"] = suggested_course
+            report["skill_breakdown"] = breakdown
+        elif purpose == AdaptiveSessionPurpose.PROGRESS_CHECK.value:
+            cutoff = session.started_at or datetime.now(timezone.utc)
+            if session.assignment_id:
+                try:
+                    from app.models.adaptive_quiz import AdaptiveAssessmentAssignment
+                    assign = (
+                        db.query(AdaptiveAssessmentAssignment)
+                        .filter(AdaptiveAssessmentAssignment.id == session.assignment_id)
+                        .first()
+                    )
+                    if assign and assign.created_at:
+                        cutoff = assign.created_at
+                except Exception:
+                    pass
+            prior = self.session_repo.get_latest_completed_before(
+                db, session.user_id, session.skill_area, cutoff
+            )
+            if prior and prior.theta_final is not None:
+                prior_theta = float(prior.theta_final)
+                prior_band = (
+                    float(prior.estimated_band)
+                    if prior.estimated_band is not None
+                    else theta_to_band(prior_theta)
+                )
+                report["prior_theta"] = prior_theta
+                report["prior_band"] = prior_band
+                report["delta_theta"] = round(final_theta - prior_theta, 4)
+                report["delta_band"] = round(float(final_band) - prior_band, 1)
+            else:
+                report.setdefault("prior_theta", None)
+                report.setdefault("prior_band", None)
+                report.setdefault("delta_theta", None)
+                report.setdefault("delta_band", None)
+
+        session.report = report if report else None
+
         db.commit()
         db.refresh(session)
         try:
@@ -472,6 +797,41 @@ class AdaptiveQuizService:
             )
         except Exception:
             pass
+        # Phase 4: emit roadmap event hook AFTER session commit to protect transaction state
+        try:
+            from app.services.roadmap.roadmap_service import roadmap_service
+
+            if purpose == AdaptiveSessionPurpose.PLACEMENT.value:
+                weakest_skill = None
+                if breakdown:
+                    weakest_skill = min(
+                        breakdown.items(),
+                        key=lambda kv: kv[1].get("band", 9.0),
+                    )[0]
+                roadmap_service.record_learning_event(
+                    db=db,
+                    student_id=session.user_id,
+                    event_type="placement_completed",
+                    payload={
+                        "estimated_band": float(final_band),
+                        "weakest_skill": weakest_skill,
+                        "session_id": str(session.id),
+                    },
+                )
+            else:
+                roadmap_service.record_learning_event(
+                    db=db,
+                    student_id=session.user_id,
+                    event_type="cat_checkpoint",
+                    payload={
+                        "estimated_band": float(final_band),
+                        "purpose": purpose,
+                        "skill_area": session.skill_area,
+                        "session_id": str(session.id),
+                    },
+                )
+        except Exception:
+            pass
 
     def _extract_question_context(self, question: QuestionBank) -> Dict[str, Optional[str]]:
         meta = question.extra_metadata if isinstance(question.extra_metadata, dict) else {}
@@ -481,11 +841,7 @@ class AdaptiveQuizService:
         audio_url: Optional[str] = question.audio_url or meta.get("audio_url")
         image_url: Optional[str] = question.image_url or meta.get("image_url")
 
-        skill_val = (
-            question.skill_area.value
-            if hasattr(question.skill_area, "value")
-            else str(question.skill_area or "")
-        ).lower()
+        skill_val = _skill_str(question.skill_area)
 
         if question.test_questions:
             tq = question.test_questions[0]
@@ -511,7 +867,6 @@ class AdaptiveQuizService:
                             audio_url = passage.audio_url
                         if not image_url and passage.image_url:
                             image_url = passage.image_url
-                        # Include passage text for reading, or for listening when no audio is present
                         if not passage_text and passage.text_content:
                             if skill_val == "reading" or not audio_url:
                                 passage_text = passage.text_content
@@ -525,11 +880,7 @@ class AdaptiveQuizService:
         }
 
     def _normalize_options(self, question: QuestionBank) -> List[Dict[str, str]]:
-        q_type = (
-            question.question_type.value
-            if hasattr(question.question_type, "value")
-            else str(question.question_type or "")
-        )
+        q_type = _skill_str(question.question_type)
         raw_options = question.options
 
         if not raw_options:
@@ -568,7 +919,6 @@ class AdaptiveQuizService:
                     ).strip()
                 else:
                     s = str(opt).strip()
-                    # Check if string starts with "A. " or "A) "
                     if len(s) >= 3 and s[0].isalpha() and s[1] in (".", ")"):
                         raw_id = s[0].upper()
                         raw_text = s[2:].strip()
@@ -576,7 +926,6 @@ class AdaptiveQuizService:
                         raw_id = fallback_id
                         raw_text = s
 
-                # Strip redundant prefix like "A. " when raw_id is "A"
                 prefix_dot = f"{raw_id}. "
                 prefix_paren = f"{raw_id}) "
                 if raw_text.startswith(prefix_dot):
@@ -604,7 +953,6 @@ class AdaptiveQuizService:
         if student_answer.lower() == correct.lower():
             return True
 
-        # Check against normalized/raw options in case student submitted ID vs text or vice versa
         if isinstance(question.options, list):
             letters = ["A", "B", "C", "D", "E", "F", "G", "H"]
             for idx, opt in enumerate(question.options):

@@ -104,6 +104,7 @@ class MistakeResponse(BaseModel):
     grammar_tip: Optional[str] = None
     is_resolved: bool
     resolved_at: Optional[datetime] = None
+    flashcard_id: Optional[UUID] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

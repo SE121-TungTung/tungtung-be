@@ -110,15 +110,21 @@ class AIGradeService:
         self._client = None
 
     async def _is_grader_healthy(self, client: httpx.AsyncClient) -> bool:
+        from app.core.circuit_breaker import grader_cb
+
+        if await grader_cb.is_open():
+            return False
         now = time.monotonic()
         if now < self._unhealthy_until:
             return False
         try:
             resp = await client.get(f"{settings.AI_BASE_URL}/health", timeout=3.0)
             if resp.status_code == 200:
+                await grader_cb.record_success()
                 return True
         except httpx.HTTPError as exc:
             logger.warning("ielts-grader-ai health probe failed: %s", exc)
+        await grader_cb.record_failure()
         self._unhealthy_until = time.monotonic() + _HEALTH_UNHEALTHY_COOLDOWN_SEC
         return False
 
@@ -131,6 +137,19 @@ class AIGradeService:
         max_attempts: int = 2,
         **kwargs: Any,
     ) -> httpx.Response:
+        from app.core.circuit_breaker import grader_cb
+        from app.core.logging_config import get_request_id
+
+        if await grader_cb.is_open():
+            raise httpx.ConnectError("ielts-grader-ai circuit breaker OPEN")
+
+        headers = dict(kwargs.pop("headers", None) or {})
+        req_id = get_request_id()
+        if req_id and req_id != "-":
+            headers.setdefault("X-Request-ID", req_id)
+        if headers:
+            kwargs["headers"] = headers
+
         last_exc: Optional[Exception] = None
         for attempt in range(max_attempts):
             try:
@@ -139,6 +158,10 @@ class AIGradeService:
                     logger.warning("Grader returned HTTP %s (attempt %d/%d), retrying...", resp.status_code, attempt + 1, max_attempts)
                     await asyncio.sleep(1.5 * (attempt + 1))
                     continue
+                if isinstance(resp.status_code, int) and resp.status_code >= 500:
+                    await grader_cb.record_failure()
+                else:
+                    await grader_cb.record_success()
                 return resp
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
                 last_exc = exc
@@ -147,6 +170,7 @@ class AIGradeService:
                     await asyncio.sleep(1.5 * (attempt + 1))
                     continue
                 break
+        await grader_cb.record_failure()
         self._unhealthy_until = time.monotonic() + _HEALTH_UNHEALTHY_COOLDOWN_SEC
         raise last_exc or httpx.ConnectError("ielts-grader-ai unavailable")
 

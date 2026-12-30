@@ -32,7 +32,8 @@ async def get_learning_path(db: Session = Depends(get_db), current_user: User = 
 async def get_history(params: CommonQueryParams = Depends(), db: Session = Depends(get_db), current_user: User = Depends(get_current_active_user)):
     """Student xem lịch sử recommendation"""
     query = db.query(RecommendationLog).filter(
-        RecommendationLog.student_id == current_user.id
+        RecommendationLog.student_id == current_user.id,
+        RecommendationLog.deleted_at.is_(None),
     ).order_by(desc(RecommendationLog.generated_at))
     
     total = query.count()
@@ -83,6 +84,25 @@ async def update_my_study_goal(
         expected_exam_date=payload.expected_exam_date,
         daily_study_minutes=payload.daily_study_minutes,
     )
+    try:
+        from datetime import date as _date
+        from app.services.roadmap.roadmap_service import roadmap_service
+
+        parsed_exam_date = None
+        if payload.expected_exam_date:
+            try:
+                parsed_exam_date = _date.fromisoformat(payload.expected_exam_date[:10])
+            except ValueError:
+                parsed_exam_date = None
+        roadmap_service.update_goal(
+            db=db,
+            student_id=current_user.id,
+            target_band=payload.target_band,
+            expected_exam_date=parsed_exam_date,
+            daily_study_minutes=payload.daily_study_minutes,
+        )
+    except Exception:
+        pass
     return ApiResponse(data=data, message="Đã lưu mục tiêu và cập nhật lộ trình.")
 
 
@@ -110,7 +130,8 @@ def mark_read(id: UUID, db: Session = Depends(get_db), current_user: User = Depe
     """Đánh dấu đã đọc"""
     log = db.query(RecommendationLog).filter(
         RecommendationLog.id == id,
-        RecommendationLog.student_id == current_user.id
+        RecommendationLog.student_id == current_user.id,
+        RecommendationLog.deleted_at.is_(None),
     ).first()
     
     if log:

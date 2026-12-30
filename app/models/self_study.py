@@ -85,12 +85,14 @@ class StudentMistake(BaseModel):
 
     is_resolved = Column(Boolean, default=False, nullable=False)
     resolved_at = Column(DateTime(timezone=True), nullable=True)
+    flashcard_id = Column(PG_UUID(as_uuid=True), ForeignKey("flashcards.id", ondelete="SET NULL"), nullable=True)
 
     __table_args__ = (
         # Idempotent guard: không tạo trùng cùng 1 lần sai
         UniqueConstraint("user_id", "question_id", "attempt_id", name="uq_mistake_user_question_attempt"),
         Index("idx_mistake_user_resolved", "user_id", "is_resolved"),
         Index("idx_mistake_user_skill", "user_id", "skill"),
+        Index("idx_mistake_flashcard_id", "flashcard_id", postgresql_where=Column("flashcard_id").isnot(None)),
     )
 
     user = relationship("User", foreign_keys=[user_id])

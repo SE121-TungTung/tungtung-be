@@ -18,6 +18,7 @@ artifacts/
 # Local extracted PDF/OCR datasets (not tracked in Git)
 scripts/seeds/extracted/
 scripts/data/ielts_trainer_2/
+data/private_cat_bank/
 
 # Coverage artifacts
 .coverage

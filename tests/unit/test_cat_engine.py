@@ -172,7 +172,7 @@ def test_cat_engine_edge_cases_and_fallbacks():
         {"id": "q-b", "a": 1.5, "b": 0.0, "c": 0.25},
         {"id": "q-a", "a": 1.5, "b": 0.0, "c": 0.25},
     ]
-    best, info = select_next_question(0.0, candidates, [])
+    best, info = select_next_question(0.0, candidates, [], top_k=1)
     assert best["id"] == "q-a"
     assert info > 0.0
     assert select_next_question(0.0, candidates, ["q-a", "q-b"]) is None

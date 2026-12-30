@@ -158,12 +158,17 @@ def test_rbac_staff_can_view_stats(mock_db_session):
     # Mock count queries for stats
     mock_db_session.query.return_value.filter.return_value.count.return_value = 50
     mock_db_session.query.return_value.filter.return_value.scalar.return_value = 0.5
+    mock_db_session.query.return_value.filter.return_value.all.return_value = [(-2.0,), (0.0,), (2.0,)]
 
     res = client.get("/adaptive-quiz/calibration-stats")
     assert res.status_code == 200
     data = res.json()
     assert data["success"] is True
     assert "total_questions" in data["data"]
+    assert 0.0 <= data["data"]["calibration_rate"] <= 1.0
+    assert len(data["data"]["difficulty_bins"]) == 5
+    assert "grammar" in data["data"]["by_skill"]
+    assert "vocabulary" in data["data"]["by_skill"]
 
 
 def test_rbac_sysadmin_can_calibrate(mock_db_session):
@@ -245,3 +250,67 @@ def test_submit_response_updates_theta(mock_db_session):
     assert "theta_after" in res_data
     assert "se_after" in res_data
 
+
+
+def test_assignment_endpoints_rbac_and_flow(mock_db_session):
+    from unittest.mock import patch
+    from datetime import datetime, timezone
+
+    cid = uuid4()
+    aid = uuid4()
+    app.dependency_overrides[get_db] = lambda: mock_db_session
+    app.dependency_overrides[get_current_active_user] = lambda: student_user
+
+    # Student cannot create assignment
+    res_forbid = client.post(
+        "/adaptive-quiz/assignments",
+        json={"class_id": str(cid), "title": "Midterm CAT", "skill_area": "mixed"},
+    )
+    assert res_forbid.status_code == 403
+
+    # Student can list own assignments
+    with patch(
+        "app.routers.adaptive_quiz.assignment_service.list_my_assignments",
+        return_value=[
+            {
+                "id": aid,
+                "class_id": cid,
+                "class_name": "IELTS A",
+                "title": "Midterm CAT",
+                "skill_area": "mixed",
+                "max_items": 20,
+                "due_at": None,
+                "status": "active",
+                "note": None,
+                "created_at": datetime.now(timezone.utc),
+                "my_session_id": None,
+                "my_session_status": "not_started",
+                "my_estimated_band": None,
+            }
+        ],
+    ):
+        res_my = client.get("/adaptive-quiz/assignments/my")
+        assert res_my.status_code == 200
+        assert res_my.json()["data"][0]["title"] == "Midterm CAT"
+
+    # Teacher can view report
+    app.dependency_overrides[get_current_active_user] = lambda: teacher_user
+    with patch(
+        "app.routers.adaptive_quiz.assignment_service.get_report",
+        return_value={
+            "assignment_id": aid,
+            "class_id": cid,
+            "title": "Midterm CAT",
+            "skill_area": "mixed",
+            "status": "active",
+            "due_at": None,
+            "total_students": 1,
+            "completed_count": 1,
+            "completion_rate": 1.0,
+            "band_distribution": [{"band": "6.5", "count": 1}],
+            "students": [],
+        },
+    ):
+        res_rep = client.get(f"/adaptive-quiz/assignments/{aid}/report")
+        assert res_rep.status_code == 200
+        assert res_rep.json()["data"]["completion_rate"] == 1.0
