@@ -113,9 +113,9 @@ class FinishSessionResponse(BaseModel):
     id: UUID
     status: str
     purpose: str = "practice"
-    theta_final: float
-    se_final: float
-    estimated_band: float
+    theta_final: Optional[float] = None
+    se_final: Optional[float] = None
+    estimated_band: Optional[float] = None
     items_administered: int
     stop_reason: str
     started_at: datetime
@@ -345,3 +345,18 @@ class AssignmentReportResponse(BaseModel):
     completion_rate: float
     band_distribution: List[AssignmentBandBucket]
     students: List[AssignmentStudentReportRow]
+
+
+class AssignPlacementRequest(BaseModel):
+    assigned: bool = True
+    note: Optional[str] = Field(None, max_length=300)
+
+
+class AssignPlacementResponse(BaseModel):
+    student_id: UUID
+    student_email: str
+    student_name: str
+    placement_test_assigned: bool
+    assigned_at: Optional[str] = None
+    assigned_by: Optional[str] = None
+    note: Optional[str] = None

@@ -39,6 +39,8 @@ from app.dependencies import (
 from app.models.user import User, UserRole
 from app.schemas.adaptive_quiz.adaptive_quiz import (
     AdaptiveSessionResponse,
+    AssignPlacementRequest,
+    AssignPlacementResponse,
     AssignmentReportResponse,
     AssignmentResponse,
     CalibrationStatsResponse,
@@ -80,6 +82,9 @@ _require_student_or_guest = require_any_role(
 )
 _require_staff_or_admin = require_any_role(
     UserRole.TEACHER, UserRole.TA, UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN
+)
+_require_admin_office = require_any_role(
+    UserRole.OFFICE_ADMIN, UserRole.CENTER_ADMIN, UserRole.SYSTEM_ADMIN
 )
 _require_system_admin = require_role(UserRole.SYSTEM_ADMIN)
 
@@ -612,3 +617,51 @@ def trigger_batch_calibrate(
 ):
     min_resp = payload.min_responses if payload else 50
     return calibration_service.trigger_batch_calibration(db=db, min_responses=min_resp)
+
+
+# ---------------------------------------------------------------------------
+# 11. Assign / Revoke Placement Test (Admin / Office Admin)
+# ---------------------------------------------------------------------------
+@router.post(
+    "/admin/students/{student_id}/assign-placement",
+    response_model=AssignPlacementResponse,
+    summary="Admin/Office assigns or revokes placement test eligibility for a student",
+)
+async def assign_placement_test(
+    student_id: UUID,
+    payload: AssignPlacementRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_admin_office),
+):
+    result = quiz_service.assign_placement_test(
+        db=db,
+        admin_user=current_user,
+        student_id=student_id,
+        assigned=payload.assigned,
+        note=payload.note,
+    )
+    if payload.assigned:
+        try:
+            from app.models.notification import NotificationPriority, NotificationType
+            from app.schemas.system.notification import NotificationCreate
+            from app.services.system.notification_service import notification_service
+
+            content = (
+                "Phòng học vụ đã mở quyền làm bài Kiểm tra xếp lớp IELTS thích ứng cho bạn. "
+                "Hãy vào làm bài để nhận lộ trình học phù hợp."
+            )
+            if payload.note and payload.note.strip():
+                content = f"{content} Ghi chú: {payload.note.strip()}"
+            noti = NotificationCreate(
+                user_id=student_id,
+                title="Bạn được chỉ định làm Kiểm Tra Xếp Lớp Đầu Vào",
+                content=content,
+                notification_type=NotificationType.SYSTEM_ALERT,
+                priority=NotificationPriority.NORMAL,
+                action_url="/student/placement-test",
+                data={"placement_test_assigned": True},
+            )
+            await notification_service.send_notification(db=db, noti_info=noti)
+        except Exception:
+            pass
+    return result

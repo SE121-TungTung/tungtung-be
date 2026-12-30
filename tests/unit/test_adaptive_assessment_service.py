@@ -669,3 +669,109 @@ class TestAssessmentAssignmentService:
 
         items, total = svc.list_user_sessions(MagicMock(), student)
         assert total == 1 and len(items) == 1
+
+    def test_finish_session_with_zero_responses_marks_expired_without_band(self):
+        svc = AdaptiveQuizService()
+        student = _make_user(UserRole.STUDENT)
+        session = AdaptiveQuizSession(
+            id=uuid4(),
+            user_id=student.id,
+            skill_area="mixed",
+            purpose="placement",
+            theta_current=0.0,
+            se_current=1.0,
+            items_administered=0,
+            max_items=20,
+            status="in_progress",
+            theta_history=[],
+            started_at=datetime.now(timezone.utc),
+        )
+        svc.session_repo.get_by_id = MagicMock(return_value=session)
+        svc.response_repo.list_by_session = MagicMock(return_value=[])
+        db = MagicMock()
+
+        with (
+            patch("app.services.streak.streak_service.streak_service.record_activity") as streak_mock,
+            patch("app.services.roadmap.roadmap_service.roadmap_service.record_learning_event") as roadmap_mock,
+        ):
+            res = svc.finish_session(db, student, session.id)
+
+        assert res["status"] == "expired"
+        assert res["stop_reason"] == "no_responses"
+        assert res["estimated_band"] is None
+        assert res["theta_final"] is None
+        assert res["se_final"] is None
+        assert res["report"]["insufficient_data"] is True
+        streak_mock.assert_not_called()
+        roadmap_mock.assert_not_called()
+
+    def test_complete_placement_auto_resets_assignment_flag(self):
+        svc = AdaptiveQuizService()
+        student = _make_user(UserRole.STUDENT)
+        student.preferences = {"placement_test_assigned": True, "require_placement_test": True, "target_band": 7.0}
+        session = AdaptiveQuizSession(
+            id=uuid4(),
+            user_id=student.id,
+            skill_area="mixed",
+            purpose="placement",
+            theta_current=0.5,
+            se_current=0.25,
+            items_administered=1,
+            max_items=20,
+            status="in_progress",
+            theta_history=[{"item_position": 1, "skill_area": "reading"}],
+            started_at=datetime.now(timezone.utc),
+        )
+        q = _make_question()
+        resp = AdaptiveQuizResponse(
+            id=uuid4(), session_id=session.id, question_id=q.id, item_position=1,
+            irt_a_used=1.2, irt_b_used=0.3, irt_c_used=0.25, is_correct=True, time_spent_seconds=12,
+        )
+        resp.question = q
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = student
+        svc.response_repo.list_by_session = MagicMock(return_value=[resp])
+
+        with patch("app.services.ai.recommendation_service.recommendation_service.get_suggested_course", return_value=None):
+            svc._complete_session(db, session, "se_threshold")
+
+        assert student.preferences["placement_test_assigned"] is False
+        assert "require_placement_test" not in student.preferences
+        assert student.preferences["target_band"] == 7.0
+        assert "last_placement_completed_at" in student.preferences
+
+    def test_assign_placement_test_assign_revoke_and_errors(self):
+        svc = AdaptiveQuizService()
+        admin = _make_user(UserRole.OFFICE_ADMIN)
+        student = _make_user(UserRole.STUDENT)
+        student.preferences = {"target_band": 6.5}
+        teacher = _make_user(UserRole.TEACHER)
+        db = MagicMock()
+
+        # Assign True
+        db.query.return_value.filter.return_value.first.return_value = student
+        res_on = svc.assign_placement_test(db, admin, student.id, assigned=True, note="Kiểm tra lại đầu kỳ")
+        assert res_on["placement_test_assigned"] is True
+        assert res_on["note"] == "Kiểm tra lại đầu kỳ"
+        assert student.preferences["placement_test_assigned"] is True
+        assert student.preferences["target_band"] == 6.5
+
+        # Revoke False
+        res_off = svc.assign_placement_test(db, admin, student.id, assigned=False)
+        assert res_off["placement_test_assigned"] is False
+        assert student.preferences["placement_test_assigned"] is False
+        assert student.preferences["target_band"] == 6.5
+
+        # Non-student role -> 400
+        db.query.return_value.filter.return_value.first.return_value = teacher
+        with pytest.raises(APIException) as exc_role:
+            svc.assign_placement_test(db, admin, teacher.id, assigned=True)
+        assert exc_role.value.status_code == 400
+        assert exc_role.value.code == "INVALID_STUDENT_ROLE"
+
+        # Missing user -> 404
+        db.query.return_value.filter.return_value.first.return_value = None
+        with pytest.raises(APIException) as exc_404:
+            svc.assign_placement_test(db, admin, uuid4(), assigned=True)
+        assert exc_404.value.status_code == 404
+        assert exc_404.value.code == "USER_NOT_FOUND"

@@ -314,3 +314,47 @@ def test_assignment_endpoints_rbac_and_flow(mock_db_session):
         res_rep = client.get(f"/adaptive-quiz/assignments/{aid}/report")
         assert res_rep.status_code == 200
         assert res_rep.json()["data"]["completion_rate"] == 1.0
+
+
+def test_assign_placement_endpoint_rbac_and_notification():
+    from unittest.mock import AsyncMock, patch
+
+    office_admin = create_mock_user(UserRole.OFFICE_ADMIN)
+    sid = student_user.id
+
+    # Student forbidden
+    app.dependency_overrides[get_current_active_user] = lambda: student_user
+    res_forbidden = client.post(
+        f"/adaptive-quiz/admin/students/{sid}/assign-placement",
+        json={"assigned": True},
+    )
+    assert res_forbidden.status_code == 403
+
+    # Office admin allowed + sends notification
+    app.dependency_overrides[get_current_active_user] = lambda: office_admin
+    with (
+        patch(
+            "app.routers.adaptive_quiz.quiz_service.assign_placement_test",
+            return_value={
+                "student_id": sid,
+                "student_email": "student@test.com",
+                "student_name": "Test Student",
+                "placement_test_assigned": True,
+                "assigned_at": "2026-12-30T08:00:00+00:00",
+                "assigned_by": str(office_admin.id),
+                "note": "Re-test",
+            },
+        ),
+        patch(
+            "app.services.system.notification_service.notification_service.send_notification",
+            new_callable=AsyncMock,
+            return_value=MagicMock(),
+        ) as noti_mock,
+    ):
+        res_ok = client.post(
+            f"/adaptive-quiz/admin/students/{sid}/assign-placement",
+            json={"assigned": True, "note": "Re-test"},
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["data"]["placement_test_assigned"] is True
+        noti_mock.assert_awaited_once()
