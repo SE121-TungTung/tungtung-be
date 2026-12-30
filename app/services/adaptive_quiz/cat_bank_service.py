@@ -226,6 +226,20 @@ def validate_cat_item_dict(item: Dict[str, Any]) -> List[str]:
             flags.append("MISSING_AUDIO")
         elif not audio_url:
             flags.append("MISSING_AUDIO")
+        if transcript and re.search(r"_{2,}", transcript):
+            flags.append("TRANSCRIPT_CONTAINS_BLANK")
+
+    if qtype in (
+        QuestionType.SENTENCE_COMPLETION.value,
+        QuestionType.NOTE_COMPLETION.value,
+        QuestionType.SUMMARY_COMPLETION.value,
+    ):
+        if qtext and not re.search(r"_{3,}|\{\{.*?\}\}|\[_{2,}\]", qtext):
+            flags.append("COMPLETION_MISSING_BLANK")
+        if correct and len(correct) >= 3 and qtext:
+            stem_no_paren = re.sub(r"\([^)]*\)\s*\.?\s*$", "", qtext)
+            if re.search(r"\b" + re.escape(correct) + r"\b", stem_no_paren, re.IGNORECASE):
+                flags.append("ANSWER_LEAKED_IN_QUESTION")
 
     return flags
 
@@ -262,8 +276,315 @@ def serialize_question_irt(q: QuestionBank) -> Dict[str, Any]:
     }
 
 
-async def synthesize_tts_mp3(text: str, voice: str = DEFAULT_TTS_VOICE) -> bytes:
-    """Generate MP3 audio bytes from English script via edge-tts."""
+FEMALE_VOICES: List[str] = [
+    "en-GB-SoniaNeural",
+    "en-AU-NatashaNeural",
+    "en-US-JennyNeural",
+]
+
+MALE_VOICES: List[str] = [
+    "en-GB-RyanNeural",
+    "en-AU-WilliamNeural",
+    "en-US-GuyNeural",
+]
+
+_NON_SPEAKER_LABELS = {
+    "note",
+    "notes",
+    "tip",
+    "tips",
+    "example",
+    "important",
+    "warning",
+    "summary",
+    "time",
+    "date",
+    "location",
+    "place",
+    "venue",
+    "price",
+    "cost",
+    "fee",
+    "topic",
+    "title",
+    "subject",
+    "part",
+    "section",
+    "question",
+    "answer",
+    "recording",
+    "task",
+    "item",
+    "step",
+    "remember",
+    "reminder",
+}
+
+_FEMALE_SPEAKER_HINTS = {
+    "elena",
+    "sarah",
+    "lisa",
+    "anna",
+    "emma",
+    "maria",
+    "claire",
+    "kate",
+    "rachel",
+    "sophia",
+    "woman",
+    "lady",
+    "girl",
+    "mother",
+    "mom",
+    "sister",
+    "wife",
+    "ms",
+    "mrs",
+    "receptionist",
+    "nurse",
+    "librarian",
+}
+
+_MALE_SPEAKER_HINTS = {
+    "mark",
+    "david",
+    "john",
+    "michael",
+    "peter",
+    "tom",
+    "ben",
+    "alex",
+    "james",
+    "robert",
+    "paul",
+    "man",
+    "boy",
+    "father",
+    "dad",
+    "brother",
+    "husband",
+    "mr",
+}
+
+# Match speaker turn label at start of string/newline OR after sentence-ending punctuation.
+# Supports multi-word roles like "Staff member:", "Housing Officer:", "Maintenance Staff:".
+_SPEAKER_TURN_RE = re.compile(
+    r"(?:(?<=^)|(?<=\n)|(?<=[.?!])\s+)"
+    r"([A-Z][A-Za-z]+(?:\s+[A-Za-z]+){0,2}):\s+"
+)
+
+
+def _is_valid_speaker_label(label: str) -> bool:
+    clean = " ".join((label or "").strip().split())
+    if not clean or len(clean) > 28:
+        return False
+    first_word = clean.split()[0].lower()
+    if first_word in _NON_SPEAKER_LABELS:
+        return False
+    if clean.lower() in _NON_SPEAKER_LABELS:
+        return False
+    if re.search(r"\d", clean):
+        return False
+    return True
+
+
+def parse_dialogue_turns(transcript: str) -> List[Tuple[str, str]]:
+    """
+    Parse a Listening transcript into ordered (speaker_label, utterance_text) turns.
+
+    - Strips speaker labels so TTS never reads "Receptionist:" / "Professor:" aloud.
+    - Assigns an unlabeled opening line before the first explicit speaker label to "Speaker 1".
+    - Returns a single clean turn for monologues.
+    """
+    text = (transcript or "").strip()
+    if not text:
+        return []
+
+    matches = [
+        m
+        for m in _SPEAKER_TURN_RE.finditer(text)
+        if _is_valid_speaker_label(m.group(1))
+    ]
+    if not matches:
+        return [("Narrator", text)]
+
+    turns: List[Tuple[str, str]] = []
+    first_start = matches[0].start()
+    opening = text[:first_start].strip()
+    if opening:
+        # Opening line before first explicit speaker label belongs to a distinct speaker.
+        first_label = matches[0].group(1).strip().lower()
+        opening_speaker = "Speaker 1" if first_label != "speaker 1" else "Speaker 0"
+        turns.append((opening_speaker, opening))
+
+    for idx, match in enumerate(matches):
+        speaker = " ".join(match.group(1).strip().split())
+        utter_start = match.end()
+        utter_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        utterance = text[utter_start:utter_end].strip()
+        if utterance:
+            turns.append((speaker, utterance))
+
+    return turns or [("Narrator", text)]
+
+
+def _infer_speaker_gender(speaker: str) -> Optional[str]:
+    tokens = {t.lower() for t in re.split(r"[^A-Za-z]+", speaker) if t}
+    if tokens & _FEMALE_SPEAKER_HINTS:
+        return "female"
+    if tokens & _MALE_SPEAKER_HINTS:
+        return "male"
+    return None
+
+
+def assign_speaker_voices(
+    speakers: List[str],
+    primary_voice: str = DEFAULT_TTS_VOICE,
+) -> Dict[str, str]:
+    """Assign distinct contrasting voices to speakers in a dialogue."""
+    unique: List[str] = []
+    seen_low = set()
+    for sp in speakers:
+        low = sp.strip().lower()
+        if low and low not in seen_low:
+            seen_low.add(low)
+            unique.append(sp.strip())
+
+    if not unique:
+        return {}
+    if len(unique) == 1:
+        return {unique[0]: primary_voice or DEFAULT_TTS_VOICE}
+
+    chosen_primary = primary_voice if (primary_voice in FEMALE_VOICES or primary_voice in MALE_VOICES) else DEFAULT_TTS_VOICE
+    primary_gender = "female" if chosen_primary in FEMALE_VOICES else "male"
+
+    female_pool = [chosen_primary] + [v for v in FEMALE_VOICES if v != chosen_primary] if primary_gender == "female" else list(FEMALE_VOICES)
+    male_pool = [chosen_primary] + [v for v in MALE_VOICES if v != chosen_primary] if primary_gender == "male" else list(MALE_VOICES)
+
+    assignment: Dict[str, str] = {}
+    used_voices = set()
+    f_idx = 0
+    m_idx = 0
+    next_gender = primary_gender
+
+    def _next_voice(gender: str) -> str:
+        nonlocal f_idx, m_idx
+        pool = female_pool if gender == "female" else male_pool
+        idx = f_idx if gender == "female" else m_idx
+        for _ in range(len(pool)):
+            candidate = pool[idx % len(pool)]
+            idx += 1
+            if candidate not in used_voices:
+                if gender == "female":
+                    f_idx = idx
+                else:
+                    m_idx = idx
+                used_voices.add(candidate)
+                return candidate
+        candidate = pool[idx % len(pool)]
+        if gender == "female":
+            f_idx = idx + 1
+        else:
+            m_idx = idx + 1
+        return candidate
+
+    for sp in unique:
+        inferred = _infer_speaker_gender(sp)
+        if inferred:
+            voice = _next_voice(inferred)
+            next_gender = "male" if inferred == "female" else "female"
+        else:
+            voice = _next_voice(next_gender)
+            next_gender = "male" if next_gender == "female" else "female"
+        assignment[sp] = voice
+
+    return assignment
+
+
+def _concat_mp3_segments_with_silence(segments: List[bytes], silence_ms: int = 320) -> bytes:
+    """Concatenate MP3 segments with a brief pause using ffmpeg when available, else silent MP3 frames."""
+    if len(segments) == 1:
+        return segments[0]
+
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            silence_path = tmp / "silence.mp3"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"anullsrc=r=24000:cl=mono",
+                    "-t",
+                    f"{silence_ms / 1000.0:.3f}",
+                    "-q:a",
+                    "9",
+                    "-c:a",
+                    "libmp3lame",
+                    str(silence_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            list_lines: List[str] = []
+            for idx, seg in enumerate(segments):
+                seg_path = tmp / f"seg_{idx}.mp3"
+                seg_path.write_bytes(seg)
+                list_lines.append(f"file '{seg_path.as_posix()}'")
+                if idx < len(segments) - 1:
+                    list_lines.append(f"file '{silence_path.as_posix()}'")
+            concat_list = tmp / "concat.txt"
+            concat_list.write_text("\n".join(list_lines), encoding="utf-8")
+            out_path = tmp / "out.mp3"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list),
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "48k",
+                    "-ar",
+                    "24000",
+                    "-ac",
+                    "1",
+                    str(out_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            return out_path.read_bytes()
+
+    # Pure-Python fallback: MPEG-2 Layer 3, 24kHz, 48kbps, mono silent frame (144 bytes = 24ms)
+    silent_frame = b"\xff\xf3\x64\xc4" + (b"\x00" * 140)
+    frame_count = max(1, round(silence_ms / 24))
+    gap = silent_frame * frame_count
+    out = bytearray()
+    for idx, seg in enumerate(segments):
+        out.extend(seg)
+        if idx < len(segments) - 1:
+            out.extend(gap)
+    return bytes(out)
+
+
+async def _synthesize_single_edge_tts(text: str, voice: str) -> bytes:
     import edge_tts
 
     communicate = edge_tts.Communicate(text=text.strip(), voice=voice)
@@ -278,6 +599,29 @@ async def synthesize_tts_mp3(text: str, voice: str = DEFAULT_TTS_VOICE) -> bytes
             message="Không thể sinh dữ liệu âm thanh từ transcript",
         )
     return bytes(buffer)
+
+
+async def synthesize_tts_mp3(text: str, voice: str = DEFAULT_TTS_VOICE) -> bytes:
+    """Generate MP3 audio bytes from English script via edge-tts, using distinct voices for dialogues."""
+    turns = parse_dialogue_turns(text)
+    if not turns:
+        raise APIException(
+            status_code=400,
+            code="MISSING_TRANSCRIPT",
+            message="Vui lòng nhập nội dung transcript trước khi sinh audio TTS",
+        )
+
+    distinct_speakers = list(dict.fromkeys(sp for sp, _ in turns))
+    if len(distinct_speakers) <= 1:
+        clean_script = " ".join(utter for _, utter in turns)
+        return await _synthesize_single_edge_tts(clean_script, voice or DEFAULT_TTS_VOICE)
+
+    voice_map = assign_speaker_voices(distinct_speakers, primary_voice=voice or DEFAULT_TTS_VOICE)
+    segments: List[bytes] = []
+    for sp, utter in turns:
+        seg_bytes = await _synthesize_single_edge_tts(utter, voice_map[sp])
+        segments.append(seg_bytes)
+    return _concat_mp3_segments_with_silence(segments, silence_ms=320)
 
 
 class CATBankService:

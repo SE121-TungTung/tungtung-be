@@ -16,8 +16,10 @@ from app.models.test import ContentStatus, DifficultyLevel, QuestionBank, Questi
 from app.models.user import UserRole, UserStatus
 from app.services.adaptive_quiz.cat_bank_service import (
     CATBankService,
+    assign_speaker_voices,
     infer_initial_irt,
     normalize_cat_options,
+    parse_dialogue_turns,
     validate_cat_item_dict,
 )
 from app.services.adaptive_quiz.cat_import_service import (
@@ -120,6 +122,59 @@ class TestCATBankValidationAndHelpers:
             "transcript": "Let us meet at noon near the gate.",
         }
         assert validate_cat_item_dict(listening_no_audio) == ["MISSING_AUDIO"]
+
+        bad_blank_tr = {
+            **listening_no_audio,
+            "audio_url": "https://res.cloudinary.com/demo/video/upload/test.mp3",
+            "transcript": "Return equipment by _______.",
+        }
+        assert "TRANSCRIPT_CONTAINS_BLANK" in validate_cat_item_dict(bad_blank_tr)
+
+        missing_blank_comp = {
+            "title": "No Blank",
+            "skill_area": "vocabulary",
+            "question_type": "sentence_completion",
+            "question_text": "Users can easily download course materials. (download)",
+            "correct_answer": "download",
+        }
+        comp_flags = validate_cat_item_dict(missing_blank_comp)
+        assert "COMPLETION_MISSING_BLANK" in comp_flags
+        assert "ANSWER_LEAKED_IN_QUESTION" in comp_flags
+
+    def test_parse_dialogue_turns_and_distinct_voices(self):
+        # 1. Standard 2-speaker dialogue
+        turns = parse_dialogue_turns(
+            "Professor: Come in, Mark. How is your draft? Mark: Pretty good, thanks."
+        )
+        assert turns == [
+            ("Professor", "Come in, Mark. How is your draft?"),
+            ("Mark", "Pretty good, thanks."),
+        ]
+
+        # 2. Unlabeled opening utterance + explicit speaker B
+        turns_open = parse_dialogue_turns(
+            "Hello, maintenance office. How can I help you?\n"
+            "Student: My Wi-Fi is broken.\n"
+            "Maintenance Staff: We will fix it today."
+        )
+        assert len(turns_open) == 3
+        assert turns_open[0][0] == "Speaker 1"
+        assert turns_open[1][0] == "Student"
+        assert turns_open[2][0] == "Maintenance Staff"
+
+        # 3. Multi-word lowercase second word label
+        turns_multi = parse_dialogue_turns(
+            "Resident: Where is the laundry? Staff member: On the ground floor."
+        )
+        assert [sp for sp, _ in turns_multi] == ["Resident", "Staff member"]
+
+        # 4. Monologue with single label strips the label
+        turns_mono = parse_dialogue_turns("Advisor: Good morning everyone. Please take a seat.")
+        assert turns_mono == [("Advisor", "Good morning everyone. Please take a seat.")]
+
+        # 5. Distinct contrasting voices for 2-speaker dialogue
+        voices = assign_speaker_voices(["Professor", "Mark"], primary_voice="en-GB-SoniaNeural")
+        assert len(set(voices.values())) == 2
 
 
 class TestCATBankService:
