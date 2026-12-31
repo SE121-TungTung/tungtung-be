@@ -7,10 +7,12 @@ Doc reference (2.4.1):
 - Phát hành biên lai/hóa đơn cho mỗi giao dịch
 - Học viên đóng toàn bộ một lần khi enrollment (không chia thanh toán)
 """
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from typing import List, Tuple, Optional
 from uuid import UUID
 from datetime import datetime, timezone
+import logging
 from fastapi import HTTPException
 
 from app.models.finance import (
@@ -18,17 +20,71 @@ from app.models.finance import (
     Payment, PaymentGateway, PaymentStatus,
     WalletTransaction, TransactionType, WalletRefType, WalletTxStatus,
 )
+from app.models.lead import Lead, LeadStatus
+from app.models.notification import NotificationPriority, NotificationType
 from app.models.user import User, UserRole
 from app.models.academic import ClassEnrollment, PaymentStatus as AcademicPaymentStatus
 from app.schemas.finance.payment import PaymentCreate, PaymentResponse, ReceiptResponse
+from app.schemas.system.notification import NotificationCreate
+from app.services.system.notification_service import notification_service
 from app.core.metrics import record_payment_event
 from app.services.infra.supabase_storage import (
     SupabaseObjectNotFoundError,
     supabase_storage,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class PaymentService:
+
+    def _promote_guest_student_if_needed(
+        self, db: Session, student: Optional[User]
+    ) -> bool:
+        """Upgrade guest_student -> student on successful tuition payment and convert open leads."""
+        if student is None or getattr(student, "role", None) != UserRole.GUEST_STUDENT:
+            return False
+
+        student.role = UserRole.STUDENT
+        try:
+            email_lower = (getattr(student, "email", None) or "").strip().lower()
+            conditions = [Lead.user_id == student.id]
+            if email_lower:
+                conditions.append(func.lower(Lead.email) == email_lower)
+            open_leads = (
+                db.query(Lead)
+                .filter(
+                    Lead.deleted_at.is_(None),
+                    Lead.status.in_([LeadStatus.NEW, LeadStatus.CONTACTED]),
+                    or_(*conditions),
+                )
+                .all()
+            )
+            for lead in open_leads:
+                lead.status = LeadStatus.CONVERTED
+                if not getattr(lead, "user_id", None):
+                    lead.user_id = student.id
+        except Exception as exc:
+            logger.warning("Failed converting leads for upgraded student %s: %s", student.id, exc)
+        return True
+
+    def _notify_student_upgraded(self, db: Session, user_id: UUID) -> None:
+        try:
+            noti = NotificationCreate(
+                user_id=user_id,
+                title="Chào mừng Học viên chính thức!",
+                content=(
+                    "Thanh toán học phí đã hoàn tất. Tài khoản của bạn đã được nâng cấp "
+                    "thành Học viên chính thức và mở khóa toàn bộ lớp học, lộ trình và hạn mức."
+                ),
+                priority=NotificationPriority.NORMAL,
+                notification_type=NotificationType.SYSTEM_ALERT,
+                channels=["in_app"],
+                action_url="/dashboard",
+            )
+            notification_service.send_notification_sync(db, noti)
+        except Exception as exc:
+            logger.warning("Failed sending upgrade welcome notification: %s", exc)
 
     def process_payment(
         self,
@@ -127,8 +183,12 @@ class PaymentService:
                 enrollment.payment_status = AcademicPaymentStatus.PAID
                 enrollment.fee_paid = invoice.final_amount
 
+            promoted = self._promote_guest_student_if_needed(db, student)
+
             db.commit()
             db.refresh(payment)
+            if promoted:
+                self._notify_student_upgraded(db, student_id)
             record_payment_event(payload.gateway.value, "checkout", "success", float(payload.amount))
 
             resp = self._to_response(payment)
@@ -186,6 +246,8 @@ class PaymentService:
 
         # 3. Cập nhật payment
         payment.gateway_webhook_payload = parsed
+        promoted = False
+        upgraded_user_id: Optional[UUID] = None
         if success:
             payment.status = PaymentStatus.SUCCESS
             payment.paid_at = datetime.now(timezone.utc)
@@ -202,11 +264,23 @@ class PaymentService:
                 if enrollment:
                     enrollment.payment_status = AcademicPaymentStatus.PAID
                     enrollment.fee_paid = invoice.final_amount
+
+                payer = (
+                    db.query(User)
+                    .filter(User.id == invoice.student_id)
+                    .with_for_update()
+                    .first()
+                )
+                if self._promote_guest_student_if_needed(db, payer):
+                    promoted = True
+                    upgraded_user_id = payer.id
                     
         else:
             payment.status = PaymentStatus.FAILED
 
         db.commit()
+        if promoted and upgraded_user_id is not None:
+            self._notify_student_upgraded(db, upgraded_user_id)
         record_payment_event(
             gateway.value,
             "webhook",
@@ -291,7 +365,7 @@ class PaymentService:
 
         # Authorization
         if (
-            current_user.role == UserRole.STUDENT
+            current_user.role in (UserRole.STUDENT, UserRole.GUEST_STUDENT, UserRole.GUEST)
             and payment.student_id != current_user.id
         ):
             raise HTTPException(status_code=403, detail="Bạn không có quyền lấy biên lai này")
@@ -340,8 +414,8 @@ class PaymentService:
         """
         query = db.query(Payment)
 
-        # Student bắt buộc chỉ xem của mình
-        if current_user.role == UserRole.STUDENT:
+        # Student / guest_student bắt buộc chỉ xem của mình
+        if current_user.role in (UserRole.STUDENT, UserRole.GUEST_STUDENT, UserRole.GUEST):
             query = query.filter(Payment.student_id == current_user.id)
         elif student_id:
             query = query.filter(Payment.student_id == student_id)

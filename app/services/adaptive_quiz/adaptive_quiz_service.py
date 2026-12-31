@@ -156,6 +156,14 @@ class AdaptiveQuizService:
             if existing_assigned:
                 return existing_assigned
 
+        # Idempotency for practice / checkpoint sessions (checked before daily limit so in-progress sessions can resume)
+        if normalized_purpose != AdaptiveSessionPurpose.PLACEMENT.value and assignment_id is None:
+            active_session = self.session_repo.get_active_session(
+                db, current_user.id, normalized_skill, purpose=normalized_purpose
+            )
+            if active_session:
+                return active_session
+
         # Daily adaptive quiz session limit (bypassed for teacher-assigned progress checks)
         is_assigned_check = (
             bypass_daily_limit
@@ -171,7 +179,16 @@ class AdaptiveQuizService:
             daily_limit = ADAPTIVE_QUIZ_DAILY_LIMIT_BY_ROLE.get(role_key, 10)
             today_count = self.session_repo.count_today_sessions(db, current_user.id)
             if isinstance(today_count, int) and today_count >= daily_limit:
-                if role_key in (UserRole.GUEST, UserRole.GUEST_STUDENT):
+                if role_key == UserRole.GUEST_STUDENT:
+                    raise APIException(
+                        status_code=429,
+                        code="GUEST_SESSION_LIMIT_EXCEEDED",
+                        message=(
+                            f"Tài khoản miễn phí chỉ được làm tối đa {daily_limit} bài đánh giá thích ứng mỗi ngày. "
+                            "Nâng cấp khóa học chính thức để mở khóa thêm lượt hoặc quay lại vào ngày mai."
+                        ),
+                    )
+                if role_key == UserRole.GUEST:
                     raise APIException(
                         status_code=429,
                         code="GUEST_SESSION_LIMIT_EXCEEDED",
@@ -188,14 +205,6 @@ class AdaptiveQuizService:
                         "Vui lòng thử lại vào ngày mai."
                     ),
                 )
-
-        # Idempotency for practice / checkpoint sessions
-        if normalized_purpose != AdaptiveSessionPurpose.PLACEMENT.value and assignment_id is None:
-            active_session = self.session_repo.get_active_session(
-                db, current_user.id, normalized_skill, purpose=normalized_purpose
-            )
-            if active_session:
-                return active_session
 
         # Estimate theta_0 from previous completed sessions in this skill area
         previous_sessions, _ = self.session_repo.list_by_user(
