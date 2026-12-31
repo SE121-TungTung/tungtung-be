@@ -17,6 +17,7 @@ class ClassEnrollmentResponse(BaseModel):
     class_name: Optional[str] = None
     student_id: UUID
     student_name: Optional[str] = None
+    student_email: Optional[str] = None
     enrollment_date: Optional[datetime] = None
     fee_paid: Optional[Decimal] = None
     payment_status: Optional[str] = None
@@ -38,7 +39,24 @@ class SelfEnrollmentCreate(BaseModel):
 
 class SelfEnrollmentResponse(BaseModel):
     enrollment: ClassEnrollmentResponse
+    invoice_id: Optional[UUID] = None
+    final_amount: Decimal
+    due_date: Optional[datetime] = None
+    status: str = "pending_approval"
+    payment_status: str = "pending"
+
+
+class EnrollmentApproveRequest(BaseModel):
+    discount_amount: Optional[Decimal] = None
+    notes: Optional[str] = None
+
+
+class EnrollmentApproveResponse(BaseModel):
+    enrollment: ClassEnrollmentResponse
     invoice_id: UUID
     final_amount: Decimal
     due_date: Optional[datetime] = None
-    payment_status: str = "pending"
+
+
+class EnrollmentRejectRequest(BaseModel):
+    reason: Optional[str] = None

@@ -64,11 +64,13 @@ class PaymentStatus(enum.Enum):
     OVERDUE = "overdue"
 
 class EnrollmentStatus(enum.Enum):
+    PENDING_APPROVAL = "pending_approval"
     ACTIVE = "active"
     COMPLETED = "completed"
     DROPPED = "dropped"
     SUSPENDED = "suspended"
     TRANSFERRED = "transferred"
+    REJECTED = "rejected"
 
 # --- MODELS ---
 

@@ -27,6 +27,9 @@ from app.models.user import User, UserRole, UserStatus
 from app.schemas.base_schema import ApiResponse, PaginationResponse, PaginationMetadata
 from app.schemas.academic.enrollment import (
     ClassEnrollmentResponse,
+    EnrollmentApproveRequest,
+    EnrollmentApproveResponse,
+    EnrollmentRejectRequest,
     SelfEnrollmentCreate,
     SelfEnrollmentResponse,
 )
@@ -69,12 +72,13 @@ def _enrich_enrollment(db: Session, enrollment: ClassEnrollment) -> ClassEnrollm
     """Attach student_name and class_name to an enrollment record."""
     data = ClassEnrollmentResponse.model_validate(enrollment)
 
-    # Get student name
-    student = db.query(User.first_name, User.last_name).filter(
+    # Get student name and email
+    student = db.query(User.first_name, User.last_name, User.email).filter(
         User.id == enrollment.student_id
     ).first()
     if student:
-        data.student_name = f"{student.last_name} {student.first_name}"
+        data.student_name = f"{student.last_name} {student.first_name}".strip()
+        data.student_email = student.email
 
     # Get class name
     cls = db.query(Class.name).filter(Class.id == enrollment.class_id).first()
@@ -124,14 +128,16 @@ def _create_enrollment_and_invoice(
     if not student_obj:
         raise HTTPException(status_code=404, detail="Không tìm thấy học sinh")
 
-    # 5. Check if already enrolled (active/completed/etc., ignoring dropped)
+    # 5. Check if already enrolled (active/pending_approval/completed/etc., ignoring dropped/rejected)
     existing = (
         db.query(ClassEnrollment)
         .filter(
             ClassEnrollment.class_id == class_id,
             ClassEnrollment.student_id == student_id,
             ClassEnrollment.deleted_at.is_(None),
-            ClassEnrollment.status != EnrollmentStatus.DROPPED,
+            ClassEnrollment.status.notin_(
+                [EnrollmentStatus.DROPPED, EnrollmentStatus.REJECTED]
+            ),
         )
         .first()
     )
@@ -189,7 +195,6 @@ def _notify_admins_self_enrollment(
     db: Session,
     learner: User,
     class_obj: Class,
-    invoice: Invoice,
 ) -> None:
     try:
         admins = (
@@ -208,19 +213,41 @@ def _notify_admins_self_enrollment(
         for admin in admins:
             noti = NotificationCreate(
                 user_id=admin.id,
-                title="Học viên mới tự ghi danh lớp học",
+                title="Yêu cầu ghi danh chờ duyệt",
                 content=(
-                    f"{learner_name} đã tự ghi danh lớp {class_obj.name}. "
-                    f"Hóa đơn chờ thanh toán: {invoice.final_amount:,.0f} VND."
+                    f"{learner_name} vừa gửi yêu cầu ghi danh lớp {class_obj.name}. "
+                    "Vui lòng duyệt yêu cầu để phát hành hóa đơn học phí."
                 ),
                 priority=NotificationPriority.NORMAL,
                 notification_type=NotificationType.SYSTEM_ALERT,
                 channels=["in_app"],
-                action_url="/admin/finance/invoices",
+                action_url="/admin/leads",
             )
             notification_service.send_notification_sync(db, noti)
     except Exception as exc:
         logger.warning("Failed sending self-enrollment admin notification: %s", exc)
+
+
+def _notify_learner_enrollment_decision(
+    db: Session,
+    student_id: UUID,
+    title: str,
+    content: str,
+    action_url: str,
+) -> None:
+    try:
+        noti = NotificationCreate(
+            user_id=student_id,
+            title=title,
+            content=content,
+            priority=NotificationPriority.NORMAL,
+            notification_type=NotificationType.SYSTEM_ALERT,
+            channels=["in_app"],
+            action_url=action_url,
+        )
+        notification_service.send_notification_sync(db, noti)
+    except Exception as exc:
+        logger.warning("Failed sending learner enrollment decision notification: %s", exc)
 
 
 @router.get(
@@ -250,7 +277,7 @@ async def list_my_enrollments(
     "/classenrollments/self-enroll",
     response_model=ApiResponse[SelfEnrollmentResponse],
     status_code=201,
-    summary="Learner self-enrolls into an OPEN class and generates pending invoice",
+    summary="Learner submits a pending enrollment request (awaiting admin approval before invoice)",
     tags=["Class Enrollment"],
 )
 async def self_enroll_class(
@@ -277,32 +304,253 @@ async def self_enroll_class(
                 code="PLACEMENT_REQUIRED",
                 message=(
                     "Vui lòng hoàn thành bài kiểm tra xếp lớp đầu vào "
-                    "trước khi tự ghi danh vào lớp."
+                    "trước khi gửi yêu cầu ghi danh."
                 ),
             )
 
-    enrollment, invoice, class_obj = _create_enrollment_and_invoice(
-        db=db,
+    class_obj = (
+        db.query(Class)
+        .filter(Class.id == payload.class_id, Class.deleted_at.is_(None))
+        .first()
+    )
+    if not class_obj:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lớp học")
+    if class_obj.status != ClassStatus.OPEN:
+        raise HTTPException(
+            status_code=400, detail="Lớp học không ở trạng thái mở đăng ký (OPEN)"
+        )
+    if class_obj.current_students >= class_obj.max_students:
+        raise HTTPException(
+            status_code=400, detail="Lớp học đã đạt sĩ số tối đa (đầy lớp)"
+        )
+
+    existing = (
+        db.query(ClassEnrollment)
+        .filter(
+            ClassEnrollment.class_id == payload.class_id,
+            ClassEnrollment.student_id == current_user.id,
+            ClassEnrollment.deleted_at.is_(None),
+            ClassEnrollment.status.notin_(
+                [EnrollmentStatus.DROPPED, EnrollmentStatus.REJECTED]
+            ),
+        )
+        .first()
+    )
+    if existing:
+        if existing.status == EnrollmentStatus.PENDING_APPROVAL:
+            raise HTTPException(
+                status_code=400,
+                detail="Bạn đã gửi yêu cầu ghi danh lớp này và đang chờ Học vụ duyệt",
+            )
+        raise HTTPException(
+            status_code=400, detail="Học viên đã đăng ký lớp học này trước đó"
+        )
+
+    enrollment = ClassEnrollment(
         class_id=payload.class_id,
         student_id=current_user.id,
-        actor_id=current_user.id,
+        payment_status=PaymentStatus.PENDING,
+        status=EnrollmentStatus.PENDING_APPROVAL,
         notes=payload.notes,
-        invoice_note_prefix="Hóa đơn tự ghi danh lớp",
+        created_by=current_user.id,
     )
+    db.add(enrollment)
+    db.commit()
+    db.refresh(enrollment)
 
-    _notify_admins_self_enrollment(db, current_user, class_obj, invoice)
+    _notify_admins_self_enrollment(db, current_user, class_obj)
 
     resp = SelfEnrollmentResponse(
         enrollment=_enrich_enrollment(db, enrollment),
-        invoice_id=invoice.id,
-        final_amount=invoice.final_amount,
-        due_date=invoice.due_date,
+        invoice_id=None,
+        final_amount=Decimal(str(class_obj.fee_amount)),
+        due_date=None,
+        status=EnrollmentStatus.PENDING_APPROVAL.value,
         payment_status=PaymentStatus.PENDING.value,
     )
     return ApiResponse(
         success=True,
         data=resp,
-        message="Tự ghi danh lớp học thành công. Vui lòng thanh toán hóa đơn để kích hoạt tài khoản học viên chính thức.",
+        message="Đã gửi yêu cầu ghi danh lớp học. Vui lòng chờ Học vụ duyệt để nhận hóa đơn học phí.",
+    )
+
+
+@router.post(
+    "/classenrollments/{enrollment_id}/approve",
+    response_model=ApiResponse[EnrollmentApproveResponse],
+    summary="Admin approves a pending enrollment and generates tuition invoice",
+    tags=["Class Enrollment"],
+)
+async def approve_enrollment(
+    enrollment_id: UUID = Path(...),
+    payload: Optional[EnrollmentApproveRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = AdminUp,
+):
+    enrollment = (
+        db.query(ClassEnrollment)
+        .filter(
+            ClassEnrollment.id == enrollment_id,
+            ClassEnrollment.deleted_at.is_(None),
+        )
+        .first()
+    )
+    if not enrollment:
+        raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu ghi danh")
+    if enrollment.status != EnrollmentStatus.PENDING_APPROVAL:
+        raise HTTPException(
+            status_code=400,
+            detail="Chỉ có thể duyệt yêu cầu đang ở trạng thái chờ duyệt (pending_approval)",
+        )
+
+    class_obj = (
+        db.query(Class)
+        .filter(Class.id == enrollment.class_id, Class.deleted_at.is_(None))
+        .with_for_update()
+        .first()
+    )
+    if not class_obj:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lớp học")
+    if class_obj.status != ClassStatus.OPEN:
+        raise HTTPException(
+            status_code=400, detail="Lớp học không ở trạng thái mở đăng ký (OPEN)"
+        )
+    if class_obj.current_students >= class_obj.max_students:
+        raise HTTPException(
+            status_code=400, detail="Lớp học đã đạt sĩ số tối đa (đầy lớp)"
+        )
+
+    original_amount = Decimal(str(class_obj.fee_amount))
+    discount_amount = (
+        Decimal(str(payload.discount_amount))
+        if payload and payload.discount_amount is not None
+        else Decimal("0.0")
+    )
+    if discount_amount < 0 or discount_amount > original_amount:
+        raise HTTPException(
+            status_code=400,
+            detail="Số tiền giảm giá phải từ 0 đến bằng học phí gốc",
+        )
+    final_amount = original_amount - discount_amount
+
+    due_date = datetime.now(timezone.utc) + timedelta(days=7)
+    if class_obj.start_date:
+        class_start_datetime = datetime.combine(
+            class_obj.start_date, datetime.min.time(), tzinfo=timezone.utc
+        )
+        if class_start_datetime < due_date:
+            due_date = class_start_datetime
+
+    enrollment.status = EnrollmentStatus.ACTIVE
+    if payload and payload.notes and payload.notes.strip():
+        enrollment.notes = (
+            f"{enrollment.notes}\n[Duyệt]: {payload.notes.strip()}"
+            if enrollment.notes
+            else payload.notes.strip()
+        )
+    enrollment.updated_by = current_user.id
+
+    invoice = Invoice(
+        student_id=enrollment.student_id,
+        enrollment_id=enrollment.id,
+        original_amount=original_amount,
+        discount_amount=discount_amount,
+        final_amount=final_amount,
+        status=InvoiceStatus.PENDING,
+        due_date=due_date,
+        notes=f"Hóa đơn sau duyệt ghi danh lớp {class_obj.name}",
+        created_by=current_user.id,
+    )
+    db.add(invoice)
+    class_obj.current_students = class_obj.current_students + 1
+
+    db.commit()
+    db.refresh(enrollment)
+    db.refresh(invoice)
+    cache_delete("cache:public:open_classes")
+
+    _notify_learner_enrollment_decision(
+        db=db,
+        student_id=enrollment.student_id,
+        title="Yêu cầu ghi danh đã được duyệt",
+        content=(
+            f"Yêu cầu ghi danh lớp {class_obj.name} đã được Học vụ phê duyệt. "
+            f"Hóa đơn {final_amount:,.0f} đ đã sẵn sàng để bạn thanh toán."
+        ),
+        action_url="/student/finance/invoices",
+    )
+
+    resp = EnrollmentApproveResponse(
+        enrollment=_enrich_enrollment(db, enrollment),
+        invoice_id=invoice.id,
+        final_amount=invoice.final_amount,
+        due_date=invoice.due_date,
+    )
+    return ApiResponse(
+        success=True,
+        data=resp,
+        message="Đã duyệt yêu cầu ghi danh và phát hành hóa đơn học phí.",
+    )
+
+
+@router.post(
+    "/classenrollments/{enrollment_id}/reject",
+    response_model=ApiResponse[ClassEnrollmentResponse],
+    summary="Admin rejects a pending enrollment request",
+    tags=["Class Enrollment"],
+)
+async def reject_enrollment(
+    enrollment_id: UUID = Path(...),
+    payload: Optional[EnrollmentRejectRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = AdminUp,
+):
+    enrollment = (
+        db.query(ClassEnrollment)
+        .filter(
+            ClassEnrollment.id == enrollment_id,
+            ClassEnrollment.deleted_at.is_(None),
+        )
+        .first()
+    )
+    if not enrollment:
+        raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu ghi danh")
+    if enrollment.status != EnrollmentStatus.PENDING_APPROVAL:
+        raise HTTPException(
+            status_code=400,
+            detail="Chỉ có thể từ chối yêu cầu đang ở trạng thái chờ duyệt (pending_approval)",
+        )
+
+    reason = payload.reason.strip() if payload and payload.reason else ""
+    enrollment.status = EnrollmentStatus.REJECTED
+    if reason:
+        enrollment.notes = (
+            f"{enrollment.notes}\n[Từ chối]: {reason}"
+            if enrollment.notes
+            else f"[Từ chối]: {reason}"
+        )
+    enrollment.updated_by = current_user.id
+
+    db.commit()
+    db.refresh(enrollment)
+
+    cls = db.query(Class.name).filter(Class.id == enrollment.class_id).first()
+    class_label = cls.name if cls else "lớp học"
+    content = f"Yêu cầu ghi danh {class_label} chưa được phê duyệt."
+    if reason:
+        content = f"{content} Lý do: {reason}"
+    _notify_learner_enrollment_decision(
+        db=db,
+        student_id=enrollment.student_id,
+        title="Yêu cầu ghi danh chưa được phê duyệt",
+        content=content,
+        action_url="/dashboard",
+    )
+
+    return ApiResponse(
+        success=True,
+        data=_enrich_enrollment(db, enrollment),
+        message="Đã từ chối yêu cầu ghi danh.",
     )
 
 
