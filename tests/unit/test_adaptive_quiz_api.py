@@ -67,6 +67,9 @@ def test_guest_student_limit(mock_db_session):
     app.dependency_overrides[get_db] = lambda: mock_db_session
     app.dependency_overrides[get_current_active_user] = lambda: guest_user
 
+    # Ensure no active session is resumed before checking the daily limit
+    mock_db_session.query.return_value.filter.return_value.first.return_value = None
+    mock_db_session.query.return_value.filter.return_value.filter.return_value.first.return_value = None
     # Mock count_today_sessions returns 3
     mock_db_session.query.return_value.filter.return_value.scalar.return_value = 3
 
@@ -79,6 +82,10 @@ def test_guest_student_limit(mock_db_session):
     data = res.json()
     assert data["success"] is False
     assert data["error"]["code"] == "GUEST_SESSION_LIMIT_EXCEEDED"
+    assert (
+        "Tài khoản miễn phí chỉ được làm tối đa 3 bài đánh giá thích ứng mỗi ngày"
+        in data["error"]["message"]
+    )
 
 
 def test_next_question_does_not_leak_answers(mock_db_session):

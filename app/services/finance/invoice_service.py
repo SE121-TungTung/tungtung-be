@@ -178,9 +178,9 @@ class InvoiceService:
         if not invoice:
             raise HTTPException(status_code=404, detail="Không tìm thấy hóa đơn")
 
-        # Student chỉ xem được hóa đơn của mình
+        # Student / guest_student chỉ xem được hóa đơn của mình
         if (
-            current_user.role == UserRole.STUDENT
+            current_user.role in (UserRole.STUDENT, UserRole.GUEST_STUDENT, UserRole.GUEST)
             and invoice.student_id != current_user.id
         ):
             raise HTTPException(status_code=403, detail="Bạn không có quyền xem hóa đơn này")

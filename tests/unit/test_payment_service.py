@@ -218,10 +218,21 @@ class TestWebhookReceiptAndList:
 
         # Success updates payment, invoice, enrollment
         payment = _make_payment_obj(status=PaymentStatus.PENDING)
-        invoice = SimpleNamespace(id=payment.invoice_id, enrollment_id=uuid4(), status=InvoiceStatus.PENDING, final_amount=payment.amount)
+        invoice = SimpleNamespace(
+            id=payment.invoice_id,
+            enrollment_id=uuid4(),
+            student_id=payment.student_id,
+            status=InvoiceStatus.PENDING,
+            final_amount=payment.amount,
+        )
         enrollment = SimpleNamespace(id=invoice.enrollment_id, payment_status=AcademicPaymentStatus.PENDING, fee_paid=Decimal("0"))
         db_ok = MagicMock()
-        db_ok.query.side_effect = [_make_query(payment), _make_query(invoice), _make_query(enrollment)]
+        db_ok.query.side_effect = [
+            _make_query(payment),
+            _make_query(invoice),
+            _make_query(enrollment),
+            _make_query(None),
+        ]
         body = json.dumps({"transaction_id": payment.gateway_transaction_id, "status": "success"}).encode("utf-8")
         res_ok = self.svc.handle_webhook(db_ok, PaymentGateway.VNPAY, body, {})
         assert res_ok["RspCode"] == "00"
@@ -238,6 +249,129 @@ class TestWebhookReceiptAndList:
         res_fail = self.svc.handle_webhook(db_fail, PaymentGateway.MOMO, body_fail, {})
         assert res_fail["RspCode"] == "00"
         assert payment_fail.status == PaymentStatus.FAILED
+
+    def test_internal_wallet_promotes_guest_student_and_converts_leads(self):
+        from app.models.lead import LeadStatus
+
+        sid, inv_id, enr_id = uuid4(), uuid4(), uuid4()
+        invoice = SimpleNamespace(
+            id=inv_id,
+            enrollment_id=enr_id,
+            status=InvoiceStatus.PENDING,
+            student_id=sid,
+            final_amount=Decimal("2000000.00"),
+        )
+        guest_student = SimpleNamespace(
+            id=sid,
+            email="learner@example.com",
+            role=UserRole.GUEST_STUDENT,
+            wallet_balance=Decimal("3000000.00"),
+        )
+        enrollment = SimpleNamespace(
+            id=enr_id,
+            payment_status=AcademicPaymentStatus.PENDING,
+            fee_paid=Decimal("0"),
+        )
+        open_lead = SimpleNamespace(id=uuid4(), status=LeadStatus.NEW, user_id=None)
+
+        db = MagicMock()
+        db.query.side_effect = [
+            _make_query(None),          # idempotency payment
+            _make_query(invoice),       # invoice
+            _make_query(guest_student), # locked user
+            _make_query(enrollment),    # enrollment
+            _make_query(all_val=[open_lead]),  # open leads
+        ]
+
+        def _refresh(obj):
+            if getattr(obj, "id", None) is None:
+                obj.id = uuid4()
+            if getattr(obj, "created_at", None) is None:
+                obj.created_at = datetime.now(timezone.utc)
+            if getattr(obj, "updated_at", None) is None:
+                obj.updated_at = datetime.now(timezone.utc)
+
+        db.refresh.side_effect = _refresh
+        with patch.object(self.svc, "_notify_student_upgraded") as notify_mock:
+            res = self.svc.process_payment(
+                db,
+                PaymentCreate(
+                    invoice_id=inv_id,
+                    amount=Decimal("2000000.00"),
+                    gateway=PaymentGateway.INTERNAL_WALLET,
+                ),
+                "promote-wallet-1",
+                sid,
+            )
+
+        assert res.status == PaymentStatus.SUCCESS
+        assert guest_student.role == UserRole.STUDENT
+        assert open_lead.status == LeadStatus.CONVERTED
+        assert open_lead.user_id == sid
+        notify_mock.assert_called_once_with(db, sid)
+
+    def test_handle_webhook_promotes_guest_student(self):
+        from app.models.lead import LeadStatus
+
+        payment = _make_payment_obj(status=PaymentStatus.PENDING)
+        invoice = SimpleNamespace(
+            id=payment.invoice_id,
+            enrollment_id=uuid4(),
+            student_id=payment.student_id,
+            status=InvoiceStatus.PENDING,
+            final_amount=payment.amount,
+        )
+        enrollment = SimpleNamespace(
+            id=invoice.enrollment_id,
+            payment_status=AcademicPaymentStatus.PENDING,
+            fee_paid=Decimal("0"),
+        )
+        payer = SimpleNamespace(
+            id=payment.student_id,
+            email="hook@example.com",
+            role=UserRole.GUEST_STUDENT,
+        )
+        open_lead = SimpleNamespace(id=uuid4(), status=LeadStatus.CONTACTED, user_id=payer.id)
+
+        db = MagicMock()
+        db.query.side_effect = [
+            _make_query(payment),
+            _make_query(invoice),
+            _make_query(enrollment),
+            _make_query(payer),
+            _make_query(all_val=[open_lead]),
+        ]
+        body = json.dumps(
+            {"transaction_id": payment.gateway_transaction_id, "status": "success"}
+        ).encode("utf-8")
+
+        with patch.object(self.svc, "_notify_student_upgraded") as notify_mock:
+            res = self.svc.handle_webhook(db, PaymentGateway.VNPAY, body, {})
+
+        assert res["RspCode"] == "00"
+        assert payer.role == UserRole.STUDENT
+        assert open_lead.status == LeadStatus.CONVERTED
+        notify_mock.assert_called_once_with(db, payer.id)
+
+    def test_guest_student_rbac_scoping_for_receipt_and_payments(self):
+        other_user_id = uuid4()
+        guest_user = SimpleNamespace(id=uuid4(), role=UserRole.GUEST_STUDENT)
+        payment = _make_payment_obj(
+            student_id=other_user_id,
+            status=PaymentStatus.SUCCESS,
+        )
+        db = MagicMock()
+        db.query.return_value = _make_query(first_val=payment)
+
+        with pytest.raises(HTTPException) as exc:
+            self.svc.get_receipt(db, payment.id, guest_user)
+        assert exc.value.status_code == 403
+
+        list_q = _make_query(all_val=[], count_val=0)
+        db_list = MagicMock()
+        db_list.query.return_value = list_q
+        self.svc.list_payments(db_list, other_user_id, None, 1, 20, guest_user)
+        assert list_q.filter.called
 
     def test_build_receipt_pdf_bytes_valid_structure(self):
         p = _make_payment_obj(paid_at=datetime(2026, 9, 25, 14, 30, 0), amount=Decimal("2500000"))
