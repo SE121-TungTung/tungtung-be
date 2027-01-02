@@ -1,4 +1,5 @@
 import calendar
+import json
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import List, Optional, Tuple
@@ -8,6 +9,7 @@ from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import case, extract, func
 from sqlalchemy.orm import Session
 
+from app.core.search import build_multi_token_ilike_filter
 from app.models.audit_log import AuditAction
 from app.models.kpi import (
     AdjustmentType,
@@ -31,9 +33,73 @@ from app.schemas.kpi.kpi import (
     SalaryAdjustmentCreate,
     SalaryAdjustmentResponse,
     SalaryResponse,
+    SystemPayrollDefaultsUpdate,
     TeacherPayrollConfigUpdate,
 )
 from app.services.system.audit_log_service import audit_service
+from app.services.system.system_setting_service import system_setting_service
+
+
+PAYROLL_DEFAULTS_SETTING_KEY = "salary.default_policy"
+NATIVE_MULTIPLIER_SETTING_KEY = "salary.native_multiplier"
+
+DEFAULT_PAYROLL_POLICY: dict[str, dict[str, float]] = {
+    "full_time": {
+        "base_salary": 12_000_000.0,
+        "lesson_rate": 250_000.0,
+        "max_kpi_bonus": 5_000_000.0,
+        "fixed_allowance": 1_000_000.0,
+    },
+    "part_time": {
+        "base_salary": 0.0,
+        "lesson_rate": 200_000.0,
+        "max_kpi_bonus": 2_500_000.0,
+        "fixed_allowance": 0.0,
+    },
+    "native": {
+        "base_salary": 20_000_000.0,
+        "lesson_rate": 450_000.0,
+        "max_kpi_bonus": 5_000_000.0,
+        "fixed_allowance": 2_000_000.0,
+    },
+}
+
+
+def derive_payroll_contract_type(user: Optional[User]) -> ContractType:
+    """Derive canonical payroll ContractType from users.teacher_type / users.contract_type / role."""
+    if user is None:
+        return ContractType.PART_TIME
+
+    t_type = (getattr(user, "teacher_type", None) or "").strip().lower()
+    c_type = (getattr(user, "contract_type", None) or "").strip().lower()
+    role = getattr(user, "role", None)
+
+    if t_type == "native":
+        return ContractType.NATIVE
+    if c_type == "part_time":
+        return ContractType.PART_TIME
+    if c_type == "full_time":
+        if role == UserRole.TA:
+            return ContractType.PART_TIME
+        return ContractType.FULL_TIME
+    return ContractType.FULL_TIME if role == UserRole.TEACHER else ContractType.PART_TIME
+
+
+def sync_user_columns_from_payroll_contract(
+    user: User,
+    payroll_contract: ContractType,
+    base_salary: Decimal | float = 0,
+) -> None:
+    """Keep users.teacher_type and users.contract_type aligned with payroll contract type."""
+    if payroll_contract == ContractType.NATIVE:
+        user.teacher_type = "native"
+        user.contract_type = "full_time" if float(base_salary or 0) > 0 else "part_time"
+    elif payroll_contract == ContractType.FULL_TIME:
+        user.teacher_type = "local"
+        user.contract_type = "full_time"
+    elif payroll_contract == ContractType.PART_TIME:
+        user.teacher_type = "local"
+        user.contract_type = "part_time"
 
 
 def _now_utc() -> datetime:
@@ -111,14 +177,125 @@ class SalaryService:
         salaries = query.order_by(Salary.period.desc()).offset((page - 1) * limit).limit(limit).all()
         return self._enrich_with_teacher_name(db, salaries), total
 
-    def get_all(self, db: Session, period: str | None, page: int, limit: int) -> Tuple[list, int]:
+    @staticmethod
+    def _build_filtered_salary_query(
+        db: Session,
+        period: Optional[str] = None,
+        status: Optional[SalaryStatus] = None,
+        contract_type: Optional[ContractType] = None,
+        search: Optional[str] = None,
+    ):
         query = db.query(Salary)
         if period:
             query = query.filter(Salary.period == period)
+        if status:
+            query = query.filter(Salary.status == status)
+        if contract_type:
+            query = query.filter(Salary.contract_type == contract_type)
+        if search and search.strip():
+            query = query.join(User, User.id == Salary.teacher_id)
+            search_filter = build_multi_token_ilike_filter(
+                search,
+                [User.first_name, User.last_name, User.email, User.phone],
+            )
+            if search_filter is not None:
+                query = query.filter(search_filter)
+        return query
+
+    def get_all(
+        self,
+        db: Session,
+        period: str | None,
+        page: int,
+        limit: int,
+        status: Optional[SalaryStatus] = None,
+        contract_type: Optional[ContractType] = None,
+        search: Optional[str] = None,
+        sort_by: str = "period",
+        sort_order: str = "desc",
+    ) -> Tuple[list, int]:
+        query = self._build_filtered_salary_query(
+            db,
+            period=period,
+            status=status,
+            contract_type=contract_type,
+            search=search,
+        )
+
+        sort_map = {
+            "period": Salary.period,
+            "net_salary": Salary.net_salary,
+            "kpi_bonus_calc": Salary.kpi_bonus_calc,
+            "base_salary_calc": Salary.base_salary_calc,
+            "status": Salary.status,
+        }
+        order_col = sort_map.get(sort_by or "period", Salary.period)
+        if (sort_order or "desc").lower() == "asc":
+            query = query.order_by(order_col.asc(), Salary.id.asc())
+        else:
+            query = query.order_by(order_col.desc(), Salary.id.asc())
 
         total = query.count()
-        salaries = query.order_by(Salary.period.desc()).offset((page - 1) * limit).limit(limit).all()
+        salaries = query.offset((page - 1) * limit).limit(limit).all()
         return self._enrich_with_teacher_name(db, salaries), total
+
+    def get_summary(
+        self,
+        db: Session,
+        period: Optional[str] = None,
+        status: Optional[SalaryStatus] = None,
+        contract_type: Optional[ContractType] = None,
+        search: Optional[str] = None,
+    ) -> dict:
+        base_query = self._build_filtered_salary_query(
+            db,
+            period=period,
+            status=status,
+            contract_type=contract_type,
+            search=search,
+        )
+        subq = base_query.with_entities(
+            Salary.id.label("id"),
+            Salary.status.label("status"),
+            Salary.base_salary_calc.label("base_salary_calc"),
+            Salary.kpi_bonus_calc.label("kpi_bonus_calc"),
+            Salary.fixed_allowance.label("fixed_allowance"),
+            Salary.total_adjustments.label("total_adjustments"),
+            Salary.net_salary.label("net_salary"),
+        ).subquery()
+
+        row = db.query(
+            func.count(subq.c.id).label("total_records"),
+            func.coalesce(func.sum(case((subq.c.status == SalaryStatus.DRAFT, 1), else_=0)), 0).label("draft_count"),
+            func.coalesce(func.sum(case((subq.c.status == SalaryStatus.APPROVED, 1), else_=0)), 0).label("approved_count"),
+            func.coalesce(func.sum(case((subq.c.status == SalaryStatus.PAID, 1), else_=0)), 0).label("paid_count"),
+            func.coalesce(func.sum(subq.c.base_salary_calc), 0).label("total_base_salary"),
+            func.coalesce(func.sum(subq.c.kpi_bonus_calc), 0).label("total_kpi_bonus"),
+            func.coalesce(func.sum(subq.c.fixed_allowance + subq.c.total_adjustments), 0).label("total_allowance_and_adjustments"),
+            func.coalesce(func.sum(subq.c.net_salary), 0).label("total_net_salary"),
+        ).one()
+
+        open_disputes_count = (
+            db.query(func.count(KpiDispute.id))
+            .filter(
+                KpiDispute.salary_id.in_(db.query(subq.c.id)),
+                KpiDispute.status == DisputeStatus.PENDING,
+            )
+            .scalar()
+            or 0
+        )
+
+        return {
+            "total_records": int(row.total_records or 0),
+            "draft_count": int(row.draft_count or 0),
+            "approved_count": int(row.approved_count or 0),
+            "paid_count": int(row.paid_count or 0),
+            "open_disputes_count": int(open_disputes_count),
+            "total_base_salary": float(row.total_base_salary or 0),
+            "total_kpi_bonus": float(row.total_kpi_bonus or 0),
+            "total_allowance_and_adjustments": float(row.total_allowance_and_adjustments or 0),
+            "total_net_salary": float(row.total_net_salary or 0),
+        }
 
     def approve(self, db: Session, salary_id: UUID, admin_id: UUID) -> SalaryResponse:
         salary = db.query(Salary).filter(Salary.id == salary_id).with_for_update().first()
@@ -373,13 +550,127 @@ class SalaryService:
 
 
 class TeacherPayrollConfigService:
-    def get_config(self, db: Session, teacher_id: UUID) -> TeacherPayrollConfig:
-        config = db.query(TeacherPayrollConfig).filter(
-            TeacherPayrollConfig.teacher_id == teacher_id
-        ).first()
-        if not config:
-            raise HTTPException(status_code=404, detail="Chưa có cấu hình lương cho giáo viên này")
-        return config
+    def get_system_defaults(self, db: Session) -> dict:
+        """Read center-wide default payroll tiers from system_settings merged over safe fallbacks."""
+        merged = {
+            tier: dict(vals) for tier, vals in DEFAULT_PAYROLL_POLICY.items()
+        }
+        raw_json = system_setting_service.get_setting(db, PAYROLL_DEFAULTS_SETTING_KEY)
+        if raw_json:
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    for tier in ("full_time", "part_time", "native"):
+                        tier_data = parsed.get(tier)
+                        if isinstance(tier_data, dict):
+                            for field in ("base_salary", "lesson_rate", "max_kpi_bonus", "fixed_allowance"):
+                                if tier_data.get(field) is not None:
+                                    merged[tier][field] = max(0.0, float(tier_data[field]))
+            except (ValueError, TypeError):
+                pass
+
+        native_multiplier = float(
+            system_setting_service.get_setting_float(db, NATIVE_MULTIPLIER_SETTING_KEY, 1.0)
+        )
+        if native_multiplier <= 0:
+            native_multiplier = 1.0
+
+        return {
+            "full_time": merged["full_time"],
+            "part_time": merged["part_time"],
+            "native": merged["native"],
+            "native_multiplier": native_multiplier,
+        }
+
+    def update_system_defaults(
+        self,
+        db: Session,
+        payload: SystemPayrollDefaultsUpdate,
+        actor_id: Optional[UUID] = None,
+    ) -> dict:
+        old_defaults = self.get_system_defaults(db)
+        policy_data = {
+            "full_time": payload.full_time.model_dump(),
+            "part_time": payload.part_time.model_dump(),
+            "native": payload.native.model_dump(),
+        }
+        system_setting_service.set_setting(
+            db,
+            PAYROLL_DEFAULTS_SETTING_KEY,
+            json.dumps(policy_data),
+            description="Khung lương & phụ cấp mặc định theo bậc hợp đồng (full_time / part_time / native)",
+        )
+        system_setting_service.set_setting(
+            db,
+            NATIVE_MULTIPLIER_SETTING_KEY,
+            str(payload.native_multiplier),
+            description="Hệ số nhân lương cho giáo viên bản ngữ (NATIVE)",
+        )
+        audit_service.log(
+            db=db,
+            action=AuditAction.UPDATE,
+            table_name="system_settings",
+            record_id=None,
+            user_id=actor_id,
+            old_values=old_defaults,
+            new_values={**policy_data, "native_multiplier": payload.native_multiplier},
+        )
+        db.commit()
+        return self.get_system_defaults(db)
+
+    def resolve_effective_config(
+        self,
+        db: Session,
+        teacher_id: UUID,
+        user: Optional[User] = None,
+        explicit_cfg: Optional[TeacherPayrollConfig] = None,
+        defaults: Optional[dict] = None,
+    ) -> dict:
+        """Resolve effective payroll config: explicit per-teacher override else system default tier."""
+        if user is None:
+            user = db.query(User).filter(User.id == teacher_id).first()
+        if explicit_cfg is None:
+            explicit_cfg = (
+                db.query(TeacherPayrollConfig)
+                .filter(TeacherPayrollConfig.teacher_id == teacher_id)
+                .first()
+            )
+        if explicit_cfg is not None:
+            return {
+                "teacher_id": teacher_id,
+                "contract_type": explicit_cfg.contract_type,
+                "base_salary": Decimal(str(explicit_cfg.base_salary or 0)),
+                "lesson_rate": Decimal(str(explicit_cfg.lesson_rate or 0)),
+                "max_kpi_bonus": Decimal(str(explicit_cfg.max_kpi_bonus or 0)),
+                "fixed_allowance": Decimal(str(explicit_cfg.fixed_allowance or 0)),
+                "updated_at": explicit_cfg.updated_at,
+                "is_custom": True,
+                "user_teacher_type": getattr(user, "teacher_type", None),
+                "user_contract_type": getattr(user, "contract_type", None),
+            }
+
+        if defaults is None:
+            defaults = self.get_system_defaults(db)
+        derived_contract = derive_payroll_contract_type(user)
+        tier = defaults.get(derived_contract.value.lower(), DEFAULT_PAYROLL_POLICY["part_time"])
+        return {
+            "teacher_id": teacher_id,
+            "contract_type": derived_contract,
+            "base_salary": Decimal(str(tier.get("base_salary", 0))),
+            "lesson_rate": Decimal(str(tier.get("lesson_rate", 0))),
+            "max_kpi_bonus": Decimal(str(tier.get("max_kpi_bonus", 0))),
+            "fixed_allowance": Decimal(str(tier.get("fixed_allowance", 0))),
+            "updated_at": None,
+            "is_custom": False,
+            "user_teacher_type": getattr(user, "teacher_type", None),
+            "user_contract_type": getattr(user, "contract_type", None),
+        }
+
+    def get_config(self, db: Session, teacher_id: UUID) -> dict:
+        user = db.query(User).filter(User.id == teacher_id, User.deleted_at.is_(None)).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="Không tìm thấy nhân sự này")
+        return self.resolve_effective_config(db, teacher_id, user=user)
 
     def update_config(
         self,
@@ -387,7 +678,7 @@ class TeacherPayrollConfigService:
         teacher_id: UUID,
         payload: TeacherPayrollConfigUpdate,
         actor_id: Optional[UUID] = None,
-    ) -> TeacherPayrollConfig:
+    ) -> dict:
         config = db.query(TeacherPayrollConfig).filter(
             TeacherPayrollConfig.teacher_id == teacher_id
         ).first()
@@ -420,6 +711,13 @@ class TeacherPayrollConfigService:
             )
             db.add(config)
 
+        # Two-way sync back to users.teacher_type & users.contract_type
+        user = db.query(User).filter(User.id == teacher_id).first()
+        if user:
+            sync_user_columns_from_payroll_contract(
+                user, payload.contract_type, payload.base_salary
+            )
+
         audit_service.log(
             db=db,
             action=AuditAction.CREATE if is_create else AuditAction.UPDATE,
@@ -438,7 +736,44 @@ class TeacherPayrollConfigService:
 
         db.commit()
         db.refresh(config)
-        return config
+        return self.resolve_effective_config(
+            db, teacher_id, user=user, explicit_cfg=config
+        )
+
+    def reset_to_default(
+        self,
+        db: Session,
+        teacher_id: UUID,
+        actor_id: Optional[UUID] = None,
+    ) -> dict:
+        """Delete custom override so the staff member inherits center-wide system defaults again."""
+        config = db.query(TeacherPayrollConfig).filter(
+            TeacherPayrollConfig.teacher_id == teacher_id
+        ).first()
+        if config:
+            old_values = {
+                "contract_type": config.contract_type.value,
+                "base_salary": float(config.base_salary or 0),
+                "lesson_rate": float(config.lesson_rate or 0),
+                "max_kpi_bonus": float(config.max_kpi_bonus or 0),
+                "fixed_allowance": float(config.fixed_allowance or 0),
+            }
+            db.delete(config)
+            audit_service.log(
+                db=db,
+                action=AuditAction.DELETE,
+                table_name="teacher_payroll_configs",
+                record_id=teacher_id,
+                user_id=actor_id,
+                old_values=old_values,
+                new_values={"reverted_to": "system_default"},
+            )
+            db.commit()
+
+        user = db.query(User).filter(User.id == teacher_id).first()
+        return self.resolve_effective_config(
+            db, teacher_id, user=user, explicit_cfg=None
+        )
 
 
 class PayrollRunService:
@@ -474,7 +809,11 @@ class PayrollRunService:
                 "unapproved_kpi_count": 0,
                 "pending_disputes_count": 0,
                 "missing_payroll_config_count": 0,
+                "ready_to_pay_count": 0,
                 "warnings": warnings,
+                "unapproved_kpi_items": [],
+                "missing_payroll_config_users": [],
+                "pending_disputes": [],
                 "can_run": False,
             }
 
@@ -483,37 +822,139 @@ class PayrollRunService:
         unapproved_records = [r for r in records if r.approval_status != ApprovalStatus.APPROVED]
 
         record_ids = [r.id for r in records]
-        pending_disputes_count = 0
+        pending_dispute_rows = []
         if record_ids:
-            pending_disputes_count = (
+            pending_dispute_rows = (
                 db.query(KpiDispute)
                 .filter(
                     KpiDispute.kpi_record_id.in_(record_ids),
                     KpiDispute.status == DisputeStatus.PENDING,
                 )
-                .count()
+                .order_by(KpiDispute.created_at.desc())
+                .all()
             )
+        pending_disputes_count = len(pending_dispute_rows)
 
-        approved_staff_ids = [r.staff_id for r in approved_records]
-        configured_ids: set[UUID] = set()
+        approved_staff_ids = list(dict.fromkeys(r.staff_id for r in approved_records))
+        cfg_map: dict[UUID, TeacherPayrollConfig] = {}
         if approved_staff_ids:
             cfg_rows = (
-                db.query(TeacherPayrollConfig.teacher_id)
+                db.query(TeacherPayrollConfig)
                 .filter(TeacherPayrollConfig.teacher_id.in_(approved_staff_ids))
                 .all()
             )
-            configured_ids = {row[0] for row in cfg_rows}
+            cfg_map = {row.teacher_id: row for row in cfg_rows}
 
-        missing_config_count = len([sid for sid in approved_staff_ids if sid not in configured_ids])
+        # Batch-load all referenced users in a single query
+        all_user_ids = list(
+            dict.fromkeys(
+                approved_staff_ids
+                + [r.staff_id for r in unapproved_records]
+                + [d.teacher_id for d in pending_dispute_rows]
+            )
+        )
+        users_by_id: dict[UUID, User] = {}
+        if all_user_ids:
+            for u in db.query(User).filter(User.id.in_(all_user_ids)).all():
+                users_by_id[u.id] = u
+
+        defaults = teacher_payroll_config_service.get_system_defaults(db)
+        missing_staff_ids: list[UUID] = []
+        custom_config_count = 0
+        default_config_count = 0
+        for sid in approved_staff_ids:
+            explicit = cfg_map.get(sid)
+            eff = teacher_payroll_config_service.resolve_effective_config(
+                db,
+                sid,
+                user=users_by_id.get(sid),
+                explicit_cfg=explicit,
+                defaults=defaults,
+            )
+            if eff["is_custom"]:
+                custom_config_count += 1
+            else:
+                default_config_count += 1
+            ct = eff["contract_type"]
+            has_comp = (
+                (ct == ContractType.FULL_TIME and eff["base_salary"] > 0)
+                or (ct == ContractType.PART_TIME and eff["lesson_rate"] > 0)
+                or (ct == ContractType.NATIVE and (eff["base_salary"] > 0 or eff["lesson_rate"] > 0))
+            )
+            if not has_comp:
+                missing_staff_ids.append(sid)
+
+        missing_config_count = len(missing_staff_ids)
+        ready_to_pay_count = max(0, len(approved_records) - missing_config_count)
+
+        def _user_role_str(u: Optional[User]) -> str:
+            if not u or u.role is None:
+                return "teacher"
+            return u.role.value if hasattr(u.role, "value") else str(u.role)
+
+        def _user_full_name(u: Optional[User], fallback_id: UUID) -> str:
+            if not u:
+                return str(fallback_id)
+            return f"{u.first_name or ''} {u.last_name or ''}".strip() or u.email or str(fallback_id)
+
+        status_priority = {
+            ApprovalStatus.SUBMITTED: 0,
+            ApprovalStatus.REJECTED: 1,
+            ApprovalStatus.DRAFT: 2,
+        }
+        unapproved_kpi_items = []
+        for r in unapproved_records:
+            u = users_by_id.get(r.staff_id)
+            unapproved_kpi_items.append({
+                "record_id": r.id,
+                "staff_id": r.staff_id,
+                "staff_name": _user_full_name(u, r.staff_id),
+                "staff_email": u.email if u else "",
+                "staff_role": _user_role_str(u),
+                "approval_status": r.approval_status,
+                "total_score": float(r.total_score) if r.total_score is not None else None,
+            })
+        unapproved_kpi_items.sort(
+            key=lambda item: (
+                status_priority.get(item["approval_status"], 9),
+                item["staff_name"].lower(),
+            )
+        )
+
+        missing_payroll_config_users = []
+        for sid in missing_staff_ids:
+            u = users_by_id.get(sid)
+            missing_payroll_config_users.append({
+                "user_id": sid,
+                "first_name": (u.first_name or "") if u else "",
+                "last_name": (u.last_name or "") if u else "",
+                "full_name": _user_full_name(u, sid),
+                "email": u.email if u else "",
+                "role": _user_role_str(u),
+            })
+        missing_payroll_config_users.sort(key=lambda item: item["full_name"].lower())
+
+        pending_disputes = []
+        for d in pending_dispute_rows:
+            u = users_by_id.get(d.teacher_id)
+            pending_disputes.append({
+                "dispute_id": d.id,
+                "kpi_record_id": d.kpi_record_id,
+                "teacher_id": d.teacher_id,
+                "teacher_name": _user_full_name(u, d.teacher_id),
+                "reason": d.reason,
+            })
 
         if len(approved_records) == 0:
             warnings.append("Chưa có bản ghi KPI nào được duyệt (APPROVED) trong kỳ này.")
+        elif ready_to_pay_count == 0:
+            warnings.append("Tất cả nhân sự đã duyệt KPI đều có mức lương/đơn giá bằng 0 nên chưa thể xuất phiếu lương.")
         if len(unapproved_records) > 0:
             warnings.append(f"Còn {len(unapproved_records)} bản ghi KPI chưa duyệt (sẽ bị bỏ qua khi chạy lương).")
         if pending_disputes_count > 0:
             warnings.append(f"Còn {pending_disputes_count} khiếu nại KPI đang chờ xử lý (PENDING).")
         if missing_config_count > 0:
-            warnings.append(f"Có {missing_config_count} nhân sự đã duyệt KPI nhưng thiếu cấu hình lương.")
+            warnings.append(f"Có {missing_config_count} nhân sự đã duyệt KPI nhưng chưa có mức lương/đơn giá hợp lệ.")
 
         return {
             "period": period,
@@ -523,8 +964,14 @@ class PayrollRunService:
             "unapproved_kpi_count": len(unapproved_records),
             "pending_disputes_count": pending_disputes_count,
             "missing_payroll_config_count": missing_config_count,
+            "custom_config_count": custom_config_count,
+            "default_config_count": default_config_count,
+            "ready_to_pay_count": ready_to_pay_count,
             "warnings": warnings,
-            "can_run": len(approved_records) > 0,
+            "unapproved_kpi_items": unapproved_kpi_items,
+            "missing_payroll_config_users": missing_payroll_config_users,
+            "pending_disputes": pending_disputes,
+            "can_run": ready_to_pay_count > 0,
         }
 
     def create_run(
@@ -612,26 +1059,31 @@ class PayrollRunService:
 
             processed = 0
             errors = []
+            defaults = teacher_payroll_config_service.get_system_defaults(db)
+            native_mult = Decimal(str(defaults.get("native_multiplier", 1.0)))
 
             for kpi in kpi_records:
                 try:
-                    config = db.query(TeacherPayrollConfig).filter(
+                    explicit_cfg = db.query(TeacherPayrollConfig).filter(
                         TeacherPayrollConfig.teacher_id == kpi.staff_id
                     ).first()
-                    if not config:
-                        errors.append(f"Giáo viên {kpi.staff_id} thiếu config lương")
-                        continue
+                    teacher_user = db.query(User).filter(User.id == kpi.staff_id).first()
+                    eff = teacher_payroll_config_service.resolve_effective_config(
+                        db,
+                        kpi.staff_id,
+                        user=teacher_user,
+                        explicit_cfg=explicit_cfg,
+                        defaults=defaults,
+                    )
+                    cfg_contract = eff["contract_type"]
+                    cfg_base = eff["base_salary"]
+                    cfg_rate = eff["lesson_rate"]
+                    cfg_allowance = eff["fixed_allowance"]
 
                     salary = db.query(Salary).filter(
                         Salary.teacher_id == kpi.staff_id,
                         Salary.period == period,
                     ).first()
-
-                    from app.services.system.system_setting_service import system_setting_service
-
-                    native_mult = Decimal(
-                        str(system_setting_service.get_setting_float(db, "salary.native_multiplier", 1.0))
-                    )
 
                     # Separate monthly regular hours vs monthly substitute sessions to prevent double-pay
                     monthly_regular_sessions = (
@@ -671,15 +1123,15 @@ class PayrollRunService:
                     else:
                         hours_or_lessons = Decimal(str(kpi.teaching_hours or 0))
 
-                    if config.contract_type == ContractType.FULL_TIME:
-                        base_calc = config.base_salary
-                    elif config.contract_type == ContractType.NATIVE:
-                        if config.base_salary > 0:
-                            base_calc = config.base_salary * native_mult
+                    if cfg_contract == ContractType.FULL_TIME:
+                        base_calc = cfg_base
+                    elif cfg_contract == ContractType.NATIVE:
+                        if cfg_base > 0:
+                            base_calc = cfg_base * native_mult
                         else:
-                            base_calc = hours_or_lessons * config.lesson_rate * native_mult
-                    elif config.contract_type == ContractType.PART_TIME:
-                        base_calc = hours_or_lessons * config.lesson_rate
+                            base_calc = hours_or_lessons * cfg_rate * native_mult
+                    elif cfg_contract == ContractType.PART_TIME:
+                        base_calc = hours_or_lessons * cfg_rate
                     else:
                         base_calc = Decimal("0")
 
@@ -691,20 +1143,20 @@ class PayrollRunService:
                     ).first()
 
                     kpi_bonus = Decimal("0") if already_paid else (kpi.bonus_amount or Decimal("0"))
-                    sub_pay = Decimal(sub_sessions_count) * config.lesson_rate
+                    sub_pay = Decimal(sub_sessions_count) * cfg_rate
 
                     should_add_sub_adj = False
                     if not salary:
                         salary = Salary(
                             teacher_id=kpi.staff_id,
                             period=period,
-                            contract_type=config.contract_type,
+                            contract_type=cfg_contract,
                             lesson_count=int(kpi.teaching_hours or 0),
                             base_salary_calc=base_calc,
                             kpi_bonus_calc=kpi_bonus,
-                            fixed_allowance=config.fixed_allowance,
+                            fixed_allowance=cfg_allowance,
                             total_adjustments=sub_pay,
-                            net_salary=base_calc + kpi_bonus + config.fixed_allowance + sub_pay,
+                            net_salary=base_calc + kpi_bonus + cfg_allowance + sub_pay,
                             status=SalaryStatus.DRAFT,
                             bonus_from_kpi_period_id=kpi_period.id if kpi_bonus > 0 else None,
                         )
@@ -736,17 +1188,17 @@ class PayrollRunService:
                             ~SalaryAdjustment.reason.like("Dạy thế:%"),
                         ).scalar()
 
-                        salary.contract_type = config.contract_type
+                        salary.contract_type = cfg_contract
                         salary.lesson_count = int(kpi.teaching_hours or 0)
                         salary.base_salary_calc = base_calc
                         salary.kpi_bonus_calc = kpi_bonus
-                        salary.fixed_allowance = config.fixed_allowance
+                        salary.fixed_allowance = cfg_allowance
                         salary.bonus_from_kpi_period_id = (
                             kpi_period.id if kpi_bonus > 0 else salary.bonus_from_kpi_period_id
                         )
                         salary.total_adjustments = Decimal(str(other_adjustments_sum)) + sub_pay
                         salary.net_salary = (
-                            base_calc + kpi_bonus + config.fixed_allowance + salary.total_adjustments
+                            base_calc + kpi_bonus + cfg_allowance + salary.total_adjustments
                         )
                         db.flush()
                         should_add_sub_adj = True

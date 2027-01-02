@@ -26,7 +26,7 @@ from app.dependencies import (
 )
 from app.schemas.base_schema import ApiResponse, PaginationResponse, PaginationMetadata
 from app.models.user import User, UserRole
-from app.models.kpi import ApprovalStatus, DisputeStatus
+from app.models.kpi import ApprovalStatus, ContractType, DisputeStatus, SalaryStatus
 
 from app.schemas.kpi.kpi import (
     # Template
@@ -49,7 +49,7 @@ from app.schemas.kpi.kpi import (
     KpiDisputeCreate, KpiDisputeResponse, KpiDisputeResolveRequest,
     # Payroll
     TeacherPayrollConfigUpdate, TeacherPayrollConfigResponse,
-    SalaryResponse, SalaryAdjustmentCreate, SalaryAdjustmentResponse,
+    SalaryResponse, SalarySummaryResponse, SalaryAdjustmentCreate, SalaryAdjustmentResponse,
     SalaryDisputeCreate,
     PayrollRunCreate, PayrollRunResponse, PayrollPrecheckResponse,
     # Shared
@@ -583,6 +583,26 @@ async def update_teacher_payroll_config(
     return ApiResponse(success=True, data=config, message="Thành công")
 
 
+@router.delete(
+    "/teachers/{teacher_id}/payroll-config",
+    response_model=ApiResponse[TeacherPayrollConfigResponse],
+)
+async def reset_teacher_payroll_config(
+    teacher_id: UUID = Path(...),
+    db: Session = Depends(get_db),
+    current_user: User = CenterAdminUp,
+):
+    """Remove per-teacher custom override and revert to center-wide system default policy."""
+    config = teacher_payroll_config_service.reset_to_default(
+        db, teacher_id, actor_id=current_user.id
+    )
+    return ApiResponse(
+        success=True,
+        data=config,
+        message="Đã khôi phục về khung lương mặc định hệ thống.",
+    )
+
+
 @router.get("/teachers/me/salary-history", response_model=PaginationResponse[SalaryResponse])
 async def get_my_salary_history(
     period: Optional[str] = Query(None, pattern=PERIOD_REGEX),
@@ -665,15 +685,49 @@ async def get_payroll_run(
     return ApiResponse(success=True, data=run, message="Thành công")
 
 
+@router.get("/salaries/summary", response_model=ApiResponse[SalarySummaryResponse])
+async def get_salaries_summary(
+    period: Optional[str] = Query(None, pattern=PERIOD_REGEX),
+    status: Optional[SalaryStatus] = Query(None),
+    contract_type: Optional[ContractType] = Query(None),
+    search: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = OfficeAdminUp,
+):
+    summary = salary_service.get_summary(
+        db,
+        period=period,
+        status=status,
+        contract_type=contract_type,
+        search=search,
+    )
+    return ApiResponse(success=True, data=SalarySummaryResponse(**summary), message="Thành công")
+
+
 @router.get("/salaries", response_model=PaginationResponse[SalaryResponse])
 async def get_salaries(
     period: Optional[str] = Query(None, pattern=PERIOD_REGEX),
+    status: Optional[SalaryStatus] = Query(None),
+    contract_type: Optional[ContractType] = Query(None),
+    search: Optional[str] = Query(None),
+    sort_by: str = Query("period"),
+    sort_order: str = Query("desc", pattern="^(asc|desc)$"),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = OfficeAdminUp,
 ):
-    salaries, total = salary_service.get_all(db, period, page, limit)
+    salaries, total = salary_service.get_all(
+        db,
+        period,
+        page,
+        limit,
+        status=status,
+        contract_type=contract_type,
+        search=search,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
     meta = PaginationMetadata(
         page=page, limit=limit, total=total,
         total_pages=math.ceil(total / limit) if limit else 0,
