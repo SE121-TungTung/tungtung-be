@@ -14,8 +14,8 @@ All endpoints require admin authentication.
 """
 import logging
 from uuid import UUID
-from typing import Any, Dict
-from fastapi import APIRouter, Depends, Path, BackgroundTasks, status
+from typing import Any, Dict, Optional
+from fastapi import APIRouter, Depends, Path, BackgroundTasks, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -27,6 +27,7 @@ from app.schemas.schedule.ga_schedule import (
     GAApplyResponse,
     GARunDetailResponse,
     GARunResponse,
+    GARunsSummaryResponse,
     GAScheduleRequest,
     ProposalPatchRequest,
     ProposalPatchResponse,
@@ -82,12 +83,30 @@ async def create_schedule_run(
 )
 async def get_schedule_runs_history(
     params: CommonQueryParams = Depends(),
+    status_filter: Optional[str] = Query(
+        None,
+        pattern="^(running|ready|applied|failed|superseded)$",
+        description="Lọc theo nhóm trạng thái hàng đợi",
+    ),
     db: Session = Depends(get_db),
 ):
     """Lấy danh sách các lần chạy xếp lịch với phân trang."""
     return ga_schedule_service.get_run_history(
-        db, page=params.page, limit=params.limit
+        db, page=params.page, limit=params.limit, status_filter=status_filter
     )
+
+
+@router.get(
+    "/summary",
+    response_model=ApiResponse[GARunsSummaryResponse],
+    summary="Thống kê tổng quan hàng đợi xếp lịch",
+)
+async def get_schedule_runs_summary(
+    db: Session = Depends(get_db),
+):
+    """Trả về số lượng lần chạy theo từng trạng thái trên toàn bộ lịch sử."""
+    result = ga_schedule_service.get_runs_summary(db)
+    return ApiResponse(data=result)
 
 
 @router.post(

@@ -389,16 +389,16 @@ def validate_hard_constraints(
     return len(violations), violations
 
 
-def validate_hc9_input_data(
+def validate_hc9_input_data_detailed(
     classes: Dict[UUID, ClassInput],
     teachers: Dict[UUID, TeacherInput],
     total_sessions_by_class: Dict[UUID, int],
-) -> Tuple[List[str], List[UUID]]:
+) -> Tuple[List[Tuple[UUID, str, str]], List[UUID]]:
     """
     Validate HC9 input quota consistency (Report Section 3.2 conditions 1-4).
-    Returns (error_messages, weak_quota_class_ids).
+    Returns (list of (class_id, class_name, error_message), weak_quota_class_ids).
     """
-    errors: List[str] = []
+    detailed_errors: List[Tuple[UUID, str, str]] = []
     weak_classes: List[UUID] = []
 
     for cid, cls in classes.items():
@@ -412,25 +412,31 @@ def validate_hc9_input_data(
 
         # Condition 1: arithmetic validity
         if not (0 <= n_min <= n_max <= n_s) or not (0 <= l_min <= l_max <= n_s):
-            errors.append(
-                f"Lớp {cls.class_name}: định mức số buổi GV nước ngoài/GV Việt Nam không hợp lệ với {n_s} buổi trong kỳ."
-            )
+            detailed_errors.append((
+                cid,
+                cls.class_name,
+                f"Lớp {cls.class_name}: định mức số buổi GV nước ngoài/GV Việt Nam không hợp lệ với {n_s} buổi trong kỳ.",
+            ))
             continue
 
         # Condition 2: sum compatibility
         if n_min + l_min > n_s or n_s > n_max + l_max:
-            errors.append(
-                f"Lớp {cls.class_name}: tổng số buổi tối thiểu/tối đa của GV nước ngoài và GV Việt Nam không khớp với {n_s} buổi trong kỳ."
-            )
+            detailed_errors.append((
+                cid,
+                cls.class_name,
+                f"Lớp {cls.class_name}: tổng số buổi tối thiểu/tối đa của GV nước ngoài và GV Việt Nam không khớp với {n_s} buổi trong kỳ.",
+            ))
             continue
 
         # Condition 3: effective native interval [a_c, b_c]
         a_c = max(n_min, n_s - l_max)
         b_c = min(n_max, n_s - l_min)
         if a_c > b_c:
-            errors.append(
-                f"Lớp {cls.class_name}: không tìm được số buổi GV nước ngoài hợp lệ từ định mức hiện tại."
-            )
+            detailed_errors.append((
+                cid,
+                cls.class_name,
+                f"Lớp {cls.class_name}: không tìm được số buổi GV nước ngoài hợp lệ từ định mức hiện tại.",
+            ))
             continue
 
         # Condition 4: sufficient eligible teachers by type
@@ -440,15 +446,32 @@ def validate_hc9_input_data(
         e_n = n_s if has_native else 0
         e_l = n_s if has_local else 0
         if max(a_c, n_s - e_l) > min(b_c, e_n):
-            errors.append(
-                f"Lớp {cls.class_name}: chưa có đủ giáo viên nước ngoài hoặc giáo viên Việt Nam đủ điều kiện dạy theo định mức đã đặt."
-            )
+            detailed_errors.append((
+                cid,
+                cls.class_name,
+                f"Lớp {cls.class_name}: chưa có đủ giáo viên nước ngoài hoặc giáo viên Việt Nam đủ điều kiện dạy theo định mức đã đặt.",
+            ))
             continue
 
         if n_min == 0 or l_min == 0:
             weak_classes.append(cid)
 
-    return errors, weak_classes
+    return detailed_errors, weak_classes
+
+
+def validate_hc9_input_data(
+    classes: Dict[UUID, ClassInput],
+    teachers: Dict[UUID, TeacherInput],
+    total_sessions_by_class: Dict[UUID, int],
+) -> Tuple[List[str], List[UUID]]:
+    """
+    Validate HC9 input quota consistency (Report Section 3.2 conditions 1-4).
+    Returns (error_messages, weak_quota_class_ids).
+    """
+    detailed_errors, weak_classes = validate_hc9_input_data_detailed(
+        classes, teachers, total_sessions_by_class
+    )
+    return [msg for _, _, msg in detailed_errors], weak_classes
 
 
 # ============================================================================

@@ -4,7 +4,7 @@ GA Schedule Schemas
 Pydantic models for GA schedule optimizer API.
 """
 from pydantic import BaseModel, Field, field_validator, model_validator
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from datetime import date, time, datetime
 from uuid import UUID
 
@@ -56,12 +56,12 @@ class GAScheduleRequest(BaseModel):
     mutation_rate: float = Field(0.15, ge=0.0, le=1.0, description="Tỷ lệ đột biến")
     time_limit_seconds: float = Field(30.0, ge=5.0, le=600.0, description="Giới hạn thời gian (giây)")
     scheduling_mode: str = Field("fixed_slot", pattern="^(fixed_slot|flexible)$", description="Chế độ lưới thời gian")
-    w_consec: Optional[float] = Field(None, ge=0.0, description="Trọng số P_consec")
-    w_compact: Optional[float] = Field(None, ge=0.0, description="Trọng số P_compact")
-    w_pref: Optional[float] = Field(None, ge=0.0, description="Trọng số P_pref")
-    w_cap: Optional[float] = Field(None, ge=0.0, description="Trọng số P_cap")
-    w_stab: float = Field(0.0, ge=0.0, description="Trọng số ổn định lịch cũ P_stab")
-    w_load: float = Field(0.0, ge=0.0, description="Trọng số cân bằng tải GV P_load")
+    w_consec: Optional[float] = Field(None, ge=0.0, le=50.0, description="Trọng số P_consec")
+    w_compact: Optional[float] = Field(None, ge=0.0, le=50.0, description="Trọng số P_compact")
+    w_pref: Optional[float] = Field(None, ge=0.0, le=50.0, description="Trọng số P_pref")
+    w_cap: Optional[float] = Field(None, ge=0.0, le=50.0, description="Trọng số P_cap")
+    w_stab: float = Field(0.0, ge=0.0, le=50.0, description="Trọng số ổn định lịch cũ P_stab")
+    w_load: float = Field(0.0, ge=0.0, le=50.0, description="Trọng số cân bằng tải GV P_load")
 
     # Reproducibility & ablation controls
     solver_seed: Optional[int] = Field(None, ge=0, description="Seed tái lập kết quả")
@@ -152,6 +152,25 @@ class GAConflictInfo(BaseModel):
     reason: str
 
 
+class ScheduleOverlapInfo(BaseModel):
+    """Thông tin trùng lặp khoảng thời gian lập lịch với lịch đã tạo/đã áp dụng."""
+    has_overlap: bool = False
+    reason: Optional[str] = None
+    conflicting_run_id: Optional[UUID] = None
+    existing_session_count: int = 0
+    conflicting_classes: List[str] = []
+
+
+class GARunsSummaryResponse(BaseModel):
+    """Thống kê tổng quan toàn bộ hàng đợi lần chạy xếp lịch."""
+    total: int = 0
+    running: int = 0
+    ready: int = 0
+    applied: int = 0
+    failed: int = 0
+    superseded: int = 0
+
+
 class GARunResponse(BaseModel):
     """Response tóm tắt khi tạo/xem GA run."""
     run_id: UUID
@@ -179,6 +198,7 @@ class GARunResponse(BaseModel):
     optimality_gap: Optional[float] = None
     cpsat_call_count: Optional[int] = None
     room_metrics: Optional[Dict[str, float]] = None
+    overlap_conflict: Optional[ScheduleOverlapInfo] = None
 
     class Config:
         from_attributes = True
@@ -219,6 +239,18 @@ class SchedulePreflightRequest(BaseModel):
         return v
 
 
+class PreflightIssue(BaseModel):
+    """Chi tiết lỗi/cảnh báo preflight kèm ngữ cảnh lớp và hành động gợi ý."""
+    severity: Literal["error", "warning"]
+    code: str
+    message: str
+    class_id: Optional[UUID] = None
+    class_name: Optional[str] = None
+    action_type: Optional[
+        Literal["edit_class", "view_schedule", "schedule_config", "switch_flexible"]
+    ] = None
+
+
 class SchedulePreflightResponse(BaseModel):
     """Kết quả kiểm tra pre-flight (HC9 + kích thước mô hình CP-SAT)."""
     valid: bool
@@ -230,6 +262,7 @@ class SchedulePreflightResponse(BaseModel):
     total_sessions: int = 0
     model_size: Dict[str, Any] = {}
     warnings: List[str] = []
+    issues: List[PreflightIssue] = []
 
 
 class ProposalPatchRequest(BaseModel):

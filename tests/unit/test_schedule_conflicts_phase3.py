@@ -265,6 +265,7 @@ class TestApplyAndPatchIntervalConflicts:
             mock_repo.get_capacity_map.return_value = {(c1, r1): (10, 20), (c2, r2): (10, 20)}
             mock_repo.get_room_buffers.return_value = {r1: 0, r2: 0}
             mock_repo.get_sessions_for_dates.return_value = []
+            mock_repo.get_sessions_for_classes_in_range.return_value = []
             mock_repo.get_class_names.return_value = {c1: "A", c2: "B"}
             resp = ga_schedule_service.apply_ga_proposal(db, run_id)
 
@@ -294,6 +295,7 @@ class TestApplyAndPatchIntervalConflicts:
             mock_repo.get_capacity_map.return_value = {(c1, r1): (10, 20), (c2, r1): (10, 20)}
             mock_repo.get_room_buffers.return_value = {r1: 15}
             mock_repo.get_sessions_for_dates.return_value = []
+            mock_repo.get_sessions_for_classes_in_range.return_value = []
             with pytest.raises(HTTPException) as exc1:
                 ga_schedule_service.apply_ga_proposal(db, run_id)
             assert exc1.value.status_code == 409

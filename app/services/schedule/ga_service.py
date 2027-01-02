@@ -29,10 +29,13 @@ from app.schemas.schedule.ga_schedule import (
     GAConflictInfo,
     GARunDetailResponse,
     GARunResponse,
+    GARunsSummaryResponse,
     GAScheduleRequest,
     GASessionProposal,
+    PreflightIssue,
     ProposalPatchRequest,
     ProposalPatchResponse,
+    ScheduleOverlapInfo,
     SchedulePreflightRequest,
     SchedulePreflightResponse,
     TeacherUnavailabilityCreate,
@@ -71,6 +74,7 @@ from app.services.schedule.evaluator import (
     evaluate_soft_objective,
     validate_hard_constraints,
     validate_hc9_input_data,
+    validate_hc9_input_data_detailed,
 )
 from app.services.schedule.ga_csop import _build_date_list, _session_requirements
 from app.services.schedule.cp_sat_solver import CPSATScheduleSolver
@@ -862,6 +866,189 @@ class GAScheduleService:
             bg_db.close()
 
     # ================================================================
+    # OVERLAP DETECTION HELPERS
+    # ================================================================
+
+    @staticmethod
+    def _class_scope_overlaps(
+        scope_a: Optional[List[str]],
+        scope_b: Optional[List[str]],
+    ) -> bool:
+        """Return True if two class scopes intersect (None/empty means all classes)."""
+        if not scope_a or not scope_b:
+            return True
+        return bool({str(x) for x in scope_a} & {str(x) for x in scope_b})
+
+    def _compute_run_overlap_conflict(
+        self,
+        run: GARun,
+        applied_runs: List[GARun],
+        sessions_in_window: List[ClassSession],
+        class_names_by_id: Dict[UUID, str],
+        proposal_class_ids_by_run: Optional[Dict[UUID, List[str]]] = None,
+    ) -> Optional[ScheduleOverlapInfo]:
+        """Determine whether a completed run with 0 hard violations overlaps an applied run or existing sessions."""
+        status_str = run.status.value if isinstance(run.status, GARunStatus) else str(run.status)
+        if status_str != GARunStatus.COMPLETED.value or (run.hard_violations or 0) > 0:
+            return None
+
+        r_start = getattr(run, "start_date", None)
+        r_end = getattr(run, "end_date", None)
+        if not r_start or not r_end:
+            return None
+
+        raw_class_ids = getattr(run, "class_ids", None)
+        if raw_class_ids:
+            run_scope: Optional[List[str]] = [str(c) for c in raw_class_ids]
+        elif proposal_class_ids_by_run and run.id in proposal_class_ids_by_run:
+            run_scope = proposal_class_ids_by_run[run.id]
+        else:
+            run_scope = None
+        run_scope_set = set(run_scope) if run_scope else None
+
+        conflicting_run_id: Optional[UUID] = None
+        for applied in applied_runs:
+            if applied.id == run.id:
+                continue
+            a_start = getattr(applied, "start_date", None)
+            a_end = getattr(applied, "end_date", None)
+            if not a_start or not a_end:
+                continue
+            if a_start <= r_end and a_end >= r_start:
+                a_scope = [str(c) for c in applied.class_ids] if getattr(applied, "class_ids", None) else None
+                if self._class_scope_overlaps(run_scope, a_scope):
+                    conflicting_run_id = applied.id
+                    break
+
+        matching_sessions: List[ClassSession] = []
+        conflicting_class_id_set: set[UUID] = set()
+        for sess in sessions_in_window:
+            if sess.session_date < r_start or sess.session_date > r_end:
+                continue
+            if run_scope_set is not None and str(sess.class_id) not in run_scope_set:
+                continue
+            matching_sessions.append(sess)
+            if sess.class_id:
+                conflicting_class_id_set.add(sess.class_id)
+
+        if conflicting_run_id is None and not matching_sessions:
+            return None
+
+        conflicting_names = sorted(
+            {
+                class_names_by_id.get(cid, f"Lớp #{str(cid)[-6:]}")
+                for cid in conflicting_class_id_set
+            }
+        )
+        session_count = len(matching_sessions)
+
+        if conflicting_run_id is not None and session_count > 0:
+            reason = (
+                f"Đã có lịch được áp dụng (lần chạy #{str(conflicting_run_id)[-6:]}) "
+                f"và {session_count} buổi học tồn tại trong kỳ {r_start.strftime('%d/%m')}–{r_end.strftime('%d/%m/%Y')}."
+            )
+        elif conflicting_run_id is not None:
+            reason = (
+                f"Trùng khoảng thời gian với lần chạy đã áp dụng #{str(conflicting_run_id)[-6:]} "
+                f"({r_start.strftime('%d/%m')}–{r_end.strftime('%d/%m/%Y')})."
+            )
+        else:
+            names_preview = ", ".join(conflicting_names[:3])
+            more_suffix = f" (+{len(conflicting_names) - 3} lớp)" if len(conflicting_names) > 3 else ""
+            reason = (
+                f"Đã có {session_count} buổi học trong kỳ {r_start.strftime('%d/%m')}–{r_end.strftime('%d/%m/%Y')}"
+                + (f" ({names_preview}{more_suffix})." if names_preview else ".")
+            )
+
+        return ScheduleOverlapInfo(
+            has_overlap=True,
+            reason=reason,
+            conflicting_run_id=conflicting_run_id,
+            existing_session_count=session_count,
+            conflicting_classes=conflicting_names[:10],
+        )
+
+    def _build_overlap_map_for_runs(
+        self,
+        db: Session,
+        runs: List[GARun],
+    ) -> Dict[UUID, Optional[ScheduleOverlapInfo]]:
+        """Batch-compute overlap conflicts for a list of GARuns without N+1 queries."""
+        candidates = [
+            r
+            for r in runs
+            if (r.status.value if isinstance(r.status, GARunStatus) else str(r.status))
+            == GARunStatus.COMPLETED.value
+            and (r.hard_violations or 0) == 0
+            and getattr(r, "start_date", None)
+            and getattr(r, "end_date", None)
+        ]
+        if not candidates:
+            return {}
+
+        min_start = min(r.start_date for r in candidates)
+        max_end = max(r.end_date for r in candidates)
+
+        applied_runs = (
+            db.query(GARun)
+            .filter(
+                GARun.deleted_at.is_(None),
+                GARun.status == GARunStatus.APPLIED,
+                GARun.start_date <= max_end,
+                GARun.end_date >= min_start,
+            )
+            .all()
+        )
+
+        sessions_in_window = (
+            db.query(ClassSession)
+            .filter(
+                ClassSession.deleted_at.is_(None),
+                ClassSession.status != "cancelled",
+                ClassSession.session_date >= min_start,
+                ClassSession.session_date <= max_end,
+            )
+            .all()
+        )
+
+        # For runs without explicit class_ids, infer scope from their proposals in a single query
+        runs_needing_scope = [r.id for r in candidates if not getattr(r, "class_ids", None)]
+        proposal_class_ids_by_run: Dict[UUID, List[str]] = {}
+        if runs_needing_scope:
+            prop_rows = (
+                db.query(GAScheduleProposal.ga_run_id, GAScheduleProposal.class_id)
+                .filter(
+                    GAScheduleProposal.ga_run_id.in_(runs_needing_scope),
+                    GAScheduleProposal.deleted_at.is_(None),
+                )
+                .distinct()
+                .all()
+            )
+            tmp: Dict[UUID, set[str]] = {}
+            for rid, cid in prop_rows:
+                if cid is not None:
+                    tmp.setdefault(rid, set()).add(str(cid))
+            for rid, cid_set in tmp.items():
+                proposal_class_ids_by_run[rid] = sorted(cid_set)
+
+        class_ids = {s.class_id for s in sessions_in_window if s.class_id}
+        class_names_by_id: Dict[UUID, str] = {}
+        if class_ids:
+            class_rows = db.query(Class.id, Class.name).filter(Class.id.in_(class_ids)).all()
+            class_names_by_id = {row[0]: row[1] for row in class_rows}
+
+        result: Dict[UUID, Optional[ScheduleOverlapInfo]] = {}
+        for r in candidates:
+            result[r.id] = self._compute_run_overlap_conflict(
+                r,
+                applied_runs,
+                sessions_in_window,
+                class_names_by_id,
+                proposal_class_ids_by_run=proposal_class_ids_by_run,
+            )
+        return result
+
+    # ================================================================
     # QUERY RESULTS
     # ================================================================
 
@@ -947,6 +1134,13 @@ class GAScheduleService:
         if ga_run.config:
             algorithm_type = ga_run.config.get("algorithm_type")
 
+        overlap_conflict: Optional[ScheduleOverlapInfo] = None
+        if status_str == GARunStatus.COMPLETED.value and (ga_run.hard_violations or 0) == 0:
+            try:
+                overlap_conflict = self._build_overlap_map_for_runs(db, [ga_run]).get(ga_run.id)
+            except Exception as ov_err:
+                logger.warning(f"Overlap check skipped for run {run_id}: {ov_err}")
+
         return GARunDetailResponse(
             run_id=ga_run.id,
             status=status_str,
@@ -988,69 +1182,130 @@ class GAScheduleService:
             conflicts=conflicts,
             statistics=summary.get("statistics", {}),
             config=ga_run.config or {},
+            overlap_conflict=overlap_conflict,
+        )
+
+    def _serialize_run_summary(
+        self,
+        r: GARun,
+        overlap_conflict: Optional[ScheduleOverlapInfo] = None,
+    ) -> GARunResponse:
+        summary = r.result_summary or {}
+        status_str = r.status.value if isinstance(r.status, GARunStatus) else r.status
+        review_status = None
+        if status_str == "completed":
+            review_status = "CLEAN" if (r.hard_violations or 0) == 0 else "HAS_CONFLICT"
+
+        algorithm_type = None
+        if r.config:
+            algorithm_type = r.config.get("algorithm_type")
+
+        runtime_val = (
+            r.runtime_total
+            if isinstance(getattr(r, "runtime_total", None), (int, float))
+            else (r.config.get("runtime") if r.config else None)
+        )
+
+        return GARunResponse(
+            run_id=r.id,
+            status=status_str,
+            review_status=review_status,
+            algorithm_type=algorithm_type,
+            best_fitness=r.best_fitness,
+            hard_violations=r.hard_violations,
+            soft_score=r.soft_score,
+            total_sessions=summary.get("total_sessions"),
+            conflict_count=summary.get("conflict_count"),
+            generations_run=r.generations_run,
+            start_date=r.start_date,
+            end_date=r.end_date,
+            started_at=r.started_at,
+            completed_at=r.completed_at,
+            created_at=r.created_at,
+            error_message=r.error_message,
+            runtime=runtime_val,
+            solver_status=r.solver_status if isinstance(getattr(r, "solver_status", None), str) else None,
+            penalty_breakdown=r.penalty_breakdown if isinstance(getattr(r, "penalty_breakdown", None), dict) else None,
+            room_metrics=r.room_metrics if isinstance(getattr(r, "room_metrics", None), dict) else None,
+            runtime_ga=r.runtime_ga if isinstance(getattr(r, "runtime_ga", None), (int, float)) else None,
+            runtime_cpsat=r.runtime_cpsat if isinstance(getattr(r, "runtime_cpsat", None), (int, float)) else None,
+            time_to_first_feasible=r.time_to_first_feasible if isinstance(getattr(r, "time_to_first_feasible", None), (int, float)) else None,
+            optimality_gap=r.optimality_gap if isinstance(getattr(r, "optimality_gap", None), (int, float)) else None,
+            cpsat_call_count=r.cpsat_call_count if isinstance(getattr(r, "cpsat_call_count", None), int) else None,
+            overlap_conflict=overlap_conflict,
         )
 
     def get_run_history(
-        self, db: Session, page: int = 1, limit: int = 20,
+        self,
+        db: Session,
+        page: int = 1,
+        limit: int = 20,
+        status_filter: Optional[str] = None,
     ) -> PaginationResponse[GARunResponse]:
-        """Get paginated list of GA runs."""
+        """Get paginated list of GA runs with overlap detection and optional status filtering."""
         query = db.query(GARun).filter(GARun.deleted_at.is_(None))
-        total = query.count()
 
-        runs = (
-            query
-            .order_by(GARun.created_at.desc())
-            .offset((page - 1) * limit)
-            .limit(limit)
-            .all()
-        )
-
-        items = []
-        for r in runs:
-            summary = r.result_summary or {}
-            status_str = r.status.value if isinstance(r.status, GARunStatus) else r.status
-            review_status = None
-            if status_str == "completed":
-                review_status = "CLEAN" if (r.hard_violations or 0) == 0 else "HAS_CONFLICT"
-
-            # Extract algorithm_type from config JSONB
-            algorithm_type = None
-            if r.config:
-                algorithm_type = r.config.get("algorithm_type")
-
-            runtime_val = (
-                r.runtime_total
-                if isinstance(getattr(r, "runtime_total", None), (int, float))
-                else (r.config.get("runtime") if r.config else None)
+        if status_filter == "running":
+            runs = (
+                query.filter(GARun.status.in_([GARunStatus.PENDING, GARunStatus.RUNNING]))
+                .order_by(GARun.created_at.desc())
+                .all()
             )
+            total = len(runs)
+            page_runs = runs[(page - 1) * limit : page * limit]
+            overlap_map: Dict[UUID, Optional[ScheduleOverlapInfo]] = {}
+        elif status_filter == "applied":
+            runs = (
+                query.filter(GARun.status == GARunStatus.APPLIED)
+                .order_by(GARun.created_at.desc())
+                .all()
+            )
+            total = len(runs)
+            page_runs = runs[(page - 1) * limit : page * limit]
+            overlap_map = {}
+        elif status_filter == "failed":
+            runs = (
+                query.filter(
+                    (GARun.status.in_([GARunStatus.FAILED, GARunStatus.NO_FEASIBLE]))
+                    | (
+                        (GARun.status == GARunStatus.COMPLETED)
+                        & (GARun.hard_violations > 0)
+                    )
+                )
+                .order_by(GARun.created_at.desc())
+                .all()
+            )
+            total = len(runs)
+            page_runs = runs[(page - 1) * limit : page * limit]
+            overlap_map = {}
+        elif status_filter in ("ready", "superseded"):
+            completed_clean = (
+                query.filter(
+                    GARun.status == GARunStatus.COMPLETED,
+                    (GARun.hard_violations.is_(None)) | (GARun.hard_violations == 0),
+                )
+                .order_by(GARun.created_at.desc())
+                .all()
+            )
+            all_overlap_map = self._build_overlap_map_for_runs(db, completed_clean)
+            if status_filter == "superseded":
+                filtered = [r for r in completed_clean if all_overlap_map.get(r.id) is not None]
+            else:
+                filtered = [r for r in completed_clean if all_overlap_map.get(r.id) is None]
+            total = len(filtered)
+            page_runs = filtered[(page - 1) * limit : page * limit]
+            overlap_map = all_overlap_map
+        else:
+            total = query.count()
+            page_runs = (
+                query.order_by(GARun.created_at.desc())
+                .offset((page - 1) * limit)
+                .limit(limit)
+                .all()
+            )
+            overlap_map = self._build_overlap_map_for_runs(db, page_runs)
 
-            items.append(GARunResponse(
-                run_id=r.id,
-                status=status_str,
-                review_status=review_status,
-                algorithm_type=algorithm_type,
-                best_fitness=r.best_fitness,
-                hard_violations=r.hard_violations,
-                soft_score=r.soft_score,
-                total_sessions=summary.get("total_sessions"),
-                conflict_count=summary.get("conflict_count"),
-                generations_run=r.generations_run,
-                start_date=r.start_date,
-                end_date=r.end_date,
-                started_at=r.started_at,
-                completed_at=r.completed_at,
-                created_at=r.created_at,
-                error_message=r.error_message,
-                runtime=runtime_val,
-                solver_status=r.solver_status if isinstance(getattr(r, "solver_status", None), str) else None,
-                penalty_breakdown=r.penalty_breakdown if isinstance(getattr(r, "penalty_breakdown", None), dict) else None,
-                room_metrics=r.room_metrics if isinstance(getattr(r, "room_metrics", None), dict) else None,
-                runtime_ga=r.runtime_ga if isinstance(getattr(r, "runtime_ga", None), (int, float)) else None,
-                runtime_cpsat=r.runtime_cpsat if isinstance(getattr(r, "runtime_cpsat", None), (int, float)) else None,
-                time_to_first_feasible=r.time_to_first_feasible if isinstance(getattr(r, "time_to_first_feasible", None), (int, float)) else None,
-                optimality_gap=r.optimality_gap if isinstance(getattr(r, "optimality_gap", None), (int, float)) else None,
-                cpsat_call_count=r.cpsat_call_count if isinstance(getattr(r, "cpsat_call_count", None), int) else None,
-            ))
+        items = [self._serialize_run_summary(r, overlap_map.get(r.id)) for r in page_runs]
 
         return PaginationResponse(
             data=items,
@@ -1060,6 +1315,41 @@ class GAScheduleService:
                 total=total,
                 total_pages=math.ceil(total / limit) if limit > 0 else 0,
             ),
+        )
+
+    def get_runs_summary(self, db: Session) -> GARunsSummaryResponse:
+        """Compute aggregate counts across all non-deleted schedule runs."""
+        all_runs = db.query(GARun).filter(GARun.deleted_at.is_(None)).all()
+        overlap_map = self._build_overlap_map_for_runs(db, all_runs)
+
+        running = 0
+        ready = 0
+        applied = 0
+        failed = 0
+        superseded = 0
+
+        for r in all_runs:
+            status_str = r.status.value if isinstance(r.status, GARunStatus) else str(r.status)
+            if status_str in (GARunStatus.PENDING.value, GARunStatus.RUNNING.value):
+                running += 1
+            elif status_str == GARunStatus.APPLIED.value:
+                applied += 1
+            elif status_str in (GARunStatus.FAILED.value, GARunStatus.NO_FEASIBLE.value):
+                failed += 1
+            elif (r.hard_violations or 0) > 0:
+                failed += 1
+            elif overlap_map.get(r.id) is not None:
+                superseded += 1
+            else:
+                ready += 1
+
+        return GARunsSummaryResponse(
+            total=len(all_runs),
+            running=running,
+            ready=ready,
+            applied=applied,
+            failed=failed,
+            superseded=superseded,
         )
 
     # ================================================================
@@ -1154,6 +1444,29 @@ class GAScheduleService:
         room_ids = sorted({p.room_id for p in proposals if p.room_id}, key=str)
         class_ids = sorted({p.class_id for p in proposals}, key=str)
         schedule_apply_repository.lock_resources(db, teacher_ids, room_ids, class_ids)
+
+        # Class-level overlap guard: block applying a run if any target class already has
+        # non-cancelled sessions in the run's scheduling window (prevents doubling weekly sessions).
+        run_start = getattr(ga_run, "start_date", None)
+        run_end = getattr(ga_run, "end_date", None)
+        if run_start and run_end:
+            overlapping_class_sessions = schedule_apply_repository.get_sessions_for_classes_in_range(
+                db, class_ids, run_start, run_end
+            )
+            if overlapping_class_sessions:
+                class_names = schedule_apply_repository.get_class_names(db, class_ids)
+                conflict_cids = sorted({s.class_id for s in overlapping_class_sessions if s.class_id}, key=str)
+                names_preview = ", ".join(
+                    class_names.get(cid, f"#{str(cid)[-6:]}") for cid in conflict_cids[:5]
+                )
+                more_suffix = f" (+{len(conflict_cids) - 5} lớp)" if len(conflict_cids) > 5 else ""
+                db.rollback()
+                raise HTTPException(
+                    409,
+                    f"Không thể áp dụng: các lớp đã có buổi học trong kỳ {run_start.strftime('%d/%m/%Y')} – {run_end.strftime('%d/%m/%Y')} "
+                    f"({names_preview}{more_suffix}). Vui lòng chọn khoảng thời gian không trùng lặp hoặc xử lý buổi cũ trước.",
+                )
+
         capacity_map = schedule_apply_repository.get_capacity_map(db, class_ids, room_ids)
         raw_buffers = schedule_apply_repository.get_room_buffers(db, room_ids)
         room_buffers = raw_buffers if isinstance(raw_buffers, dict) else {}
@@ -1455,18 +1768,76 @@ class GAScheduleService:
         hc9_errors: List[str] = []
         weak_quota_ids: List[UUID] = []
         warnings: List[str] = []
+        issues: List[PreflightIssue] = []
 
         if not csop_classes:
-            warnings.append("Không tìm thấy lớp học nào khả dụng để xếp lịch.")
+            msg = "Không tìm thấy lớp học nào khả dụng để xếp lịch."
+            warnings.append(msg)
+            issues.append(PreflightIssue(severity="warning", code="NO_CLASSES", message=msg))
         if not csop_rooms:
-            warnings.append("Không có phòng học khả dụng (status=available).")
+            msg = "Không có phòng học khả dụng (status=available)."
+            warnings.append(msg)
+            issues.append(PreflightIssue(severity="warning", code="NO_ROOMS", message=msg))
+
+        # Check existing non-cancelled sessions overlap in [start_date, end_date]
+        if csop_classes and hasattr(db, "query"):
+            cls_ids = [c.class_id for c in csop_classes]
+            existing_rows = (
+                db.query(ClassSession)
+                .filter(
+                    ClassSession.class_id.in_(cls_ids),
+                    ClassSession.session_date >= request.start_date,
+                    ClassSession.session_date <= request.end_date,
+                    ClassSession.deleted_at.is_(None),
+                    ClassSession.status != "cancelled",
+                )
+                .order_by(ClassSession.session_date)
+                .all()
+            )
+            if existing_rows:
+                sessions_by_cls: Dict[UUID, List[ClassSession]] = {}
+                for row in existing_rows:
+                    sessions_by_cls.setdefault(row.class_id, []).append(row)
+                for c in csop_classes:
+                    cls_sessions = sessions_by_cls.get(c.class_id)
+                    if not cls_sessions:
+                        continue
+                    sample_dates = sorted({s.session_date for s in cls_sessions})[:3]
+                    dates_text = ", ".join(d.strftime("%d/%m") for d in sample_dates)
+                    extra = " ..." if len({s.session_date for s in cls_sessions}) > 3 else ""
+                    msg = (
+                        f"Lớp {c.class_name} đã có {len(cls_sessions)} buổi học trong kỳ "
+                        f"({dates_text}{extra}). Không thể xếp đè để tránh trùng/dồn buổi."
+                    )
+                    hc9_errors.append(msg)
+                    issues.append(
+                        PreflightIssue(
+                            severity="error",
+                            code="EXISTING_SESSIONS_OVERLAP",
+                            message=msg,
+                            class_id=c.class_id,
+                            class_name=c.class_name,
+                            action_type="view_schedule",
+                        )
+                    )
 
         if csop_classes and csop_rooms:
             max_cap = max(r.capacity for r in csop_rooms)
             for c in csop_classes:
                 if c.current_students > max_cap:
-                    hc9_errors.append(
+                    msg = (
                         f"Lớp {c.class_name} có {c.current_students} HV vượt sức chứa phòng lớn nhất ({max_cap})."
+                    )
+                    hc9_errors.append(msg)
+                    issues.append(
+                        PreflightIssue(
+                            severity="error",
+                            code="ROOM_CAPACITY",
+                            message=msg,
+                            class_id=c.class_id,
+                            class_name=c.class_name,
+                            action_type="edit_class",
+                        )
                     )
 
         if csop_classes:
@@ -1486,25 +1857,58 @@ class GAScheduleService:
 
                 if op_hours.scheduling_mode == "fixed_slot":
                     if c.session_duration_minutes not in slot_durations:
-                        hc9_errors.append(
+                        msg = (
                             f"Lớp {c.class_name} có thời lượng {c.session_duration_minutes} phút, "
                             f"không khớp với ca mẫu hiện tại ({slot_dur_label} phút). "
                             "Hãy chuyển sang chế độ Linh hoạt hoặc cập nhật mẫu ca học / thời lượng lớp."
+                        )
+                        hc9_errors.append(msg)
+                        issues.append(
+                            PreflightIssue(
+                                severity="error",
+                                code="DURATION_MISMATCH",
+                                message=msg,
+                                class_id=c.class_id,
+                                class_name=c.class_name,
+                                action_type="switch_flexible",
+                            )
                         )
                         continue
                 else:
                     cand_starts = _generate_candidate_starts(c, op_hours)
                     if not cand_starts:
-                        hc9_errors.append(
+                        msg = (
                             f"Lớp {c.class_name} có thời lượng {c.session_duration_minutes} phút "
                             "không vừa với khung giờ mở cửa hoặc bị chắn bởi khoảng nghỉ."
                         )
+                        hc9_errors.append(msg)
+                        issues.append(
+                            PreflightIssue(
+                                severity="error",
+                                code="OPERATING_HOURS",
+                                message=msg,
+                                class_id=c.class_id,
+                                class_name=c.class_name,
+                                action_type="edit_class",
+                            )
+                        )
                         continue
                     if c.session_duration_minutes % op_hours.grid_step_minutes != 0:
-                        warnings.append(
+                        msg = (
                             f"Lớp {c.class_name} có thời lượng {c.session_duration_minutes} phút "
                             f"chưa chia hết cho bước lưới {op_hours.grid_step_minutes} phút; "
                             "có thể chuyển bước lưới sang 15 phút để tối ưu khoảng trống."
+                        )
+                        warnings.append(msg)
+                        issues.append(
+                            PreflightIssue(
+                                severity="warning",
+                                code="GRID_STEP_WARNING",
+                                message=msg,
+                                class_id=c.class_id,
+                                class_name=c.class_name,
+                                action_type="schedule_config",
+                            )
                         )
 
                 elig_dates = _eligible_dates_for_class(c, all_dates)
@@ -1517,16 +1921,38 @@ class GAScheduleService:
                 ]
                 feasible_days = len({d for d, _ in date_starts})
                 if feasible_days < needed:
-                    hc9_errors.append(
+                    msg = (
                         f"Lớp {c.class_name} cần {needed} buổi trong kỳ nhưng chỉ còn {feasible_days} "
                         "ngày có khung giờ khả dụng (do trùng lịch bận/khung giờ tránh). "
                         "Hãy gỡ bớt khung giờ tránh hoặc mở rộng khoảng ngày."
                     )
+                    hc9_errors.append(msg)
+                    issues.append(
+                        PreflightIssue(
+                            severity="error",
+                            code="FEASIBLE_DAYS",
+                            message=msg,
+                            class_id=c.class_id,
+                            class_name=c.class_name,
+                            action_type="edit_class",
+                        )
+                    )
 
-            quota_errs, weak_quota_ids = validate_hc9_input_data(
+            detailed_quota_errs, weak_quota_ids = validate_hc9_input_data_detailed(
                 classes_by_id, teachers_by_id, total_sessions_by_class
             )
-            hc9_errors.extend(quota_errs)
+            for q_cid, q_cname, q_msg in detailed_quota_errs:
+                hc9_errors.append(q_msg)
+                issues.append(
+                    PreflightIssue(
+                        severity="error",
+                        code="HC9_QUOTA",
+                        message=q_msg,
+                        class_id=q_cid,
+                        class_name=q_cname,
+                        action_type="edit_class",
+                    )
+                )
             for wid in weak_quota_ids:
                 cls_obj = classes_by_id.get(wid)
                 label = cls_obj.class_name if cls_obj else str(wid)
@@ -1549,6 +1975,16 @@ class GAScheduleService:
                         "và giáo viên nước ngoài."
                     )
                 warnings.append(msg)
+                issues.append(
+                    PreflightIssue(
+                        severity="warning",
+                        code="HC9_WEAK_QUOTA",
+                        message=msg,
+                        class_id=wid,
+                        class_name=label,
+                        action_type="edit_class",
+                    )
+                )
 
         model_size: Dict[str, Any] = {}
         if csop_classes and csop_rooms:
@@ -1576,6 +2012,7 @@ class GAScheduleService:
             total_sessions=len(reqs),
             model_size=model_size,
             warnings=warnings,
+            issues=issues,
         )
 
     def patch_proposal(
