@@ -45,6 +45,21 @@ CAT_SKILL_AREAS: List[Tuple[str, SkillArea]] = [
     ("vocabulary", SkillArea.VOCABULARY),
 ]
 
+CAT_SKILL_ENUMS: List[SkillArea] = [skill_enum for _, skill_enum in CAT_SKILL_AREAS]
+
+CAT_QUESTION_TYPE_ENUMS: List[QuestionType] = [
+    QuestionType.MULTIPLE_CHOICE,
+    QuestionType.TRUE_FALSE_NOT_GIVEN,
+    QuestionType.YES_NO_NOT_GIVEN,
+    QuestionType.MATCHING_HEADINGS,
+    QuestionType.MATCHING_INFORMATION,
+    QuestionType.MATCHING_FEATURES,
+    QuestionType.SENTENCE_COMPLETION,
+    QuestionType.SUMMARY_COMPLETION,
+    QuestionType.NOTE_COMPLETION,
+    QuestionType.SHORT_ANSWER,
+]
+
 SORT_COLUMN_MAP = {
     "created_at": QuestionBank.created_at,
     "irt_difficulty": QuestionBank.irt_difficulty,
@@ -409,6 +424,8 @@ class AdaptiveQuestionPoolRepository(BaseRepository[QuestionBank]):
         query = db.query(QuestionBank).filter(
             QuestionBank.deleted_at.is_(None),
             QuestionBank.status == ContentStatus.ACTIVE,
+            QuestionBank.skill_area.in_(CAT_SKILL_ENUMS),
+            QuestionBank.question_type.in_(CAT_QUESTION_TYPE_ENUMS),
         )
 
         if skill_area:
@@ -503,6 +520,8 @@ class AdaptiveQuestionPoolRepository(BaseRepository[QuestionBank]):
         base_query = db.query(QuestionBank).filter(
             QuestionBank.deleted_at.is_(None),
             QuestionBank.status == ContentStatus.ACTIVE,
+            QuestionBank.skill_area.in_(CAT_SKILL_ENUMS),
+            QuestionBank.question_type.in_(CAT_QUESTION_TYPE_ENUMS),
         )
 
         total_questions = base_query.count()
@@ -521,6 +540,9 @@ class AdaptiveQuestionPoolRepository(BaseRepository[QuestionBank]):
             db.query(func.avg(QuestionBank.irt_difficulty))
             .filter(
                 QuestionBank.deleted_at.is_(None),
+                QuestionBank.status == ContentStatus.ACTIVE,
+                QuestionBank.skill_area.in_(CAT_SKILL_ENUMS),
+                QuestionBank.question_type.in_(CAT_QUESTION_TYPE_ENUMS),
                 QuestionBank.irt_calibrated == True,
             )
             .scalar()
@@ -531,6 +553,9 @@ class AdaptiveQuestionPoolRepository(BaseRepository[QuestionBank]):
             db.query(func.avg(QuestionBank.irt_discrimination))
             .filter(
                 QuestionBank.deleted_at.is_(None),
+                QuestionBank.status == ContentStatus.ACTIVE,
+                QuestionBank.skill_area.in_(CAT_SKILL_ENUMS),
+                QuestionBank.question_type.in_(CAT_QUESTION_TYPE_ENUMS),
                 QuestionBank.irt_calibrated == True,
             )
             .scalar()
@@ -544,6 +569,8 @@ class AdaptiveQuestionPoolRepository(BaseRepository[QuestionBank]):
             .filter(
                 QuestionBank.deleted_at.is_(None),
                 QuestionBank.status == ContentStatus.ACTIVE,
+                QuestionBank.skill_area.in_(CAT_SKILL_ENUMS),
+                QuestionBank.question_type.in_(CAT_QUESTION_TYPE_ENUMS),
                 QuestionBank.is_cat_eligible == True,
                 QuestionBank.irt_calibrated == True,
             )

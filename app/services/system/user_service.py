@@ -552,13 +552,15 @@ class UserService(BaseService):
     
     async def get_list_user(
         self,
-        commons: CommonQueryParams, 
-        role: Optional[UserRole], 
-        search: Optional[str], 
-        db: Session, 
-        current_user: User
+        commons: CommonQueryParams,
+        role: Optional[UserRole],
+        search: Optional[str],
+        db: Session,
+        current_user: User,
+        sort_by: Optional[str] = "created_at",
+        sort_order: Optional[str] = "desc",
     ) -> PaginationResponse:
-        
+
         query = db.query(User).filter(User.deleted_at.is_(None))
 
         if search:
@@ -571,6 +573,21 @@ class UserService(BaseService):
 
         if role:
             query = query.filter(User.role == role)
+
+        sort_map = {
+            "createdAt": User.created_at,
+            "created_at": User.created_at,
+            "firstName": User.first_name,
+            "first_name": User.first_name,
+            "email": User.email,
+            "role": User.role,
+            "status": User.status,
+        }
+        order_col = sort_map.get(sort_by or "created_at", User.created_at)
+        if (sort_order or "desc").lower() == "asc":
+            query = query.order_by(order_col.asc(), User.id.asc())
+        else:
+            query = query.order_by(order_col.desc(), User.id.asc())
 
         total = query.count()
 

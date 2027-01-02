@@ -654,3 +654,39 @@ class TestCATBankCoverageBoost:
         )
         assert snap["items"][0]["transcript"] == "We open at nine."
         assert "DUPLICATE_IN_FILE" in snap["items"][1]["review_flags"]
+
+
+class TestCATPoolRepositoryScoping:
+    def test_cat_enums_match_allowed_service_constants(self):
+        from app.repositories.adaptive_quiz_repository import (
+            CAT_QUESTION_TYPE_ENUMS,
+            CAT_SKILL_ENUMS,
+        )
+        from app.services.adaptive_quiz.cat_bank_service import (
+            ALLOWED_CAT_QUESTION_TYPES,
+            ALLOWED_CAT_SKILLS,
+        )
+
+        assert {s.value for s in CAT_SKILL_ENUMS} == ALLOWED_CAT_SKILLS
+        assert {t.value for t in CAT_QUESTION_TYPE_ENUMS} == ALLOWED_CAT_QUESTION_TYPES
+
+    def test_list_questions_filters_to_cat_skills_and_types(self):
+        from app.repositories.adaptive_quiz_repository import (
+            AdaptiveQuestionPoolRepository,
+        )
+
+        repo = AdaptiveQuestionPoolRepository()
+        db = MagicMock()
+        query_mock = db.query.return_value
+        filtered_mock = query_mock.filter.return_value
+        filtered_mock.count.return_value = 0
+        filtered_mock.order_by.return_value.offset.return_value.limit.return_value.all.return_value = []
+
+        items, total = repo.list_questions(db, page=1, page_size=15)
+        assert items == [] and total == 0
+
+        filter_args = query_mock.filter.call_args[0]
+        compiled_clauses = [str(expr) for expr in filter_args]
+        assert any("skill_area" in c and "IN" in c.upper() for c in compiled_clauses)
+        assert any("question_type" in c and "IN" in c.upper() for c in compiled_clauses)
+

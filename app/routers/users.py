@@ -300,11 +300,21 @@ async def list_users(
     commons: CommonQueryParams = Depends(),
     role: Optional[UserRole] = Query(None, description="Filter by user role"),
     search: Optional[str] = Query(None, description="Search in name and email"),
+    sort_by: Optional[str] = Query("created_at", description="Sort field"),
+    sort_order: Optional[str] = Query("desc", description="Sort order: asc or desc"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_role(UserRole.SYSTEM_ADMIN, UserRole.CENTER_ADMIN, UserRole.OFFICE_ADMIN))
 ):
     """List users with filters (admin only)"""
-    data = await user_service.get_list_user(commons=commons, role=role, search=search, db=db, current_user=current_user)
+    data = await user_service.get_list_user(
+        commons=commons,
+        role=role,
+        search=search,
+        db=db,
+        current_user=current_user,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
     return data
 
 @router.get("/overview", response_model=ApiResponse[dict])
