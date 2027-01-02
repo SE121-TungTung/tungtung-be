@@ -29,10 +29,12 @@ class RegistrationOTPStore:
         ttl_seconds: int = OTP_TTL_SECONDS,
         cooldown_seconds: int = OTP_COOLDOWN_SECONDS,
         max_attempts: int = OTP_MAX_ATTEMPTS,
+        key_prefix: str = "reg_otp",
     ):
         self.ttl_seconds = ttl_seconds
         self.cooldown_seconds = cooldown_seconds
         self.max_attempts = max_attempts
+        self.key_prefix = key_prefix
         # In-memory fallback stores:
         # _memory_otps[email] = (otp_code, attempts, expires_at_monotonic)
         # _memory_cooldowns[email] = cooldown_expires_at_monotonic
@@ -43,13 +45,11 @@ class RegistrationOTPStore:
     def _normalize_email(email: str) -> str:
         return email.strip().lower()
 
-    @staticmethod
-    def _otp_key(email: str) -> str:
-        return f"reg_otp:code:{email}"
+    def _otp_key(self, email: str) -> str:
+        return f"{self.key_prefix}:code:{email}"
 
-    @staticmethod
-    def _cooldown_key(email: str) -> str:
-        return f"reg_otp:cooldown:{email}"
+    def _cooldown_key(self, email: str) -> str:
+        return f"{self.key_prefix}:cooldown:{email}"
 
     def _prune_memory(self, now: float) -> None:
         expired_otps = [k for k, (_, _, exp) in self._memory_otps.items() if exp <= now]
@@ -237,3 +237,4 @@ class RegistrationOTPStore:
 
 
 registration_otp_store = RegistrationOTPStore()
+password_setup_otp_store = RegistrationOTPStore(key_prefix="pwd_setup_otp")
