@@ -33,12 +33,74 @@ class RecommendationService:
     Calls tungtung-recommendation AI service for real ML inference + LLM generation.
     """
 
+    CANONICAL_SKILLS = ("reading", "listening", "writing", "speaking")
+
     # ─── Data Aggregation Queries ─────────────────────────────────────
 
     @staticmethod
     def _round_to_half(score: float) -> float:
         clamped = max(0.0, min(9.0, float(score)))
         return round(clamped * 2) / 2
+
+    @classmethod
+    def _extract_canonical_breakdown_scores(cls, skill_breakdown: Any) -> Dict[str, float]:
+        if not isinstance(skill_breakdown, dict):
+            return {}
+        extracted: Dict[str, float] = {}
+        for skill in cls.CANONICAL_SKILLS:
+            info = skill_breakdown.get(skill)
+            if not isinstance(info, dict):
+                continue
+            raw_band = info.get("band")
+            if isinstance(raw_band, (int, float)) and not isinstance(raw_band, bool) and float(raw_band) > 0:
+                extracted[skill] = round(float(raw_band), 2)
+        return extracted
+
+    @classmethod
+    def _is_anomalous_band_payload(cls, payload: Any) -> bool:
+        """Pure check (no DB access) for implausibly low cached predicted_band."""
+        if not isinstance(payload, dict):
+            return False
+        skill_scores = payload.get("skill_scores")
+        predicted_band = payload.get("predicted_band")
+        if not isinstance(skill_scores, dict):
+            return False
+        if not isinstance(predicted_band, (int, float)) or isinstance(predicted_band, bool):
+            return False
+        positive_vals = [
+            float(v)
+            for v in skill_scores.values()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
+        ]
+        if not positive_vals:
+            return False
+        avg = sum(positive_vals) / len(positive_vals)
+        min_plausible = cls._round_to_half(max(0.0, avg - 0.5))
+        return float(predicted_band) < min_plausible
+
+    def _has_student_band_data(self, db: Session, student_id: UUID) -> bool:
+        if self.get_student_skill_scores(db, student_id):
+            return True
+        try:
+            from app.models.adaptive_quiz import AdaptiveQuizSession, AdaptiveSessionStatus
+
+            row = (
+                db.query(AdaptiveQuizSession.estimated_band)
+                .filter(
+                    AdaptiveQuizSession.user_id == student_id,
+                    AdaptiveQuizSession.status == AdaptiveSessionStatus.COMPLETED.value,
+                    AdaptiveQuizSession.estimated_band.isnot(None),
+                    AdaptiveQuizSession.deleted_at.is_(None),
+                )
+                .first()
+            )
+            return (
+                bool(row[0] is not None and (isinstance(row[0], (int, float)) or hasattr(row[0], "__float__")))
+                if row is not None
+                else False
+            )
+        except Exception:
+            return False
 
     @staticmethod
     def _is_empty_onboarding_payload(payload: Any) -> bool:
@@ -297,6 +359,7 @@ class RecommendationService:
                 "estimated_band": float(adaptive_row.estimated_band) if adaptive_row.estimated_band is not None else None,
                 "theta": float(adaptive_row.theta_final) if adaptive_row.theta_final is not None else float(adaptive_row.theta_current),
                 "skill_area": adaptive_row.skill_area.value if hasattr(adaptive_row.skill_area, "value") else (str(adaptive_row.skill_area) if adaptive_row.skill_area else None),
+                "skill_breakdown": adaptive_row.skill_breakdown if isinstance(adaptive_row.skill_breakdown, dict) else None,
             }
             if adaptive_row
             else None
@@ -833,11 +896,56 @@ class RecommendationService:
         daily_minutes = int(target.get("daily_study_minutes") or 45)
         signals = self.get_student_learning_signals(db, student_id, weakest_skill=weakest_skill)
 
-        # Fallback baseline từ Adaptive Quiz nếu chưa có bài thi IELTS full
-        if not skill_scores and signals.get("adaptive_quiz") and signals["adaptive_quiz"].get("estimated_band"):
-            aq_skill = signals["adaptive_quiz"].get("skill_area") or "reading"
-            skill_scores = {aq_skill: float(signals["adaptive_quiz"]["estimated_band"])}
-            weakest_skill = aq_skill
+        # Fallback / enrich canonical skill scores from Adaptive Quiz / Placement Test
+        aq_signal = signals.get("adaptive_quiz") or {}
+        aq_breakdown = self._extract_canonical_breakdown_scores(aq_signal.get("skill_breakdown"))
+        if not skill_scores:
+            if aq_breakdown:
+                skill_scores = dict(aq_breakdown)
+            elif aq_signal.get("estimated_band"):
+                aq_skill = str(aq_signal.get("skill_area") or "reading").lower()
+                skill_scores = {aq_skill: float(aq_signal["estimated_band"])}
+        elif aq_breakdown:
+            for sk, band_val in aq_breakdown.items():
+                if sk not in skill_scores:
+                    skill_scores[sk] = band_val
+
+        # Recompute weakest_skill & difficulty after adaptive-quiz fallback/enrichment
+        canonical_scores = {
+            sk: float(v)
+            for sk, v in skill_scores.items()
+            if sk in self.CANONICAL_SKILLS and isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
+        }
+        if canonical_scores:
+            weakest_skill = min(canonical_scores, key=canonical_scores.get)
+            weakest_score = canonical_scores[weakest_skill]
+        elif skill_scores:
+            mistake_top = (signals.get("mistakes") or {}).get("top_skill")
+            if mistake_top in self.CANONICAL_SKILLS:
+                weakest_skill = mistake_top
+            else:
+                non_mixed = {
+                    sk: float(v)
+                    for sk, v in skill_scores.items()
+                    if sk != "mixed" and isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
+                }
+                weakest_skill = min(non_mixed, key=non_mixed.get) if non_mixed else "reading"
+            positive_all = [
+                float(v)
+                for v in skill_scores.values()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
+            ]
+            weakest_score = min(positive_all) if positive_all else 0.0
+        else:
+            weakest_skill = "unknown"
+            weakest_score = 0.0
+
+        if weakest_score >= 6.0:
+            difficulty = "hard"
+        elif weakest_score >= 4.0:
+            difficulty = "medium"
+        else:
+            difficulty = "easy"
 
         suggested_test_ids = self.get_suggested_test_ids(db, student_id, weakest_skill, difficulty)
 
@@ -893,37 +1001,63 @@ class RecommendationService:
             }
         
         # 3. Enhance recommendation with RAG Materials and Course Suggestion
-        weak_skill = ai_resp.get("weakest_skill", weakest_skill)
+        ai_weak = ai_resp.get("weakest_skill")
+        if ai_weak in (None, "", "unknown", "mixed") and weakest_skill in self.CANONICAL_SKILLS:
+            weak_skill = weakest_skill
+        else:
+            weak_skill = ai_weak or weakest_skill
         materials = await self.get_rag_materials(weak_skill)
-        
+
+        positive_skill_vals = [
+            float(v)
+            for v in skill_scores.values()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0
+        ]
+        current_skill_avg = (
+            sum(positive_skill_vals) / len(positive_skill_vals)
+            if positive_skill_vals
+            else None
+        )
+
         pred_band = ai_resp.get("predicted_band")
         if pred_band is None or pred_band == 0.0:
-            # Query student's average test score
-            attempts_query = db.query(TestAttempt.total_score).filter(
+            # Query student's average IELTS band score (never raw total_score points)
+            attempts_query = db.query(TestAttempt.band_score).filter(
                 TestAttempt.student_id == student_id,
-                TestAttempt.status == AttemptStatus.GRADED
+                TestAttempt.status == AttemptStatus.GRADED,
+                TestAttempt.deleted_at.is_(None),
             ).all()
-            valid_scores = [a[0] for a in attempts_query if a[0] is not None]
+            valid_scores = [
+                float(a[0])
+                for a in attempts_query
+                if a[0] is not None and (isinstance(a[0], (int, float)) or hasattr(a[0], "__float__"))
+            ]
             if valid_scores:
-                pred_band = sum(valid_scores) / len(valid_scores)
+                pred_band = self._round_to_half(sum(valid_scores) / len(valid_scores))
+            elif current_skill_avg is not None:
+                pred_band = self._round_to_half(current_skill_avg)
+            elif aq_signal.get("estimated_band"):
+                pred_band = self._round_to_half(float(aq_signal["estimated_band"]))
             else:
                 pred_band = None
 
+        # Defense-in-depth sanity floor against stale/mis-imputed ML predictions
         pred_cefr = ai_resp.get("predicted_cefr")
+        if current_skill_avg is not None and pred_band is not None:
+            min_plausible = self._round_to_half(max(0.0, current_skill_avg - 0.5))
+            if float(pred_band) < min_plausible:
+                logger.warning(
+                    "Clamping implausible AI predicted_band %.1f to %.1f for student %s (skill_scores=%s)",
+                    float(pred_band),
+                    self._round_to_half(current_skill_avg),
+                    student_id,
+                    skill_scores,
+                )
+                pred_band = self._round_to_half(current_skill_avg)
+                pred_cefr = self._band_to_cefr(pred_band)
+
         if (pred_cefr is None or pred_cefr == "N/A" or pred_cefr == "") and pred_band is not None:
-            # Map band to CEFR
-            if pred_band >= 8.5:
-                pred_cefr = "C2"
-            elif pred_band >= 7.0:
-                pred_cefr = "C1"
-            elif pred_band >= 5.5:
-                pred_cefr = "B2"
-            elif pred_band >= 4.0:
-                pred_cefr = "B1"
-            elif pred_band >= 3.0:
-                pred_cefr = "A2"
-            else:
-                pred_cefr = "A1"
+            pred_cefr = self._band_to_cefr(float(pred_band))
 
         suggested_course = None
         if pred_band is not None:
@@ -974,7 +1108,7 @@ class RecommendationService:
             target_cefr=target.get("target_cefr"),
             predicted_band=pred_band,
             predicted_cefr=pred_cefr,
-            weakest_skill=ai_resp.get("weakest_skill"),
+            weakest_skill=weak_skill,
             estimated_weeks=ai_resp.get("estimated_weeks"),
             recommendation_type=ai_resp.get("recommendation_type"),
             recommendation_data=ai_resp.get("recommendation_data"),
@@ -1076,6 +1210,39 @@ class RecommendationService:
             db.rollback()
             logger.warning(f"Failed to soft-delete today's recommendation log for {student_id}: {e}")
 
+    def invalidate_student_recommendation_cache_sync(
+        self,
+        db: Session,
+        student_id: Optional[UUID],
+    ) -> None:
+        """Synchronous cache invalidation helper for sync endpoints/services."""
+        if not student_id:
+            return
+        now = datetime.now(timezone.utc)
+        today = now.date().isoformat()
+        cache_key = f"rec:{student_id}:{today}"
+
+        if redis_manager.redis_client:
+            try:
+                import anyio
+                anyio.from_thread.run(redis_manager.redis_client.delete, cache_key)
+            except Exception as e:
+                logger.warning(f"Redis sync delete error for {cache_key}: {e}")
+
+        try:
+            start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            stale_logs = db.query(RecommendationLog).filter(
+                RecommendationLog.student_id == student_id,
+                RecommendationLog.generated_at >= start_of_day,
+                RecommendationLog.deleted_at.is_(None),
+            ).all()
+            for row in stale_logs:
+                row.deleted_at = now
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            logger.warning(f"Failed to soft-delete today's recommendation log for {student_id}: {e}")
+
     @staticmethod
     def _serialize_log(log: RecommendationLog) -> Dict[str, Any]:
         return {
@@ -1114,7 +1281,11 @@ class RecommendationService:
                         else parsed
                     )
                     if isinstance(payload, dict) and payload:
-                        if self._is_empty_onboarding_payload(payload) and self.get_student_skill_scores(db, student_id):
+                        should_heal = self._is_anomalous_band_payload(payload) or (
+                            self._is_empty_onboarding_payload(payload)
+                            and self._has_student_band_data(db, student_id)
+                        )
+                        if should_heal:
                             await self.invalidate_student_recommendation_cache(db, student_id)
                         else:
                             return {"data": payload}
@@ -1129,9 +1300,14 @@ class RecommendationService:
             RecommendationLog.deleted_at.is_(None),
         ).order_by(desc(RecommendationLog.generated_at)).first()
 
-        # Self-heal stale onboarding log if student now has scored test data
-        if log and self._is_empty_onboarding_payload(self._serialize_log(log)):
-            if self.get_student_skill_scores(db, student_id):
+        # Self-heal stale onboarding or anomalous predicted_band log
+        if log:
+            serialized = self._serialize_log(log)
+            should_heal_log = self._is_anomalous_band_payload(serialized) or (
+                self._is_empty_onboarding_payload(serialized)
+                and self._has_student_band_data(db, student_id)
+            )
+            if should_heal_log:
                 await self.invalidate_student_recommendation_cache(db, student_id)
                 log = None
 

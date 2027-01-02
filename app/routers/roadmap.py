@@ -107,7 +107,7 @@ def complete_roadmap_unit(
     response_model=ApiResponse[StudentRoadmapResponse],
     summary="Cập nhật mục tiêu Band / ngày thi / thời lượng học và tự động tính lại lộ trình",
 )
-def update_my_roadmap_goal(
+async def update_my_roadmap_goal(
     payload: RoadmapGoalUpdateRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
@@ -119,6 +119,30 @@ def update_my_roadmap_goal(
         expected_exam_date=payload.expected_exam_date,
         daily_study_minutes=payload.daily_study_minutes,
     )
+    try:
+        from sqlalchemy.orm.attributes import flag_modified
+        from app.services.ai.recommendation_service import recommendation_service
+
+        prefs = dict(current_user.preferences or {})
+        changed = False
+        if payload.target_band is not None:
+            band_val = max(4.0, min(9.0, float(payload.target_band)))
+            prefs["target_band"] = band_val
+            prefs["target_cefr"] = recommendation_service._band_to_cefr(band_val)
+            changed = True
+        if payload.expected_exam_date is not None:
+            prefs["expected_exam_date"] = payload.expected_exam_date.isoformat()
+            changed = True
+        if payload.daily_study_minutes is not None:
+            prefs["daily_study_minutes"] = max(15, min(240, int(payload.daily_study_minutes)))
+            changed = True
+        if changed:
+            current_user.preferences = prefs
+            flag_modified(current_user, "preferences")
+            db.commit()
+        await recommendation_service.invalidate_student_recommendation_cache(db, current_user.id)
+    except Exception:
+        pass
     return ApiResponse(
         data=_serialize_roadmap(db, current_user.id),
         message="Đã lưu mục tiêu và tự động cập nhật lộ trình.",
