@@ -9,6 +9,7 @@ from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import APIException
+from app.core.search import build_multi_token_ilike_filter
 from app.models.academic import Class, ClassEnrollment, EnrollmentStatus
 from app.models.test import AttemptStatus, Test, TestAttempt, TestStatus, TestVisibility
 from app.models.user import User, UserRole
@@ -261,15 +262,12 @@ class TestRepository:
         if test_id:
             base_query = base_query.filter(Test.id == test_id)
         if search and search.strip():
-            kw = f"%{search.strip()}%"
-            base_query = base_query.filter(
-                or_(
-                    Test.title.ilike(kw),
-                    User.first_name.ilike(kw),
-                    User.last_name.ilike(kw),
-                    User.email.ilike(kw),
-                )
+            search_filter = build_multi_token_ilike_filter(
+                search,
+                [Test.title, User.first_name, User.last_name, User.email],
             )
+            if search_filter is not None:
+                base_query = base_query.filter(search_filter)
 
         pending_count = base_query.filter(
             TestAttempt.status == AttemptStatus.SUBMITTED

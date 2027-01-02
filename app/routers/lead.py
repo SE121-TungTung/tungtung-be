@@ -5,6 +5,7 @@ from typing import List, Optional
 import uuid
 
 from app.core.database import get_db
+from app.core.search import build_multi_token_ilike_filter
 from app.models.lead import Lead, LeadStatus
 from app.models.user import UserRole
 from app.dependencies import require_role
@@ -49,11 +50,12 @@ def get_leads(
         query = query.filter(Lead.status == status)
         
     if search:
-        query = query.filter(
-            Lead.full_name.ilike(f"%{search}%") | 
-            Lead.email.ilike(f"%{search}%") |
-            Lead.phone.ilike(f"%{search}%")
+        search_filter = build_multi_token_ilike_filter(
+            search,
+            [Lead.full_name, Lead.email, Lead.phone],
         )
+        if search_filter is not None:
+            query = query.filter(search_filter)
         
     total = query.count()
     leads = query.order_by(desc(Lead.created_at)).offset((page - 1) * limit).limit(limit).all()

@@ -13,6 +13,7 @@ from app.services.base import BaseService
 from app.core.config import settings
 from app.core.email_validators import normalize_and_validate_email
 from app.core.exceptions import APIException
+from app.core.search import build_multi_token_ilike_filter
 from app.core.otp_store import OTP_TTL_SECONDS, password_setup_otp_store, registration_otp_store
 from app.core.security import (
     verify_password,
@@ -63,8 +64,78 @@ class UserService(BaseService):
         super().__init__(user_repository)
         self.repository = user_repository
     
-    async def create_user(self, db: Session, user_create: UserCreate, created_by: Optional[uuid.UUID] = None, default_class_id: Optional[uuid.UUID] = None, background_tasks: BackgroundTasks = None) -> User:
+    _CENTER_ADMIN_MANAGED_ROLES = frozenset({
+        UserRole.OFFICE_ADMIN,
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.STUDENT,
+        UserRole.GUEST,
+        UserRole.GUEST_STUDENT,
+    })
+    _OFFICE_ADMIN_MANAGED_ROLES = frozenset({
+        UserRole.TEACHER,
+        UserRole.TA,
+        UserRole.STUDENT,
+        UserRole.GUEST,
+        UserRole.GUEST_STUDENT,
+    })
+
+    def assert_can_manage_user(
+        self,
+        actor: User,
+        target_role: UserRole,
+        target_user_id: Optional[uuid.UUID] = None,
+        action: str = "update",
+    ) -> None:
+        """Enforce hierarchical RBAC rules for user CRUD actions."""
+        if actor.role == UserRole.SYSTEM_ADMIN:
+            if action == "delete" and target_user_id is not None and target_user_id == actor.id:
+                raise APIException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    code="CANNOT_DELETE_SELF",
+                    message="Không thể tự xóa tài khoản đang đăng nhập.",
+                )
+            return
+
+        if actor.role == UserRole.CENTER_ADMIN:
+            if action == "update" and target_user_id is not None and target_user_id == actor.id:
+                return
+            if action == "delete" and target_user_id is not None and target_user_id == actor.id:
+                raise APIException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    code="CANNOT_DELETE_SELF",
+                    message="Không thể tự xóa tài khoản đang đăng nhập.",
+                )
+            if target_role in self._CENTER_ADMIN_MANAGED_ROLES:
+                return
+            raise APIException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                code="INSUFFICIENT_ROLE_HIERARCHY",
+                message="Quản lý trung tâm không có quyền tạo, chỉnh sửa hoặc xóa tài khoản Quản trị cấp cao.",
+            )
+
+        if actor.role == UserRole.OFFICE_ADMIN:
+            if action == "update" and target_user_id is not None and target_user_id == actor.id:
+                return
+            if action in ("create", "update") and target_role in self._OFFICE_ADMIN_MANAGED_ROLES:
+                return
+            raise APIException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                code="INSUFFICIENT_ROLE_HIERARCHY",
+                message="Admin văn phòng không có quyền thao tác trên nhóm tài khoản quản trị.",
+            )
+
+        raise APIException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="FORBIDDEN",
+            message="Bạn không có quyền thực hiện thao tác này.",
+        )
+
+    async def create_user(self, db: Session, user_create: UserCreate, created_by: Optional[uuid.UUID] = None, default_class_id: Optional[uuid.UUID] = None, background_tasks: BackgroundTasks = None, actor: Optional[User] = None) -> User:
         try:
+            if actor is not None:
+                self.assert_can_manage_user(actor, user_create.role, action="create")
+
             # Check if a non-deleted user already exists
             existing_user = self.repository.get_by_email(db, user_create.email)
             if existing_user:
@@ -135,8 +206,12 @@ class UserService(BaseService):
         except Exception as e:
             raise e
         
-    async def bulk_create_users(self, db: Session, request: BulkImportRequest, created_by: Optional[uuid.UUID] = None) -> List[User]:
+    async def bulk_create_users(self, db: Session, request: BulkImportRequest, created_by: Optional[uuid.UUID] = None, actor: Optional[User] = None) -> List[User]:
         """Bulk create users, generate password and send email for each."""
+        if actor is not None:
+            for user_data_in in request.users:
+                self.assert_can_manage_user(actor, user_data_in.role, action="create")
+
         created_users = []
          
         # Lặp qua danh sách users từ request.users
@@ -552,25 +627,42 @@ class UserService(BaseService):
     
     async def get_list_user(
         self,
-        commons: CommonQueryParams, 
-        role: Optional[UserRole], 
-        search: Optional[str], 
-        db: Session, 
-        current_user: User
+        commons: CommonQueryParams,
+        role: Optional[UserRole],
+        search: Optional[str],
+        db: Session,
+        current_user: User,
+        sort_by: Optional[str] = "created_at",
+        sort_order: Optional[str] = "desc",
     ) -> PaginationResponse:
-        
+
         query = db.query(User).filter(User.deleted_at.is_(None))
 
         if search:
-            search_filter = or_(
-                User.first_name.ilike(f"%{search}%"),
-                User.last_name.ilike(f"%{search}%"),
-                User.email.ilike(f"%{search}%")
+            search_filter = build_multi_token_ilike_filter(
+                search,
+                [User.first_name, User.last_name, User.email, User.phone],
             )
-            query = query.filter(search_filter)
+            if search_filter is not None:
+                query = query.filter(search_filter)
 
         if role:
             query = query.filter(User.role == role)
+
+        sort_map = {
+            "createdAt": User.created_at,
+            "created_at": User.created_at,
+            "firstName": User.first_name,
+            "first_name": User.first_name,
+            "email": User.email,
+            "role": User.role,
+            "status": User.status,
+        }
+        order_col = sort_map.get(sort_by or "created_at", User.created_at)
+        if (sort_order or "desc").lower() == "asc":
+            query = query.order_by(order_col.asc(), User.id.asc())
+        else:
+            query = query.order_by(order_col.desc(), User.id.asc())
 
         total = query.count()
 
@@ -590,13 +682,15 @@ class UserService(BaseService):
             meta=meta
         )
     
-    async def update_user(self, db: Session, user_id: uuid.UUID, user_update: UserUpdate, avatar_file: Optional[UploadFile], id_updated_by) -> User:
+    async def update_user(self, db: Session, user_id: uuid.UUID, user_update: UserUpdate, avatar_file: Optional[UploadFile], id_updated_by, actor: Optional[User] = None) -> User:
         user = await self.get(db, user_id)
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="User not found"
             )
+        if actor is not None and actor.id != user.id:
+            self.assert_can_manage_user(actor, user.role, target_user_id=user.id, action="update")
         
         if avatar_file:
             try:
@@ -654,7 +748,59 @@ class UserService(BaseService):
             )
 
 
-        return self.repository.update(db, db_obj=user, obj_in=update_data)
+        updated_user = self.repository.update(db, db_obj=user, obj_in=update_data)
+
+        # Two-way sync: if teacher_type / contract_type changed and a custom payroll override exists, keep contract_type aligned
+        if "teacher_type" in update_data or "contract_type" in update_data:
+            from app.models.kpi import TeacherPayrollConfig
+            from app.services.kpi.payroll_service import derive_payroll_contract_type
+
+            payroll_cfg = (
+                db.query(TeacherPayrollConfig)
+                .filter(TeacherPayrollConfig.teacher_id == updated_user.id)
+                .first()
+            )
+            if payroll_cfg is not None:
+                derived_contract = derive_payroll_contract_type(updated_user)
+                if payroll_cfg.contract_type != derived_contract:
+                    payroll_cfg.contract_type = derived_contract
+                    db.commit()
+
+        return updated_user
+
+    async def delete_user(self, db: Session, user_id: uuid.UUID, actor: User) -> None:
+        user = (
+            db.query(User)
+            .filter(User.id == user_id, User.deleted_at.is_(None))
+            .first()
+        )
+        if not user:
+            raise APIException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                code="USER_NOT_FOUND",
+                message="Không tìm thấy người dùng.",
+            )
+        self.assert_can_manage_user(actor, user.role, target_user_id=user.id, action="delete")
+
+        old_values = {
+            "email": user.email,
+            "role": user.role.value,
+            "status": user.status.value if hasattr(user.status, "value") else str(user.status),
+        }
+        user.deleted_at = datetime.now(timezone.utc)
+        user.status = UserStatus.INACTIVE
+        user.updated_by = actor.id
+
+        audit_service.log(
+            db=db,
+            user_id=actor.id,
+            action=AuditAction.DELETE,
+            table_name="users",
+            record_id=user.id,
+            old_values=old_values,
+            new_values={"status": UserStatus.INACTIVE.value, "deleted_at": user.deleted_at.isoformat()},
+        )
+        db.commit()
     
     async def change_password(self, db: Session, user: User, password_update: UserPasswordUpdate) -> User:
         if not user.password_hash:

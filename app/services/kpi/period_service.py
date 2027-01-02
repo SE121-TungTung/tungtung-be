@@ -111,8 +111,17 @@ class KPIPeriodService:
                     config = sc
                     break
 
-            # Prefer contract_type from TeacherPayrollConfig, fallback to UserRole
-            fallback_key = "FULL_TIME" if teacher.role == UserRole.TEACHER else "PART_TIME"
+            # Prefer contract_type from TeacherPayrollConfig, then User profile attributes, then UserRole
+            has_profile_attrs = bool(
+                getattr(teacher, "teacher_type", None)
+                or getattr(teacher, "contract_type", None)
+            )
+            if has_profile_attrs:
+                from app.services.kpi.payroll_service import derive_payroll_contract_type
+
+                fallback_key = derive_payroll_contract_type(teacher).value
+            else:
+                fallback_key = "FULL_TIME" if teacher.role == UserRole.TEACHER else "PART_TIME"
             config_key = (
                 config.contract_type.value
                 if config and config.contract_type

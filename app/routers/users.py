@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, status, Query, BackgroundTasks, UploadFi
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from app.core.database import get_db
+from app.core.search import build_multi_token_ilike_filter
 from app.dependencies import get_current_active_user, get_current_admin_user, get_current_user, CommonQueryParams, require_any_role, require_role
 from app.schemas.system.user import (
     UserResponse,
@@ -24,23 +25,13 @@ from app.models.user import User, UserRole, UserStatus
 from app.models.academic import ClassEnrollment, Class
 import json
 from uuid import UUID
-from app.routers.generator import create_crud_router
 from app.models.session_attendance import ClassSession
 
 from app.schemas.base_schema import ApiResponse, PaginationResponse
 from app.core.route import ResponseWrapperRoute
 from app.core.exceptions import APIException
 
-delete_user_router = create_crud_router(
-    model=User,
-    db_dependency=get_db,
-    auth_dependency=get_current_admin_user,
-    exclude_routes=["create", "update", "list", "get"],
-    prefix=""
-)
-
 router = APIRouter(route_class=ResponseWrapperRoute, prefix="/users", tags=["Users"])
-router.include_router(delete_user_router, prefix="")
 
 
 @router.get("/me", response_model=ApiResponse[UserResponse])
@@ -279,20 +270,20 @@ async def create_user(
         description="ID của lớp học mà sinh viên sẽ được tự động gán vào (Enrollment ban đầu)"
     ),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_role(UserRole.SYSTEM_ADMIN))
+    current_user: User = Depends(require_any_role(UserRole.SYSTEM_ADMIN, UserRole.CENTER_ADMIN, UserRole.OFFICE_ADMIN))
 ):
-    """Create new user (admin only)"""
-    data = await user_service.create_user(db, user_create, current_user.id, default_class_id=default_class_id, background_tasks=background_tasks)
+    """Create new user (hierarchical admin RBAC)"""
+    data = await user_service.create_user(db, user_create, current_user.id, default_class_id=default_class_id, background_tasks=background_tasks, actor=current_user)
     return ApiResponse(data=UserResponse.model_validate(data, from_attributes=True))
 
 @router.post("/bulk", response_model=ApiResponse[List[UserResponse]], status_code=status.HTTP_201_CREATED)
 async def bulk_create_users(
     request: BulkImportRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_role(UserRole.SYSTEM_ADMIN))
+    current_user: User = Depends(require_any_role(UserRole.SYSTEM_ADMIN, UserRole.CENTER_ADMIN))
 ):
     """Bulk create users from a list with auto-generated passwords and email notifications (admin only)."""
-    data = await user_service.bulk_create_users(db, request, current_user.id)
+    data = await user_service.bulk_create_users(db, request, current_user.id, actor=current_user)
     return ApiResponse(data=[UserResponse.model_validate(item, from_attributes=True) for item in data])
 
 @router.get("", response_model=PaginationResponse[UserResponse])
@@ -300,11 +291,21 @@ async def list_users(
     commons: CommonQueryParams = Depends(),
     role: Optional[UserRole] = Query(None, description="Filter by user role"),
     search: Optional[str] = Query(None, description="Search in name and email"),
+    sort_by: Optional[str] = Query("created_at", description="Sort field"),
+    sort_order: Optional[str] = Query("desc", description="Sort order: asc or desc"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_any_role(UserRole.SYSTEM_ADMIN, UserRole.CENTER_ADMIN, UserRole.OFFICE_ADMIN))
 ):
     """List users with filters (admin only)"""
-    data = await user_service.get_list_user(commons=commons, role=role, search=search, db=db, current_user=current_user)
+    data = await user_service.get_list_user(
+        commons=commons,
+        role=role,
+        search=search,
+        db=db,
+        current_user=current_user,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
     return data
 
 @router.get("/overview", response_model=ApiResponse[dict])
@@ -338,14 +339,12 @@ async def list_teacher_directory(
         User.status == UserStatus.ACTIVE,
     )
     if search:
-        term = f"%{search.strip()}%"
-        query = query.filter(
-            or_(
-                User.first_name.ilike(term),
-                User.last_name.ilike(term),
-                User.email.ilike(term),
-            )
+        search_filter = build_multi_token_ilike_filter(
+            search,
+            [User.first_name, User.last_name, User.email, User.phone],
         )
+        if search_filter is not None:
+            query = query.filter(search_filter)
     teachers = (
         query.order_by(User.first_name, User.last_name)
         .limit(limit)
@@ -388,9 +387,20 @@ async def update_user(
     update_form: UserUpdateForm = Depends(),
     avatar_file: Optional[UploadFile] = File(None, description="Avatar image file"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_role(UserRole.SYSTEM_ADMIN))
+    current_user: User = Depends(require_any_role(UserRole.SYSTEM_ADMIN, UserRole.CENTER_ADMIN, UserRole.OFFICE_ADMIN))
 ):
-    """Update user (admin only)"""
+    """Update user (hierarchical admin RBAC)"""
     user_update = update_form.to_update_schema(UserUpdate)
-    data = await user_service.update_user(db, user_id, user_update, avatar_file, id_updated_by=current_user.id)
+    data = await user_service.update_user(db, user_id, user_update, avatar_file, id_updated_by=current_user.id, actor=current_user)
     return ApiResponse(data=UserResponse.model_validate(data, from_attributes=True))
+
+
+@router.delete("/{user_id}", response_model=ApiResponse[str])
+async def delete_user(
+    user_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_any_role(UserRole.SYSTEM_ADMIN, UserRole.CENTER_ADMIN))
+):
+    """Soft-delete user (hierarchical admin RBAC)"""
+    await user_service.delete_user(db, user_id, actor=current_user)
+    return ApiResponse(data="Deleted successfully", message="Đã xóa người dùng thành công.")

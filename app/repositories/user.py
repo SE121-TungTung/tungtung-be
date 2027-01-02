@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import and_, or_, func
 from app.repositories.base import BaseRepository
 from app.models.user import User, UserRole, UserStatus
+from app.core.search import build_multi_token_ilike_filter
 from app.core.security import get_password_hash, verify_password
 
 from app.services.academic.enrollment_service import class_enrollment_service
@@ -85,18 +86,14 @@ class UserRepository(BaseRepository[User]):
         )
     
     def search_users(self, db: Session, query: str, skip: int = 0, limit: int = 100) -> List[User]:
-        search_filter = or_(
-            User.first_name.ilike(f"%{query}%"),
-            User.last_name.ilike(f"%{query}%"),
-            User.email.ilike(f"%{query}%")
+        search_filter = build_multi_token_ilike_filter(
+            query,
+            [User.first_name, User.last_name, User.email, User.phone],
         )
-        return (
-            db.query(User)
-            .filter(search_filter, User.deleted_at.is_(None))
-            .offset(skip)
-            .limit(limit)
-            .all()
-        )
+        q = db.query(User).filter(User.deleted_at.is_(None))
+        if search_filter is not None:
+            q = q.filter(search_filter)
+        return q.offset(skip).limit(limit).all()
 
 # Initialize repository instance
 user_repository = UserRepository()

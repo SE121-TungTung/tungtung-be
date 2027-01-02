@@ -454,6 +454,24 @@ class SalaryDisputeCreate(BaseModel):
 # Teacher Payroll Config
 # ============================================================================
 
+class PayrollTierDefaults(BaseModel):
+    base_salary     : float = Field(default=0, ge=0)
+    lesson_rate     : float = Field(default=0, ge=0)
+    max_kpi_bonus   : float = Field(default=0, ge=0)
+    fixed_allowance : float = Field(default=0, ge=0)
+
+
+class SystemPayrollDefaultsResponse(BaseModel):
+    full_time         : PayrollTierDefaults
+    part_time         : PayrollTierDefaults
+    native            : PayrollTierDefaults
+    native_multiplier : float = Field(default=1.0, gt=0)
+
+
+class SystemPayrollDefaultsUpdate(SystemPayrollDefaultsResponse):
+    pass
+
+
 class TeacherPayrollConfigUpdate(BaseModel):
     contract_type   : ContractType
     base_salary     : float = Field(default=0, ge=0)
@@ -462,14 +480,28 @@ class TeacherPayrollConfigUpdate(BaseModel):
     fixed_allowance : float = Field(default=0, ge=0)
 
 class TeacherPayrollConfigResponse(TeacherPayrollConfigUpdate):
-    teacher_id : UUID
-    updated_at : datetime
+    teacher_id         : UUID
+    updated_at         : Optional[datetime] = None
+    is_custom          : bool = True
+    user_teacher_type  : Optional[str] = None
+    user_contract_type : Optional[str] = None
     model_config = ConfigDict(from_attributes=True)
 
 
 # ============================================================================
 # Salary
 # ============================================================================
+
+class SalarySummaryResponse(BaseModel):
+    total_records                   : int = 0
+    draft_count                     : int = 0
+    approved_count                  : int = 0
+    paid_count                      : int = 0
+    open_disputes_count             : int = 0
+    total_base_salary               : float = 0.0
+    total_kpi_bonus                 : float = 0.0
+    total_allowance_and_adjustments : float = 0.0
+    total_net_salary                : float = 0.0
 
 class SalaryResponse(BaseModel):
     id                : UUID
@@ -524,6 +556,33 @@ class PayrollRunCreate(BaseModel):
     period: str = Field(..., pattern=PERIOD_REGEX)
 
 
+class PayrollPrecheckUnapprovedItem(BaseModel):
+    record_id       : UUID
+    staff_id        : UUID
+    staff_name      : str
+    staff_email     : str
+    staff_role      : str
+    approval_status : ApprovalStatus
+    total_score     : Optional[float] = None
+
+
+class PayrollPrecheckMissingConfigUser(BaseModel):
+    user_id    : UUID
+    first_name : str
+    last_name  : str
+    full_name  : str
+    email      : str
+    role       : str
+
+
+class PayrollPrecheckDisputeItem(BaseModel):
+    dispute_id    : UUID
+    kpi_record_id : Optional[UUID] = None
+    teacher_id    : UUID
+    teacher_name  : str
+    reason        : str
+
+
 class PayrollPrecheckResponse(BaseModel):
     period                       : str
     kpi_period_id                : Optional[UUID] = None
@@ -532,7 +591,13 @@ class PayrollPrecheckResponse(BaseModel):
     unapproved_kpi_count         : int = 0
     pending_disputes_count       : int = 0
     missing_payroll_config_count : int = 0
+    custom_config_count          : int = 0
+    default_config_count         : int = 0
+    ready_to_pay_count           : int = 0
     warnings                     : List[str] = Field(default_factory=list)
+    unapproved_kpi_items         : List[PayrollPrecheckUnapprovedItem] = Field(default_factory=list)
+    missing_payroll_config_users : List[PayrollPrecheckMissingConfigUser] = Field(default_factory=list)
+    pending_disputes             : List[PayrollPrecheckDisputeItem] = Field(default_factory=list)
     can_run                      : bool = False
 
 
