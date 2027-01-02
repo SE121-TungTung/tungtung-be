@@ -304,3 +304,200 @@ async def test_ai_grade_writing_enriches_rule_fallback_without_changing_scores()
     assert raw["feedbackSource"] == "gemini_enriched"
     assert "3 từ" in raw["shortFeedback"]["taskResponse"]
     assert "Gemini" in raw["detailedFeedback"]
+
+
+@pytest.mark.asyncio
+async def test_generate_recommendation_clamps_buggy_ai_prediction_for_placement_mixed():
+    service = RecommendationService()
+    student_id = uuid4()
+    db = MagicMock()
+
+    # Case 1: Placement test with skill_area="mixed" and NO skill_breakdown
+    signals_no_breakdown = {
+        "adaptive_quiz": {
+            "estimated_band": 6.5,
+            "theta": 0.1,
+            "skill_area": "mixed",
+            "skill_breakdown": None,
+        },
+        "mistakes": {"unresolved_count": 0, "top_skill": None},
+        "flashcards": {"due_today": 0, "suggested_decks": []},
+        "pronunciation": {"average_score": None, "weak_phonemes": []},
+        "streak": {"current_streak": 0, "longest_streak": 0},
+        "suggested_tests": [],
+    }
+    buggy_ai_resp = {
+        "predicted_band": 1.5,
+        "predicted_cefr": "A1",
+        "weakest_skill": "unknown",
+        "estimated_weeks": 20,
+        "recommendation_type": "daily_practice",
+        "recommendation_data": {"title": "Test", "tips": {}},
+        "learning_path": {"estimated_weeks": 20, "milestones": [], "narrative": "x"},
+    }
+
+    with (
+        patch.object(service, "get_student_skill_scores", return_value={}),
+        patch.object(service, "get_student_enrollment_data", return_value={"attendance_rate": 0.0, "days_enrolled": 0}),
+        patch.object(service, "get_student_target", return_value={"target_band": 7.5, "daily_study_minutes": 45}),
+        patch.object(service, "get_recent_ai_feedback", return_value=[]),
+        patch.object(service, "get_student_learning_signals", return_value=signals_no_breakdown),
+        patch.object(service, "get_suggested_test_ids", return_value=[]),
+        patch.object(service, "get_score_history", return_value=[]),
+        patch.object(service, "get_days_since_last_activity", return_value=0),
+        patch.object(service, "call_ai_service", new=AsyncMock(return_value=buggy_ai_resp)),
+        patch.object(service, "get_rag_materials", new=AsyncMock(return_value=[])),
+        patch.object(service, "get_suggested_course", return_value=None),
+    ):
+        log = await service.generate_recommendation(db, student_id)
+        assert log.predicted_band == 6.5
+        assert log.predicted_cefr == "B2"
+        assert log.weakest_skill == "reading"
+
+    # Case 2: Placement test WITH canonical skill_breakdown
+    signals_with_breakdown = {
+        "adaptive_quiz": {
+            "estimated_band": 6.5,
+            "theta": 0.1,
+            "skill_area": "mixed",
+            "skill_breakdown": {
+                "reading": {"band": 7.0, "theta": 0.6},
+                "listening": {"band": 6.0, "theta": -0.2},
+            },
+        },
+        "mistakes": {"unresolved_count": 0, "top_skill": None},
+        "flashcards": {"due_today": 0, "suggested_decks": []},
+        "pronunciation": {"average_score": None, "weak_phonemes": []},
+        "streak": {"current_streak": 0, "longest_streak": 0},
+        "suggested_tests": [],
+    }
+
+    with (
+        patch.object(service, "get_student_skill_scores", return_value={}),
+        patch.object(service, "get_student_enrollment_data", return_value={"attendance_rate": 0.0, "days_enrolled": 0}),
+        patch.object(service, "get_student_target", return_value={"target_band": 7.5, "daily_study_minutes": 45}),
+        patch.object(service, "get_recent_ai_feedback", return_value=[]),
+        patch.object(service, "get_student_learning_signals", return_value=signals_with_breakdown),
+        patch.object(service, "get_suggested_test_ids", return_value=[]),
+        patch.object(service, "get_score_history", return_value=[]),
+        patch.object(service, "get_days_since_last_activity", return_value=0),
+        patch.object(service, "call_ai_service", new=AsyncMock(return_value=buggy_ai_resp)),
+        patch.object(service, "get_rag_materials", new=AsyncMock(return_value=[])),
+        patch.object(service, "get_suggested_course", return_value=None),
+    ):
+        log2 = await service.generate_recommendation(db, student_id)
+        assert log2.skill_scores == {"reading": 7.0, "listening": 6.0}
+        assert log2.predicted_band == 6.5
+        assert log2.predicted_cefr == "B2"
+        assert log2.weakest_skill == "listening"
+
+
+@pytest.mark.asyncio
+async def test_get_today_self_heals_anomalous_band_in_redis_and_db():
+    service = RecommendationService()
+    student_id = uuid4()
+    anomalous_payload = {
+        "id": str(uuid4()),
+        "student_id": str(student_id),
+        "skill_scores": {"mixed": 6.5},
+        "predicted_band": 1.5,
+        "predicted_cefr": "A1",
+        "recommendation_type": "daily_practice",
+        "learning_path": {
+            "estimated_weeks": 20,
+            "milestones": [{"month": 1, "target_band": 2.0, "target_cefr": "A1", "focus": "Basics"}],
+            "narrative": "Stale",
+        },
+    }
+    fresh_log = SimpleNamespace(
+        id=uuid4(),
+        student_id=student_id,
+        generated_at=datetime.now(timezone.utc),
+        is_read=False,
+        skill_scores={"mixed": 6.5},
+        attendance_rate=0.0,
+        target_band=7.5,
+        target_cefr="C1",
+        predicted_band=6.5,
+        predicted_cefr="B2",
+        weakest_skill="reading",
+        estimated_weeks=8,
+        recommendation_type="daily_practice",
+        recommendation_data={"title": "Luyện Reading"},
+        learning_path={
+            "estimated_weeks": 8,
+            "milestones": [{"month": 1, "target_band": 7.0, "target_cefr": "C1", "focus": "Reading"}],
+            "narrative": "Recovered",
+        },
+    )
+
+    # Redis hit with anomalous 1.5 vs 6.5
+    fake_redis = AsyncMock()
+    fake_redis.get.return_value = json.dumps(anomalous_payload)
+    db = MagicMock()
+    db.query.return_value.filter.return_value.order_by.return_value.first.return_value = None
+    db.query.return_value.filter.return_value.all.return_value = []
+
+    with (
+        patch("app.services.ai.recommendation_service.redis_manager") as mock_rm,
+        patch.object(service, "generate_recommendation", new=AsyncMock(return_value=fresh_log)) as mock_gen,
+    ):
+        mock_rm.redis_client = fake_redis
+        res = await service.get_today(db, student_id)
+        mock_gen.assert_awaited_once_with(db, student_id)
+        fake_redis.delete.assert_awaited_once()
+        assert res["data"]["predicted_band"] == 6.5
+
+    # DB hit with anomalous 1.5 vs 6.5 (no Redis)
+    stale_db_log = SimpleNamespace(
+        id=uuid4(),
+        student_id=student_id,
+        generated_at=datetime.now(timezone.utc),
+        is_read=False,
+        skill_scores={"mixed": 6.5},
+        attendance_rate=0.0,
+        target_band=7.5,
+        target_cefr="C1",
+        predicted_band=1.5,
+        predicted_cefr="A1",
+        weakest_skill="unknown",
+        estimated_weeks=20,
+        recommendation_type="daily_practice",
+        recommendation_data={"title": "Stale"},
+        learning_path={
+            "estimated_weeks": 20,
+            "milestones": [{"month": 1, "target_band": 2.0, "target_cefr": "A1", "focus": "Basics"}],
+            "narrative": "Stale",
+        },
+    )
+    db2 = MagicMock()
+    db2.query.return_value.filter.return_value.order_by.return_value.first.return_value = stale_db_log
+    db2.query.return_value.filter.return_value.all.return_value = []
+
+    with (
+        patch("app.services.ai.recommendation_service.redis_manager") as mock_rm,
+        patch.object(service, "generate_recommendation", new=AsyncMock(return_value=fresh_log)) as mock_gen2,
+    ):
+        mock_rm.redis_client = None
+        res2 = await service.get_today(db2, student_id)
+        mock_gen2.assert_awaited_once_with(db2, student_id)
+        assert res2["data"]["predicted_band"] == 6.5
+
+
+def test_invalidate_student_recommendation_cache_sync_soft_deletes():
+    service = RecommendationService()
+    student_id = uuid4()
+    row = SimpleNamespace(student_id=student_id, deleted_at=None)
+    q = MagicMock()
+    q.filter.return_value = q
+    q.all.return_value = [row]
+    db = MagicMock()
+    db.query.return_value = q
+
+    with patch("app.services.ai.recommendation_service.redis_manager") as mock_rm:
+        mock_rm.redis_client = None
+        service.invalidate_student_recommendation_cache_sync(db, student_id)
+        assert row.deleted_at is not None
+        assert isinstance(row.deleted_at, datetime)
+        q.delete.assert_not_called()
+        db.commit.assert_called_once()

@@ -890,6 +890,14 @@ class AdaptiveQuizService:
                 )
         except Exception:
             pass
+        try:
+            from app.services.ai.recommendation_service import recommendation_service
+
+            recommendation_service.invalidate_student_recommendation_cache_sync(
+                db, session.user_id
+            )
+        except Exception:
+            pass
 
     def assign_placement_test(
         self,
