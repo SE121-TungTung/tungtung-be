@@ -76,6 +76,14 @@ class User(BaseModel):
     def username(self) -> str:
         return self.email.split("@")[0] if self.email else ""
 
+    @property
+    def has_password(self) -> bool:
+        return bool(self.password_hash)
+
+    @property
+    def google_linked(self) -> bool:
+        return bool(self.supabase_uid)
+
 
 # class PasswordResetToken(BaseModel):
 #     __tablename__ = "password_reset_tokens"

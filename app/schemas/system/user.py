@@ -67,26 +67,52 @@ class UserUpdateForm(BaseModel):
                     data[json_key] = json.loads(stripped)
         return user_update_schema_class(**data)
 
+def _validate_password_strength(v: str) -> str:
+    if len(v) < 8:
+        raise ValueError('Password must be at least 8 characters long')
+    if not any(c.isupper() for c in v):
+        raise ValueError('Password must contain at least one uppercase letter')
+    if not any(c.islower() for c in v):
+        raise ValueError('Password must contain at least one lowercase letter')
+    if not any(c.isdigit() for c in v):
+        raise ValueError('Password must contain at least one digit')
+    return v
+
+
 class UserPasswordUpdate(BaseModel):
     current_password: str
     new_password: str = Field(..., min_length=8)
-    
+
     @field_validator('new_password')
     def validate_password(cls, v):
-        if len(v) < 8:
-            raise ValueError('Password must be at least 8 characters long')
-        if not any(c.isupper() for c in v):
-            raise ValueError('Password must contain at least one uppercase letter')
-        if not any(c.islower() for c in v):
-            raise ValueError('Password must contain at least one lowercase letter')
-        if not any(c.isdigit() for c in v):
-            raise ValueError('Password must contain at least one digit')
-        return v
+        return _validate_password_strength(v)
+
+
+class PasswordSetupOtpResponse(BaseModel):
+    sent: bool
+    expires_in_seconds: int
+
+
+class PasswordSetupConfirm(BaseModel):
+    otp_code: str = Field(..., min_length=6, max_length=6)
+    new_password: str = Field(..., min_length=8)
+
+    @field_validator('new_password')
+    def validate_password(cls, v):
+        return _validate_password_strength(v)
+
+
+class GoogleLinkRequest(BaseModel):
+    supabase_access_token: str = Field(..., min_length=10)
+
 
 class UserResponse(UserBase):
     id: UUID
     role: UserRole
     status: UserStatus
+    auth_provider: Optional[str] = None
+    has_password: bool = False
+    google_linked: bool = False
     avatar_url: Optional[str] = None
     last_login: Optional[datetime] = None
     emergency_contact: Optional[Dict[str, Any]] = None

@@ -4,7 +4,21 @@ from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from app.core.database import get_db
 from app.dependencies import get_current_active_user, get_current_admin_user, get_current_user, CommonQueryParams, require_any_role, require_role
-from app.schemas.system.user import UserResponse, UserCreate, UserUpdate, UserPasswordUpdate, UserListResponse, BulkImportRequest, UserUpdateForm, ClassWithMembersResponse, TargetBandRequest, TeacherDirectoryItem
+from app.schemas.system.user import (
+    UserResponse,
+    UserCreate,
+    UserUpdate,
+    UserPasswordUpdate,
+    PasswordSetupConfirm,
+    PasswordSetupOtpResponse,
+    GoogleLinkRequest,
+    UserListResponse,
+    BulkImportRequest,
+    UserUpdateForm,
+    ClassWithMembersResponse,
+    TargetBandRequest,
+    TeacherDirectoryItem,
+)
 from app.services.system.user_service import user_service
 from app.models.user import User, UserRole, UserStatus
 from app.models.academic import ClassEnrollment, Class
@@ -114,6 +128,66 @@ async def change_password(
     """Change current user password"""
     await user_service.change_password(db, current_user, password_update)
     return ApiResponse(data="Password changed successfully")
+
+
+@router.post("/me/password-setup/request-otp", response_model=ApiResponse[PasswordSetupOtpResponse])
+async def request_password_setup_otp(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Send OTP to current Google-authenticated user's email to set an initial password."""
+    result = await user_service.request_password_setup_otp(db, current_user)
+    return ApiResponse(data=PasswordSetupOtpResponse(**result))
+
+
+@router.post("/me/password-setup", response_model=ApiResponse[UserResponse])
+async def confirm_password_setup(
+    payload: PasswordSetupConfirm,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Set initial password for an OAuth-only account after verifying OTP."""
+    updated = await user_service.confirm_password_setup(
+        db,
+        current_user,
+        payload.otp_code,
+        payload.new_password,
+    )
+    return ApiResponse(
+        data=UserResponse.model_validate(updated, from_attributes=True),
+        message="Thiết lập mật khẩu thành công.",
+    )
+
+
+@router.post("/me/oauth/google/link", response_model=ApiResponse[UserResponse])
+async def link_google_account(
+    payload: GoogleLinkRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Link a verified Google OAuth identity to the current account."""
+    updated = await user_service.link_google_account(
+        db,
+        current_user,
+        payload.supabase_access_token,
+    )
+    return ApiResponse(
+        data=UserResponse.model_validate(updated, from_attributes=True),
+        message="Liên kết tài khoản Google thành công.",
+    )
+
+
+@router.delete("/me/oauth/google/link", response_model=ApiResponse[UserResponse])
+async def unlink_google_account(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Unlink Google OAuth identity from the current account (requires local password)."""
+    updated = await user_service.unlink_google_account(db, current_user)
+    return ApiResponse(
+        data=UserResponse.model_validate(updated, from_attributes=True),
+        message="Đã hủy liên kết tài khoản Google.",
+    )
 
 @router.put("/me/target-band", response_model=ApiResponse[UserResponse])
 async def update_target_band(
