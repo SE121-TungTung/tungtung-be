@@ -7,15 +7,15 @@
     <style>
         body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; margin: 0; padding: 0; background-color: #f4f4f4; }
         .container { max-width: 600px; margin: 20px auto; padding: 0; border: 1px solid #ddd; background-color: white; border-radius: 8px; overflow: hidden; }
-        .header { background-color: #4F46E5; color: white; padding: 25px; text-align: center; }
+        .header { background-color: #175676; color: white; padding: 25px; text-align: center; border-bottom: 4px solid #d62839; }
         .header h1 { margin: 0; font-size: 24px; }
         .content { padding: 30px; }
-        .credentials { background-color: #e0e7ff; padding: 20px; border-radius: 5px; margin: 25px 0; border-left: 5px solid #4F46E5; }
+        .credentials { background-color: #f1f5f9; padding: 20px; border-radius: 5px; margin: 25px 0; border-left: 5px solid #175676; }
         .credentials p { margin: 5px 0; font-size: 16px; }
         .credentials strong { display: inline-block; width: 150px; }
         .security-note { color: #dc2626; font-weight: bold; margin-top: 20px; padding: 10px; border: 1px dashed #dc2626; border-radius: 4px; text-align: center; }
         .button-container { text-align: center; margin: 30px 0; }
-        .button { display: inline-block; padding: 12px 30px; background-color: #4F46E5; 
+        .button { display: inline-block; padding: 12px 30px; background-color: #175676; 
                   color: white !important; text-decoration: none; border-radius: 5px; font-weight: bold; }
         .footer { text-align: center; font-size: 12px; color: #999; padding: 20px 0; }
     </style>
@@ -34,7 +34,7 @@
             
             <div class="credentials">
                 <p><strong>Tên đăng nhập (Email):</strong> {{ user_email }}</p>
-                <p><strong>Mật khẩu tạm thời:</strong> <span style="color: #4F46E5; font-size: 18px;">{{ raw_password }}</span></p>
+                <p><strong>Mật khẩu tạm thời:</strong> <span style="color: #175676; font-size: 18px; font-weight: bold;">{{ raw_password }}</span></p>
             </div>
 
             <div class="security-note">

@@ -13,7 +13,7 @@ from app.services.base import BaseService
 from app.core.config import settings
 from app.core.email_validators import normalize_and_validate_email
 from app.core.exceptions import APIException
-from app.core.otp_store import OTP_TTL_SECONDS, registration_otp_store
+from app.core.otp_store import OTP_TTL_SECONDS, password_setup_otp_store, registration_otp_store
 from app.core.security import (
     verify_password,
     get_password_hash,
@@ -391,11 +391,21 @@ class UserService(BaseService):
             db.refresh(existing_user)
             return existing_user
 
-        user = self.repository.get_by_supabase_uid(db, claims.sub)
-        if not user:
-            user = self.repository.get_by_email(db, claims.email)
+        user_by_uid = self.repository.get_by_supabase_uid(db, claims.sub)
+        user_by_email = None if user_by_uid else self.repository.get_by_email(db, claims.email)
+        user = user_by_uid or user_by_email
 
         if user:
+            if (
+                user_by_email is not None
+                and not user.supabase_uid
+                and (getattr(user, "preferences", None) or {}).get("oauth_google_unlinked")
+            ):
+                raise APIException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    code="GOOGLE_LINK_DISABLED",
+                    message="Tài khoản này đã hủy liên kết Google. Vui lòng đăng nhập bằng mật khẩu và liên kết lại trong Hồ sơ.",
+                )
             return _apply_existing_oauth_login(user)
 
         display_name = (claims.full_name or claims.email.split("@", 1)[0]).strip()[:200]
@@ -663,6 +673,111 @@ class UserService(BaseService):
         updated_user = self.repository.update_password(db, user, password_update.new_password)
         db.commit()
         return updated_user
+
+    async def request_password_setup_otp(self, db: Session, user: User) -> dict:
+        """Issue and send OTP for an OAuth-only account to set its initial password."""
+        if user.password_hash:
+            raise APIException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="PASSWORD_ALREADY_SET",
+                message="Tài khoản đã có mật khẩu. Vui lòng dùng chức năng Đổi mật khẩu.",
+            )
+        otp = await password_setup_otp_store.issue_otp(user.email)
+        try:
+            sent = await email_service.send_password_setup_otp_email(
+                email=user.email,
+                full_name=f"{user.first_name} {user.last_name}".strip(),
+                otp_code=otp,
+                expires_minutes=OTP_TTL_SECONDS // 60,
+            )
+        except Exception:
+            await password_setup_otp_store.revoke_otp(user.email)
+            raise
+        if not sent:
+            await password_setup_otp_store.revoke_otp(user.email)
+            raise APIException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                code="EMAIL_DELIVERY_FAILED",
+                message="Không thể gửi email mã xác thực lúc này. Vui lòng thử lại sau.",
+            )
+        return {"sent": True, "expires_in_seconds": OTP_TTL_SECONDS}
+
+    async def confirm_password_setup(
+        self,
+        db: Session,
+        user: User,
+        otp_code: str,
+        new_password: str,
+    ) -> User:
+        """Verify OTP and set initial password on an OAuth-only account."""
+        if user.password_hash:
+            raise APIException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="PASSWORD_ALREADY_SET",
+                message="Tài khoản đã có mật khẩu. Vui lòng dùng chức năng Đổi mật khẩu.",
+            )
+        await password_setup_otp_store.verify_otp(user.email, otp_code)
+        updated = self.repository.update_password(db, user, new_password)
+        db.commit()
+        await password_setup_otp_store.consume_otp(user.email)
+        db.refresh(updated)
+        return updated
+
+    async def link_google_account(
+        self,
+        db: Session,
+        user: User,
+        supabase_access_token: str,
+    ) -> User:
+        """Link a verified Google OAuth identity to the current authenticated user."""
+        claims = await verify_supabase_access_token(supabase_access_token)
+        owner = self.repository.get_by_supabase_uid(db, claims.sub)
+        if owner and owner.id != user.id:
+            raise APIException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="GOOGLE_ALREADY_LINKED",
+                message="Tài khoản Google này đã được liên kết với một tài khoản TungTung khác.",
+            )
+        if user.supabase_uid and user.supabase_uid != claims.sub:
+            raise APIException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="GOOGLE_LINK_CONFLICT",
+                message="Tài khoản của bạn đang liên kết với một Google khác. Vui lòng hủy liên kết trước.",
+            )
+        email_owner = self.repository.get_by_email(db, claims.email)
+        if email_owner and email_owner.id != user.id:
+            raise APIException(
+                status_code=status.HTTP_409_CONFLICT,
+                code="GOOGLE_EMAIL_IN_USE",
+                message="Email Google này đang thuộc về một tài khoản TungTung khác.",
+            )
+        user.supabase_uid = claims.sub
+        prefs = dict(user.preferences or {})
+        prefs.pop("oauth_google_unlinked", None)
+        user.preferences = prefs
+        db.commit()
+        db.refresh(user)
+        return user
+
+    async def unlink_google_account(self, db: Session, user: User) -> User:
+        """Unlink Google OAuth identity from the current user if a local password exists."""
+        if not user.supabase_uid:
+            raise APIException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="GOOGLE_NOT_LINKED",
+                message="Tài khoản chưa liên kết Google.",
+            )
+        if not user.password_hash:
+            raise APIException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="PASSWORD_REQUIRED_BEFORE_UNLINK",
+                message="Vui lòng đặt mật khẩu trước khi hủy liên kết Google để tránh mất quyền truy cập.",
+            )
+        user.supabase_uid = None
+        user.preferences = {**(user.preferences or {}), "oauth_google_unlinked": True}
+        db.commit()
+        db.refresh(user)
+        return user
     
     async def request_password_reset(self, db: Session, email: str) -> bool:
         """Request password reset - send email with token"""

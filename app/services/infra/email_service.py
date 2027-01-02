@@ -1,3 +1,4 @@
+from datetime import datetime
 import httpx
 import logging
 from pathlib import Path
@@ -93,6 +94,24 @@ class EmailService:
         subject = f"{settings.PROJECT_NAME} - Mã xác thực đăng ký tài khoản"
         return await self._send_via_api(email, subject, html_content)
 
+    async def send_password_setup_otp_email(
+        self,
+        email: str,
+        full_name: str,
+        otp_code: str,
+        expires_minutes: int = 10,
+    ) -> bool:
+        """Send 6-digit password setup verification OTP email for Google OAuth accounts."""
+        template_body = {
+            "full_name": full_name,
+            "otp_code": otp_code,
+            "expires_minutes": expires_minutes,
+            "app_name": settings.PROJECT_NAME,
+        }
+        html_content = self._render_template("otp_password_setup.html", template_body)
+        subject = f"{settings.PROJECT_NAME} - Mã xác thực thiết lập mật khẩu"
+        return await self._send_via_api(email, subject, html_content)
+
     async def send_password_reset_email(
         self,
         email: str,
@@ -104,11 +123,12 @@ class EmailService:
             "username": username,
             "otp_code": reset_token,
             "expires_minutes": expires_minutes or settings.RESET_TOKEN_EXPIRE_MINUTES or 30,
-            "app_name": settings.PROJECT_NAME
+            "app_name": settings.PROJECT_NAME,
+            "current_year": datetime.now().year,
         }
         
         html_content = self._render_template("otp_reset.html", template_body)
-        subject = f"{settings.PROJECT_NAME} - Password Reset Request"
+        subject = f"{settings.PROJECT_NAME} - Mã đặt lại mật khẩu"
         
         return await self._send_via_api(email, subject, html_content)
 
@@ -120,7 +140,7 @@ class EmailService:
         }
         
         html_content = self._render_template("welcome.html", template_body)
-        subject = f"Welcome to {settings.PROJECT_NAME}"
+        subject = f"Chào mừng bạn đến với {settings.PROJECT_NAME}"
         
         return await self._send_via_api(email, subject, html_content)
 
@@ -132,7 +152,7 @@ class EmailService:
             "user_role": user_role,
             "app_name": settings.PROJECT_NAME,
             "login_url": f"{settings.FRONTEND_URL}/login",
-            "current_year": 2025
+            "current_year": datetime.now().year,
         }
         
         html_content = self._render_template("user_created.html", template_body)

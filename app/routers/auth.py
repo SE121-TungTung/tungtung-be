@@ -195,17 +195,11 @@ async def request_password_reset(
     db: Session = Depends(get_db)
 ):
     """Request password reset - sends email with reset link"""
-    user_email = await user_service.request_password_reset(db, request.email)
+    await user_service.request_password_reset(db, request.email)
 
-    if not user_email:
-        return ApiResponse(data=PasswordResetResponse(
-            message="Your email is not registered",
-            detail="Please check and try again"
-        ))
-    
     return ApiResponse(data=PasswordResetResponse(
-        message="If your email is registered, you will receive a password reset link",
-        detail="Check your email inbox and spam folder"
+        message="Nếu email đã được đăng ký, bạn sẽ nhận được mã OTP đặt lại mật khẩu.",
+        detail="Vui lòng kiểm tra hộp thư đến và thư rác."
     ))
 
 @router.post("/password-reset/confirm", response_model=ApiResponse[PasswordResetResponse])
