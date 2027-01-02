@@ -238,7 +238,7 @@ async def create_practice(
             payload={"practice_id": str(practice.id), "score": getattr(practice, "overall_score", None)},
         )
     except Exception:
-        pass
+        db.rollback()
     return ApiResponse(
         data=PronunciationPracticeCreateResponse.model_validate(practice),
         message="Chấm điểm phát âm thành công.",

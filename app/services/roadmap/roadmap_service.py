@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import UUID
 
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -37,6 +38,13 @@ from app.repositories.roadmap_repository import roadmap_repo
 from app.services.roadmap.roadmap_seeder import seed_roadmap_templates
 
 logger = logging.getLogger(__name__)
+
+
+def _to_json_safe(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Convert Decimal/UUID/datetime values so JSONB columns can serialize them."""
+    if not payload:
+        return {}
+    return jsonable_encoder(payload)
 
 AI_DEBOUNCE_SECONDS = 600  # 10 minutes
 SIGNIFICANT_BAND_DELTA = 0.5
@@ -556,137 +564,146 @@ class RoadmapService:
         now_vn: Optional[datetime] = None,
     ) -> StudentRoadmap:
         """Synchronous event-driven rule engine (<100ms, zero LLM blocking)."""
-        data = payload or {}
-        current_vn = get_vn_now(now_vn)
-        now_utc = current_vn.astimezone(timezone.utc)
-        time_label = current_vn.strftime("%H:%M")
+        data = _to_json_safe(payload)
+        try:
+            current_vn = get_vn_now(now_vn)
+            now_utc = current_vn.astimezone(timezone.utc)
+            time_label = current_vn.strftime("%H:%M")
 
-        roadmap, units, _ = self.get_or_create_student_roadmap(db, student_id, now_vn=current_vn)
-        old_band = float(roadmap.current_band)
-        old_weak = roadmap.weakest_skill
-        delta_band: Optional[float] = None
-        summary_vi = f"Cập nhật lúc {time_label} hôm nay từ hoạt động học tập ({event_type})."
+            roadmap, units, _ = self.get_or_create_student_roadmap(db, student_id, now_vn=current_vn)
+            old_band = float(roadmap.current_band)
+            old_weak = roadmap.weakest_skill
+            delta_band: Optional[float] = None
+            summary_vi = f"Cập nhật lúc {time_label} hôm nay từ hoạt động học tập ({event_type})."
 
-        if "estimated_band" in data and data["estimated_band"] is not None:
-            new_band = _round_half_band(float(data["estimated_band"]))
-            delta_band = round(new_band - old_band, 1)
-            roadmap.current_band = new_band
+            if "estimated_band" in data and data["estimated_band"] is not None:
+                new_band = _round_half_band(float(data["estimated_band"]))
+                delta_band = round(new_band - old_band, 1)
+                roadmap.current_band = new_band
 
-        if "weakest_skill" in data and data["weakest_skill"]:
-            roadmap.weakest_skill = str(data["weakest_skill"])
+            if "weakest_skill" in data and data["weakest_skill"]:
+                roadmap.weakest_skill = str(data["weakest_skill"])
 
-        # Auto-check matching daily step (shallow copy dicts for JSONB dirty tracking)
-        steps = [dict(st) for st in (roadmap.today_session_steps or [])]
-        step_map = {
-            "flashcard_completed": "flashcard",
-            "mistake_resolved": "mistake_drill",
-            "pronunciation_completed": "pronunciation",
-            "exam_graded": "practice_test",
-            "cat_checkpoint": "cat_checkpoint",
-        }
-        matched_activity = step_map.get(event_type)
-        if matched_activity:
-            for st in steps:
-                if st.get("activity_type") == matched_activity or (
-                    matched_activity == "cat_checkpoint" and st.get("id") == "step-unit"
-                ):
-                    st["completed"] = True
-            roadmap.today_session_steps = steps
+            # Auto-check matching daily step (shallow copy dicts for JSONB dirty tracking)
+            steps = [dict(st) for st in (roadmap.today_session_steps or [])]
+            step_map = {
+                "flashcard_completed": "flashcard",
+                "mistake_resolved": "mistake_drill",
+                "pronunciation_completed": "pronunciation",
+                "exam_graded": "practice_test",
+                "cat_checkpoint": "cat_checkpoint",
+            }
+            matched_activity = step_map.get(event_type)
+            if matched_activity:
+                for st in steps:
+                    if st.get("activity_type") == matched_activity or (
+                        matched_activity == "cat_checkpoint" and st.get("id") == "step-unit"
+                    ):
+                        st["completed"] = True
+                roadmap.today_session_steps = steps
 
-        # Complete matching unit & unlock next stage when checkpoint / stage done
-        unlocked_stage: Optional[int] = None
-        template_swapped = False
-        if event_type in {"placement_completed", "cat_checkpoint"}:
-            new_tpl = self.select_template_for_band(db, roadmap.current_band, roadmap.target_band)
-            if event_type == "placement_completed" and new_tpl.id != roadmap.template_id:
-                roadmap.template_id = new_tpl.id
-                roadmap_repo.soft_delete_units(db, roadmap.id)
-                units = self._instantiate_units_from_template(db, roadmap, new_tpl)
-                template_swapped = True
-            elif event_type == "cat_checkpoint":
-                for u in units:
-                    if u.is_checkpoint and u.status in ("available", "in_progress"):
-                        u.status = "completed"
-                        u.completed_at = now_utc
-                        u.evidence = {"event_type": event_type, "band": roadmap.current_band}
-                        break
-            unlocked_stage = self._unlock_next_stage_if_ready(units)
-            if event_type == "placement_completed":
+            # Complete matching unit & unlock next stage when checkpoint / stage done
+            unlocked_stage: Optional[int] = None
+            template_swapped = False
+            if event_type in {"placement_completed", "cat_checkpoint"}:
+                new_tpl = self.select_template_for_band(db, roadmap.current_band, roadmap.target_band)
+                if event_type == "placement_completed" and new_tpl.id != roadmap.template_id:
+                    roadmap.template_id = new_tpl.id
+                    roadmap_repo.soft_delete_units(db, roadmap.id)
+                    units = self._instantiate_units_from_template(db, roadmap, new_tpl)
+                    template_swapped = True
+                elif event_type == "cat_checkpoint":
+                    for u in units:
+                        if u.is_checkpoint and u.status in ("available", "in_progress"):
+                            u.status = "completed"
+                            u.completed_at = now_utc
+                            u.evidence = {"event_type": event_type, "band": float(roadmap.current_band)}
+                            break
+                unlocked_stage = self._unlock_next_stage_if_ready(units)
+                if event_type == "placement_completed":
+                    summary_vi = (
+                        f"Cập nhật lúc {time_label} hôm nay vì bạn hoàn thành Kiểm tra xếp lớp "
+                        f"(Band {roadmap.current_band:.1f}) — đã đồng bộ lộ trình phù hợp."
+                    )
+                else:
+                    summary_vi = (
+                        f"Cập nhật lúc {time_label} hôm nay vì bạn đạt Band {roadmap.current_band:.1f} "
+                        f"ở bài đánh giá CAT"
+                        + (f" — đã mở Chặng {unlocked_stage}." if unlocked_stage else ".")
+                    )
+            elif event_type == "exam_graded":
                 summary_vi = (
-                    f"Cập nhật lúc {time_label} hôm nay vì bạn hoàn thành Kiểm tra xếp lớp "
-                    f"(Band {roadmap.current_band:.1f}) — đã đồng bộ lộ trình phù hợp."
+                    f"Cập nhật lúc {time_label} hôm nay vì bài thi IELTS vừa được chấm"
+                    + (f" (Band {roadmap.current_band:.1f})." if delta_band is not None else ".")
                 )
-            else:
+            elif event_type == "flashcard_completed":
+                summary_vi = f"Cập nhật lúc {time_label} hôm nay: đã hoàn thành bước ôn từ vựng Flashcard."
+            elif event_type == "mistake_resolved":
+                summary_vi = f"Cập nhật lúc {time_label} hôm nay: đã sửa thêm câu sai trong Sổ tay lỗi sai."
+            elif event_type == "pronunciation_completed":
+                summary_vi = f"Cập nhật lúc {time_label} hôm nay: đã hoàn thành bài luyện phát âm AI."
+            elif event_type == "goal_updated":
                 summary_vi = (
-                    f"Cập nhật lúc {time_label} hôm nay vì bạn đạt Band {roadmap.current_band:.1f} "
-                    f"ở bài đánh giá CAT"
-                    + (f" — đã mở Chặng {unlocked_stage}." if unlocked_stage else ".")
+                    f"Cập nhật lúc {time_label} hôm nay vì bạn thay đổi mục tiêu lên Band "
+                    f"{roadmap.target_band:.1f} ({roadmap.daily_study_minutes} phút/ngày)."
                 )
-        elif event_type == "exam_graded":
-            summary_vi = (
-                f"Cập nhật lúc {time_label} hôm nay vì bài thi IELTS vừa được chấm"
-                + (f" (Band {roadmap.current_band:.1f})." if delta_band is not None else ".")
+
+            roadmap.estimated_weeks = _compute_estimated_weeks(
+                roadmap.current_band,
+                roadmap.target_band,
+                roadmap.daily_study_minutes,
+                roadmap.expected_exam_date,
+                current_vn.date(),
             )
-        elif event_type == "flashcard_completed":
-            summary_vi = f"Cập nhật lúc {time_label} hôm nay: đã hoàn thành bước ôn từ vựng Flashcard."
-        elif event_type == "mistake_resolved":
-            summary_vi = f"Cập nhật lúc {time_label} hôm nay: đã sửa thêm câu sai trong Sổ tay lỗi sai."
-        elif event_type == "pronunciation_completed":
-            summary_vi = f"Cập nhật lúc {time_label} hôm nay: đã hoàn thành bài luyện phát âm AI."
-        elif event_type == "goal_updated":
-            summary_vi = (
-                f"Cập nhật lúc {time_label} hôm nay vì bạn thay đổi mục tiêu lên Band "
-                f"{roadmap.target_band:.1f} ({roadmap.daily_study_minutes} phút/ngày)."
+            self._recalculate_progress(roadmap, units)
+            signals = self.collect_6_signals(db, student_id)
+            roadmap.signals_snapshot = signals
+            if template_swapped:
+                roadmap.today_session_date = current_vn.date()
+                roadmap.today_session_steps = self.build_today_4_step_session(roadmap, units, signals)
+            roadmap.last_event_at = now_utc
+
+            # Significant-change AI narrative update with 10-minute debounce
+            weak_changed = roadmap.weakest_skill != old_weak and roadmap.weakest_skill is not None
+            band_jumped = delta_band is not None and abs(delta_band) >= SIGNIFICANT_BAND_DELTA
+            is_significant = (event_type in SIGNIFICANT_EVENTS) or band_jumped or weak_changed
+
+            triggered_ai = False
+            if is_significant:
+                last_ai = roadmap.ai_narrative_updated_at
+                if last_ai is not None and last_ai.tzinfo is None:
+                    last_ai = last_ai.replace(tzinfo=timezone.utc)
+                elapsed = (now_utc - last_ai).total_seconds() if last_ai else AI_DEBOUNCE_SECONDS + 1
+                if elapsed >= AI_DEBOUNCE_SECONDS:
+                    triggered_ai = True
+                    roadmap.ai_narrative = self._build_deterministic_narrative(
+                        roadmap, signals, summary_vi
+                    )
+                    roadmap.ai_narrative_updated_at = now_utc
+
+            roadmap_repo.create_event(
+                db,
+                RoadmapEvent(
+                    roadmap_id=roadmap.id,
+                    student_id=student_id,
+                    event_type=event_type,
+                    summary_vi=summary_vi,
+                    delta_band=delta_band,
+                    triggered_ai=triggered_ai,
+                    payload=data,
+                ),
             )
-
-        roadmap.estimated_weeks = _compute_estimated_weeks(
-            roadmap.current_band,
-            roadmap.target_band,
-            roadmap.daily_study_minutes,
-            roadmap.expected_exam_date,
-            current_vn.date(),
-        )
-        self._recalculate_progress(roadmap, units)
-        signals = self.collect_6_signals(db, student_id)
-        roadmap.signals_snapshot = signals
-        if template_swapped:
-            roadmap.today_session_date = current_vn.date()
-            roadmap.today_session_steps = self.build_today_4_step_session(roadmap, units, signals)
-        roadmap.last_event_at = now_utc
-
-        # Significant-change AI narrative update with 10-minute debounce
-        weak_changed = roadmap.weakest_skill != old_weak and roadmap.weakest_skill is not None
-        band_jumped = delta_band is not None and abs(delta_band) >= SIGNIFICANT_BAND_DELTA
-        is_significant = (event_type in SIGNIFICANT_EVENTS) or band_jumped or weak_changed
-
-        triggered_ai = False
-        if is_significant:
-            last_ai = roadmap.ai_narrative_updated_at
-            if last_ai is not None and last_ai.tzinfo is None:
-                last_ai = last_ai.replace(tzinfo=timezone.utc)
-            elapsed = (now_utc - last_ai).total_seconds() if last_ai else AI_DEBOUNCE_SECONDS + 1
-            if elapsed >= AI_DEBOUNCE_SECONDS:
-                triggered_ai = True
-                roadmap.ai_narrative = self._build_deterministic_narrative(
-                    roadmap, signals, summary_vi
-                )
-                roadmap.ai_narrative_updated_at = now_utc
-
-        roadmap_repo.create_event(
-            db,
-            RoadmapEvent(
-                roadmap_id=roadmap.id,
-                student_id=student_id,
-                event_type=event_type,
-                summary_vi=summary_vi,
-                delta_band=delta_band,
-                triggered_ai=triggered_ai,
-                payload=data,
-            ),
-        )
-        db.commit()
-        db.refresh(roadmap)
-        return roadmap
+            db.commit()
+            db.refresh(roadmap)
+            return roadmap
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "record_learning_event failed (event_type=%s, student_id=%s)",
+                event_type,
+                student_id,
+            )
+            raise
 
     def complete_daily_step(
         self, db: Session, student_id: UUID, step_id: str
