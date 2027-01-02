@@ -132,7 +132,8 @@ def test_get_run_result_success(mock_db_session):
         [room1, room2],
     ]
 
-    response = ga_schedule_service.get_run_result(mock_db_session, run_id)
+    with patch.object(ga_schedule_service, "_build_overlap_map_for_runs", return_value={}):
+        response = ga_schedule_service.get_run_result(mock_db_session, run_id)
     assert response.run_id == run_id
     assert response.status == GARunStatus.COMPLETED.value
     assert len(response.sessions) == 2

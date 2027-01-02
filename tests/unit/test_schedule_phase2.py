@@ -257,6 +257,7 @@ def test_apply_ga_proposal_defers_notifications_to_background_tasks():
         mock_repo.get_proposals.return_value = [prop]
         mock_repo.get_capacity_map.return_value = {(cls_id, r_id): (10, 20)}
         mock_repo.get_sessions_for_dates.return_value = []
+        mock_repo.get_sessions_for_classes_in_range.return_value = []
 
         resp = ga_schedule_service.apply_ga_proposal(db, run_id, background_tasks=bg)
 

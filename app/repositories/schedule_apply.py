@@ -103,6 +103,27 @@ class ScheduleApplyRepository:
             .all()
         )
 
+    def get_sessions_for_classes_in_range(
+        self,
+        db: Session,
+        class_ids: Sequence[UUID],
+        start_date: date,
+        end_date: date,
+    ) -> List[ClassSession]:
+        if not class_ids or not hasattr(db, "query"):
+            return []
+        return (
+            db.query(ClassSession)
+            .filter(
+                ClassSession.class_id.in_(class_ids),
+                ClassSession.session_date >= start_date,
+                ClassSession.session_date <= end_date,
+                ClassSession.deleted_at.is_(None),
+                ClassSession.status != "cancelled",
+            )
+            .all()
+        )
+
     def get_room_buffers(
         self, db: Session, room_ids: Sequence[UUID]
     ) -> dict[UUID, int]:
